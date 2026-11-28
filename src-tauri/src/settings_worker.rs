@@ -1,0 +1,936 @@
+//! Isolated ephemeral Settings WebView subprocess (`--worker settings`) and parent RPC supervisor.
+//!
+//! Running the Tauri Settings WebView in an ephemeral child process of the same executable keeps
+//! WebKit/WebView2, CoreUI, Metal, and libmalloc framework state completely out of the long-lived
+//! tray daemon. When the user closes the Settings window, the child process exits immediately and
+//! the OS kernel reclaims 100% of WebView memory, keeping the tray daemon at ~13 MB forever.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use prtsc_core::config::{LanguageSetting, ThemeSetting};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
+use tauri::TitleBarStyle;
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+use crate::autostart::{self, is_autostart_isolated};
+use crate::commands::{self, SETTINGS_WINDOW_LABEL};
+use crate::native_bridge;
+use crate::state::{HostAppConfig, HostState, PlatformInfoDto};
+use crate::tray;
+
+const RPC_PREFIX: &str = "PRTSC_RPC ";
+
+/// Request sent from the ephemeral `--worker settings` child to the main tray daemon over stdout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub id: u64,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// Message sent from the main tray daemon to the ephemeral `--worker settings` child over stdin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParentToChild {
+    Response {
+        id: u64,
+        ok: bool,
+        #[serde(default)]
+        result: Value,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    Focus {
+        #[serde(default)]
+        section: Option<String>,
+    },
+    Close,
+}
+
+/// CLI options parsed for `--worker settings`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsWorkerArgs {
+    pub section: Option<String>,
+    pub audit_close_after_secs: Option<u64>,
+}
+
+/// Parses `--section` and `--audit-close-secs` flags forwarded to `--worker settings`.
+#[must_use]
+pub fn parse_settings_worker_args(args: &[String]) -> SettingsWorkerArgs {
+    let mut section = None;
+    let mut audit_close_after_secs = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--section" {
+            if let Some(val) = args.get(i + 1) {
+                section = Some(val.clone());
+                i += 1;
+            }
+        } else if let Some(val) = arg.strip_prefix("--section=") {
+            section = Some(val.to_string());
+        } else if arg == "--audit-close-secs" {
+            if let Some(raw) = args.get(i + 1)
+                && let Ok(secs) = raw.parse::<u64>()
+            {
+                audit_close_after_secs = Some(secs.clamp(1, 60));
+                i += 1;
+            }
+        } else if let Some(raw) = arg.strip_prefix("--audit-close-secs=")
+            && let Ok(secs) = raw.parse::<u64>()
+        {
+            audit_close_after_secs = Some(secs.clamp(1, 60));
+        }
+        i += 1;
+    }
+    SettingsWorkerArgs {
+        section,
+        audit_close_after_secs,
+    }
+}
+
+fn write_rpc_line<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), String> {
+    let encoded = serde_json::to_string(msg).map_err(|err| format!("rpc encode error: {err}"))?;
+    writer
+        .write_all(RPC_PREFIX.as_bytes())
+        .map_err(|err| format!("rpc write error: {err}"))?;
+    writer
+        .write_all(encoded.as_bytes())
+        .map_err(|err| format!("rpc write error: {err}"))?;
+    writer
+        .write_all(b"\n")
+        .map_err(|err| format!("rpc write error: {err}"))?;
+    writer
+        .flush()
+        .map_err(|err| format!("rpc flush error: {err}"))
+}
+
+fn decode_rpc_line<T: for<'de> Deserialize<'de>>(line: &str) -> Option<T> {
+    let payload = line.trim_end_matches(['\r', '\n']).strip_prefix(RPC_PREFIX)?;
+    serde_json::from_str(payload).ok()
+}
+
+struct ActiveSettingsChild {
+    id: u64,
+    child: Arc<Mutex<Child>>,
+    stdin: Arc<Mutex<BufWriter<ChildStdin>>>,
+}
+
+impl ActiveSettingsChild {
+    fn is_alive(&self) -> bool {
+        let Ok(mut child) = self.child.lock() else {
+            return false;
+        };
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    fn send(&self, msg: &ParentToChild) -> Result<(), String> {
+        let mut stdin = self
+            .stdin
+            .lock()
+            .map_err(|_| "settings child stdin lock poisoned".to_string())?;
+        write_rpc_line(&mut *stdin, msg)
+    }
+
+    fn terminate(self) {
+        let _ = self.send(&ParentToChild::Close);
+        drop(self.stdin);
+        let deadline = Instant::now() + Duration::from_millis(600);
+        if let Ok(mut child) = self.child.lock() {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => break,
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Parent-side supervisor managing the single ephemeral `--worker settings` child process.
+#[derive(Default)]
+pub struct SettingsSupervisor {
+    next_id: AtomicU64,
+    active: Arc<Mutex<Option<ActiveSettingsChild>>>,
+}
+
+impl SettingsSupervisor {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            active: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Returns `true` while the ephemeral Settings worker child process is alive.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        let Ok(mut guard) = self.active.lock() else {
+            return false;
+        };
+        if let Some(child) = guard.as_ref() {
+            if child.is_alive() {
+                return true;
+            }
+            *guard = None;
+        }
+        false
+    }
+
+    /// Spawns `--worker settings` lazily, or focuses the already-open Settings child window.
+    pub fn open_or_focus(
+        &self,
+        app: &AppHandle,
+        section: Option<&str>,
+        audit_close_after_secs: Option<u64>,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| "settings supervisor lock poisoned".to_string())?;
+
+        if let Some(existing) = guard.as_ref() {
+            if existing.is_alive()
+                && existing
+                    .send(&ParentToChild::Focus {
+                        section: section.map(ToString::to_string),
+                    })
+                    .is_ok()
+            {
+                return Ok(());
+            }
+            if let Some(dead) = guard.take() {
+                dead.terminate();
+            }
+        }
+
+        let exe = std::env::current_exe()
+            .map_err(|err| format!("failed to resolve current executable: {err}"))?;
+        let mut args: Vec<OsString> = vec![OsString::from("--worker"), OsString::from("settings")];
+        if let Some(sec) = commands::sanitize_settings_section(section) {
+            args.push(OsString::from("--section"));
+            args.push(OsString::from(sec));
+        }
+        if let Some(close_secs) = audit_close_after_secs
+            && is_autostart_isolated()
+        {
+            args.push(OsString::from("--audit-close-secs"));
+            args.push(OsString::from(close_secs.to_string()));
+        }
+
+        let mut cmd = Command::new(exe);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("failed to spawn ephemeral settings worker: {err}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "failed to attach settings worker stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to attach settings worker stdout".to_string())?;
+
+        let instance_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let child_arc = Arc::new(Mutex::new(child));
+        let stdin_arc = Arc::new(Mutex::new(BufWriter::new(stdin)));
+
+        *guard = Some(ActiveSettingsChild {
+            id: instance_id,
+            child: Arc::clone(&child_arc),
+            stdin: Arc::clone(&stdin_arc),
+        });
+        drop(guard);
+
+        if let Some(state) = app.try_state::<Arc<HostState>>() {
+            state.memory_tracker.set_settings_webview_open(true);
+        }
+        tray::refresh_tray_status(app);
+
+        let active_slot = Arc::clone(&self.active);
+        let app_handle = app.clone();
+        let _ = thread::Builder::new()
+            .name("prtsc-settings-rpc".to_string())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let Some(req) = decode_rpc_line::<RpcRequest>(&line) else {
+                                continue;
+                            };
+                            let response = handle_parent_rpc(&app_handle, req);
+                            if let Ok(mut out) = stdin_arc.lock()
+                                && write_rpc_line(&mut *out, &response).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(mut child_guard) = child_arc.lock() {
+                    let _ = child_guard.wait();
+                }
+                if let Ok(mut slot) = active_slot.lock()
+                    && slot.as_ref().is_some_and(|c| c.id == instance_id)
+                {
+                    *slot = None;
+                }
+                if let Some(state) = app_handle.try_state::<Arc<HostState>>() {
+                    state.memory_tracker.set_settings_webview_open(false);
+                }
+                tray::refresh_tray_status(&app_handle);
+            });
+
+        Ok(())
+    }
+
+    /// Gracefully closes and reaps any running ephemeral Settings worker process.
+    pub fn shutdown(&self) {
+        if let Ok(mut guard) = self.active.lock()
+            && let Some(active) = guard.take()
+        {
+            active.terminate();
+        }
+    }
+}
+
+impl Drop for SettingsSupervisor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
+    let Some(state_ref) = app.try_state::<Arc<HostState>>() else {
+        return ParentToChild::Response {
+            id: req.id,
+            ok: false,
+            result: Value::Null,
+            error: Some("host state unavailable".to_string()),
+        };
+    };
+    let state = Arc::clone(state_ref.inner());
+
+    let outcome: Result<Value, String> = match req.method.as_str() {
+        "get_config" => state
+            .get_config()
+            .and_then(|cfg| serde_json::to_value(cfg).map_err(|e| e.to_string())),
+        "save_config" => serde_json::from_value::<HostAppConfig>(req.params)
+            .map_err(|e| format!("invalid config payload: {e}"))
+            .and_then(|cfg| {
+                let (prev, saved) = state.save_config(cfg)?;
+                if saved.core.hotkeys != prev.core.hotkeys {
+                    commands::register_all_hotkeys(app, &state, &saved.core.hotkeys);
+                }
+                if saved.core.launch_at_login != prev.core.launch_at_login
+                    && let Err(err) = autostart::sync_launch_at_login(saved.core.launch_at_login)
+                {
+                    tracing::warn!(error = %err, "failed to sync launch_at_login");
+                }
+                tray::refresh_tray_status(app);
+                serde_json::to_value(saved).map_err(|e| e.to_string())
+            }),
+        "get_memory_stats" => {
+            serde_json::to_value(state.memory_snapshot()).map_err(|e| e.to_string())
+        }
+        "list_active_pins" => state
+            .list_active_pins()
+            .and_then(|pins| serde_json::to_value(pins).map_err(|e| e.to_string())),
+        "close_all_pins" => {
+            let closed = state
+                .pin_manager
+                .lock()
+                .map_err(|_| "pin manager lock poisoned".to_string())
+                .map(|mut pins| pins.close_all());
+            closed.map(|count| {
+                native_bridge::close_all_pin_windows(app);
+                let _ = state.memory_snapshot();
+                tray::refresh_tray_status(app);
+                json!(count)
+            })
+        }
+        "release_idle_pin_caches" => state.release_idle_pin_caches().and_then(|snap| {
+            tray::refresh_tray_status(app);
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }),
+        "get_history_items" => state
+            .get_history_items()
+            .and_then(|items| serde_json::to_value(items).map_err(|e| e.to_string())),
+        "clear_history" => state.clear_history().map(|()| Value::Null),
+        "get_platform_info" => {
+            serde_json::to_value(state.platform_info()).map_err(|e| e.to_string())
+        }
+        "check_permissions" => {
+            serde_json::to_value(state.check_permissions()).map_err(|e| e.to_string())
+        }
+        "trigger_capture" => commands::start_capture_overlay(app).map(|()| Value::Null),
+        "trigger_pin_clipboard" => commands::pin_from_clipboard(app).map(|()| Value::Null),
+        other => Err(format!("unknown host RPC method '{other}'")),
+    };
+
+    match outcome {
+        Ok(result) => ParentToChild::Response {
+            id: req.id,
+            ok: true,
+            result,
+            error: None,
+        },
+        Err(err) => ParentToChild::Response {
+            id: req.id,
+            ok: false,
+            result: Value::Null,
+            error: Some(err),
+        },
+    }
+}
+
+/// Child-side synchronous RPC client communicating with the parent tray daemon via stdio.
+struct ChildRpcClient {
+    next_id: AtomicU64,
+    stdout: Mutex<BufWriter<std::io::Stdout>>,
+    pending: Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>,
+}
+
+impl ChildRpcClient {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            stdout: Mutex::new(BufWriter::new(std::io::stdout())),
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn call<R: for<'de> Deserialize<'de>>(&self, method: &str, params: Value) -> Result<R, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| "rpc pending map poisoned".to_string())?;
+            pending.insert(id, tx);
+        }
+
+        let req = RpcRequest {
+            id,
+            method: method.to_string(),
+            params,
+        };
+        let send_res = {
+            let mut out = self
+                .stdout
+                .lock()
+                .map_err(|_| "rpc stdout lock poisoned".to_string())?;
+            write_rpc_line(&mut *out, &req)
+        };
+        if let Err(err) = send_res {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.remove(&id);
+            }
+            return Err(err);
+        }
+
+        let value = rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| format!("timed out waiting for parent RPC '{method}'"))??;
+
+        serde_json::from_value(value)
+            .map_err(|err| format!("failed to decode RPC response for '{method}': {err}"))
+    }
+
+    fn complete(&self, id: u64, res: Result<Value, String>) {
+        if let Ok(mut pending) = self.pending.lock()
+            && let Some(tx) = pending.remove(&id)
+        {
+            let _ = tx.send(res);
+        }
+    }
+}
+
+#[tauri::command]
+async fn worker_get_config(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<HostAppConfig, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("get_config", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn worker_save_config(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    config: HostAppConfig,
+) -> Result<HostAppConfig, String> {
+    let client = Arc::clone(rpc.inner());
+    let params = serde_json::to_value(config).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || client.call("save_config", params))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn worker_get_memory_stats(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<prtsc_core::memory::MemorySnapshot, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("get_memory_stats", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn worker_list_active_pins(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<Vec<prtsc_native_ui::PinSummary>, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("list_active_pins", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn worker_close_all_pins(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<usize, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("close_all_pins", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn worker_release_idle_pin_caches(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<prtsc_core::memory::MemorySnapshot, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        client.call("release_idle_pin_caches", Value::Null)
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn worker_get_history_items(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<Vec<prtsc_core::history::HistoryItem>, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("get_history_items", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn worker_clear_history(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let _: Value =
+        tauri::async_runtime::spawn_blocking(move || client.call("clear_history", Value::Null))
+            .await
+            .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
+}
+
+#[tauri::command]
+async fn worker_get_platform_info(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<PlatformInfoDto, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("get_platform_info", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn worker_check_permissions(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<prtsc_capture::PermissionStatus, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("check_permissions", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn worker_trigger_capture(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let _: Value =
+        tauri::async_runtime::spawn_blocking(move || client.call("trigger_capture", Value::Null))
+            .await
+            .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
+}
+
+#[tauri::command]
+async fn worker_trigger_pin_clipboard(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let _: Value = tauri::async_runtime::spawn_blocking(move || {
+        client.call("trigger_pin_clipboard", Value::Null)
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
+}
+
+#[tauri::command]
+async fn worker_close_settings_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+        window
+            .close()
+            .map_err(|err| format!("failed to close settings window: {err}"))?;
+    } else {
+        app.exit(0);
+    }
+    Ok(())
+}
+
+/// Runs the ephemeral Settings WebView child process (`--worker settings`).
+///
+/// Exits immediately with code 0 when the Settings window is destroyed or the parent stdin closes.
+pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
+    let rpc = Arc::new(ChildRpcClient::new());
+    let rpc_for_setup = Arc::clone(&rpc);
+
+    let app = tauri::Builder::default()
+        .manage(Arc::clone(&rpc))
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
+
+            if let Ok(res) = prtsc_core::config::resolve_data_dir_info() {
+                let _ = app
+                    .asset_protocol_scope()
+                    .allow_directory(&res.path, true);
+            }
+
+            // Start stdin listener before making the initial RPC call so parent replies resolve immediately.
+            let rx_rpc = Arc::clone(&rpc_for_setup);
+            let rx_app = app.handle().clone();
+            let _ = thread::Builder::new()
+                .name("prtsc-settings-parent-rx".to_string())
+                .spawn(move || {
+                    let stdin = std::io::stdin();
+                    let mut reader = BufReader::new(stdin.lock());
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => {
+                                rx_app.exit(0);
+                                break;
+                            }
+                            Ok(_) => {
+                                let Some(msg) = decode_rpc_line::<ParentToChild>(&line) else {
+                                    continue;
+                                };
+                                match msg {
+                                    ParentToChild::Response {
+                                        id,
+                                        ok,
+                                        result,
+                                        error,
+                                    } => {
+                                        let outcome = if ok {
+                                            Ok(result)
+                                        } else {
+                                            Err(error.unwrap_or_else(|| {
+                                                "parent RPC call failed".to_string()
+                                            }))
+                                        };
+                                        rx_rpc.complete(id, outcome);
+                                    }
+                                    ParentToChild::Focus { .. } => {
+                                        let handle_focus = rx_app.clone();
+                                        let _ = rx_app.run_on_main_thread(move || {
+                                            if let Some(win) = handle_focus
+                                                .get_webview_window(SETTINGS_WINDOW_LABEL)
+                                            {
+                                                let _ = win.unminimize();
+                                                let _ = win.show();
+                                                let _ = win.set_focus();
+                                            }
+                                        });
+                                    }
+                                    ParentToChild::Close => {
+                                        rx_app.exit(0);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+
+            let initial_cfg = rpc_for_setup
+                .call::<HostAppConfig>("get_config", Value::Null)
+                .unwrap_or_default();
+
+            let theme_param = match initial_cfg.core.theme {
+                ThemeSetting::System => "system",
+                ThemeSetting::Light => "light",
+                ThemeSetting::Dark => "dark",
+            };
+            let locale_param = match initial_cfg.core.language {
+                LanguageSetting::Auto => "auto",
+                LanguageSetting::En => "en",
+                LanguageSetting::ZhCn => "zh-CN",
+            };
+            let platform_param = if cfg!(target_os = "macos") {
+                "macos"
+            } else {
+                "windows"
+            };
+
+            let mut url = String::from("index.html");
+            if let Some(tab) = commands::sanitize_settings_section(args.section.as_deref()) {
+                url.push_str("?tab=");
+                url.push_str(tab);
+            }
+
+            let init_script = format!(
+                "(function(){{\
+                    var mode = '{theme_param}';\
+                    var resolved = mode === 'system'\
+                      ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')\
+                      : mode;\
+                    var apply = function(){{\
+                      var root = document.documentElement;\
+                      if (!root) return;\
+                      root.setAttribute('data-theme', resolved);\
+                      root.setAttribute('data-platform', '{platform_param}');\
+                      root.classList.toggle('dark', resolved === 'dark');\
+                      if ('{locale_param}' !== 'auto') {{ root.lang = '{locale_param}'; }}\
+                    }};\
+                    apply();\
+                    document.addEventListener('DOMContentLoaded', apply, {{ once: true }});\
+                }})();"
+            );
+
+            let mut builder = WebviewWindowBuilder::new(
+                app,
+                SETTINGS_WINDOW_LABEL,
+                WebviewUrl::App(url.into()),
+            )
+            .title("prtsc-tools Settings")
+            .inner_size(980.0, 680.0)
+            .min_inner_size(720.0, 560.0)
+            .resizable(true)
+            .center()
+            .visible(true)
+            .focused(true)
+            .incognito(true)
+            .initialization_script(&init_script);
+
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder
+                    .title_bar_style(TitleBarStyle::Overlay)
+                    .hidden_title(true);
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                builder = builder.decorations(false).shadow(true);
+            }
+
+            let window = builder
+                .build()
+                .map_err(|err| format!("failed to build ephemeral settings window: {err}"))?;
+
+            let exit_handle = app.handle().clone();
+            window.on_window_event(move |event| {
+                if let WindowEvent::Destroyed = event {
+                    exit_handle.exit(0);
+                }
+            });
+
+            if let Some(close_secs) = args.audit_close_after_secs
+                && is_autostart_isolated()
+            {
+                let close_handle = app.handle().clone();
+                let _ = thread::Builder::new()
+                    .name("prtsc-settings-audit-close".to_string())
+                    .spawn(move || {
+                        thread::sleep(Duration::from_secs(close_secs));
+                        if let Some(win) =
+                            close_handle.get_webview_window(SETTINGS_WINDOW_LABEL)
+                        {
+                            let _ = win.close();
+                        }
+                    });
+            }
+
+            let _ = window.set_focus();
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            get_memory_stats,
+            list_active_pins,
+            close_all_pins,
+            release_idle_pin_caches,
+            get_history_items,
+            clear_history,
+            get_platform_info,
+            check_permissions,
+            trigger_capture,
+            trigger_pin_clipboard,
+            close_settings_window,
+        ])
+        .build(crate::app_context())
+        .expect("error while building ephemeral prtsc-tools settings worker");
+
+    app.run(|_, _| {});
+    0
+}
+
+// Re-export command names matching the exact frontend IPC contract (`src/lib/ipc.ts`).
+#[tauri::command]
+async fn get_config(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<HostAppConfig, String> {
+    worker_get_config(rpc).await
+}
+
+#[tauri::command]
+async fn save_config(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    config: HostAppConfig,
+) -> Result<HostAppConfig, String> {
+    worker_save_config(rpc, config).await
+}
+
+#[tauri::command]
+async fn get_memory_stats(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<prtsc_core::memory::MemorySnapshot, String> {
+    worker_get_memory_stats(rpc).await
+}
+
+#[tauri::command]
+async fn list_active_pins(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<Vec<prtsc_native_ui::PinSummary>, String> {
+    worker_list_active_pins(rpc).await
+}
+
+#[tauri::command]
+async fn close_all_pins(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<usize, String> {
+    worker_close_all_pins(rpc).await
+}
+
+#[tauri::command]
+async fn release_idle_pin_caches(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<prtsc_core::memory::MemorySnapshot, String> {
+    worker_release_idle_pin_caches(rpc).await
+}
+
+#[tauri::command]
+async fn get_history_items(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<Vec<prtsc_core::history::HistoryItem>, String> {
+    worker_get_history_items(rpc).await
+}
+
+#[tauri::command]
+async fn clear_history(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    worker_clear_history(rpc).await
+}
+
+#[tauri::command]
+async fn get_platform_info(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<PlatformInfoDto, String> {
+    worker_get_platform_info(rpc).await
+}
+
+#[tauri::command]
+async fn check_permissions(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<prtsc_capture::PermissionStatus, String> {
+    worker_check_permissions(rpc).await
+}
+
+#[tauri::command]
+async fn trigger_capture(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    worker_trigger_capture(rpc).await
+}
+
+#[tauri::command]
+async fn trigger_pin_clipboard(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    worker_trigger_pin_clipboard(rpc).await
+}
+
+#[tauri::command]
+async fn close_settings_window(app: AppHandle) -> Result<(), String> {
+    worker_close_settings_window(app).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_line_framing_roundtrips_and_ignores_noise() {
+        let req = RpcRequest {
+            id: 7,
+            method: "get_memory_stats".to_string(),
+            params: Value::Null,
+        };
+        let mut buf = Vec::new();
+        write_rpc_line(&mut buf, &req).expect("write rpc line");
+        let text = String::from_utf8(buf).expect("utf8");
+        let parsed: RpcRequest = decode_rpc_line(&text).expect("decode rpc");
+        assert_eq!(parsed.id, 7);
+        assert_eq!(parsed.method, "get_memory_stats");
+        assert!(decode_rpc_line::<RpcRequest>("random stdout log line\n").is_none());
+    }
+
+    #[test]
+    fn parses_settings_worker_cli_flags() {
+        let args: Vec<String> = [
+            "--worker",
+            "settings",
+            "--section",
+            "memory",
+            "--audit-close-secs=3",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let parsed = parse_settings_worker_args(&args);
+        assert_eq!(parsed.section.as_deref(), Some("memory"));
+        assert_eq!(parsed.audit_close_after_secs, Some(3));
+    }
+}

@@ -1,0 +1,44 @@
+[package]
+name = "prtsc-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Ultra-low-memory cross-platform screenshot, vector annotation, floating pin, OCR, scroll-capture, and screen-recording tool"
+
+[lib]
+name = "prtsc_tools_lib"
+crate-type = ["rlib"]
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "~2.7", features = [] }
+
+[dependencies]
+prtsc-canvas = { path = "../crates/prtsc-canvas" }
+prtsc-capture = { path = "../crates/prtsc-capture" }
+prtsc-core = { path = "../crates/prtsc-core" }
+prtsc-native-ui = { path = "../crates/prtsc-native-ui" }
+prtsc-ocr = { path = "../crates/prtsc-ocr" }
+prtsc-record = { path = "../crates/prtsc-record" }
+prtsc-scroll = { path = "../crates/prtsc-scroll" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "~2.12", features = ["macos-private-api", "protocol-asset", "tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Registry"] }
+
+[dev-dependencies]
+tempfile = "3"

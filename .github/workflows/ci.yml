@@ -1,0 +1,234 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-desktop:
+    name: Verify Desktop (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS arm64
+          - os: windows-latest
+            label: Windows x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify pure 7-bit ASCII source files
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const exts = new Set([
+            '.rs',
+            '.toml',
+            '.ts',
+            '.tsx',
+            '.js',
+            '.jsx',
+            '.mjs',
+            '.cjs',
+            '.css',
+            '.ps1',
+            '.yml',
+            '.yaml',
+          ]);
+          const skipDirs = new Set([
+            'target',
+            'node_modules',
+            'dist',
+            'dist-release',
+            'release-artifacts',
+            'release-stage',
+            '.git',
+          ]);
+          const offending = [];
+
+          function isAuditedFile(relPath, ext) {
+            if (exts.has(ext)) return true;
+            if (ext === '.json' && relPath.startsWith('src-tauri/')) return true;
+            return false;
+          }
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const fullPath = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                if (!skipDirs.has(entry.name)) {
+                  walk(fullPath);
+                }
+                continue;
+              }
+              if (!entry.isFile()) continue;
+              const relPath = path.relative('.', fullPath).split(path.sep).join('/');
+              const ext = path.extname(entry.name).toLowerCase();
+              if (!isAuditedFile(relPath, ext)) continue;
+              const buf = fs.readFileSync(fullPath);
+              for (let i = 0; i < buf.length; i += 1) {
+                if (buf[i] > 127) {
+                  offending.push(relPath);
+                  break;
+                }
+              }
+            }
+          }
+
+          walk('.');
+          if (offending.length > 0) {
+            console.error('Non-ASCII bytes found in:\n' + offending.join('\n'));
+            process.exit(1);
+          }
+          console.log('OK: all audited source files are pure 7-bit ASCII');
+          EOF
+
+      - name: Verify UI style drift invariants
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const errors = [];
+          const designPath = path.resolve('DESIGN.md');
+          if (!fs.existsSync(designPath)) {
+            errors.push('DESIGN.md not found at repository root');
+          } else {
+            const raw = fs.readFileSync(designPath, 'utf8');
+            const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+            if (!fm) {
+              errors.push('DESIGN.md missing YAML frontmatter');
+            } else {
+              if (!/^\s*preset:\s*["']?02-fluent-win11["']?\s*$/im.test(fm[1])) {
+                errors.push('DESIGN.md frontmatter must pin preset: 02-fluent-win11');
+              }
+              if (!/^\s*pinned:\s*true\s*$/im.test(fm[1])) {
+                errors.push('DESIGN.md frontmatter must declare pinned: true');
+              }
+            }
+          }
+
+          const scanExts = new Set(['.css', '.scss', '.tsx', '.jsx', '.ts']);
+          const skipDirs = new Set(['target', 'node_modules', 'dist', '.git']);
+          const files = [];
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const fullPath = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                if (!skipDirs.has(entry.name)) walk(fullPath);
+                continue;
+              }
+              if (entry.isFile() && scanExts.has(path.extname(entry.name).toLowerCase())) {
+                files.push(fullPath);
+              }
+            }
+          }
+
+          walk('.');
+
+          let hasLight = false;
+          let hasDark = false;
+          let hasFluentCue = false;
+
+          for (const file of files) {
+            const rel = path.relative('.', file).split(path.sep).join('/');
+            const content = fs.readFileSync(file, 'utf8');
+            const ext = path.extname(file).toLowerCase();
+            if (ext === '.css' || ext === '.scss') {
+              if (/:root/i.test(content)) hasLight = true;
+              if (/data-theme\s*=\s*["']?dark|(^|[^a-zA-Z0-9_-])\.dark\b|prefers-color-scheme:\s*dark/i.test(content)) {
+                hasDark = true;
+              }
+              if (/--fluent-mica|--fluent-ctl-stroke-b/i.test(content)) {
+                hasFluentCue = true;
+              }
+            }
+            const lines = content.split(/\r?\n/);
+            for (let i = 0; i < lines.length; i += 1) {
+              const line = lines[i];
+              if (/drift-ok/i.test(line)) continue;
+              if (/(primary.*rounded-full|rounded-full.*primary)/i.test(line)) {
+                errors.push(`${rel}:${i + 1}: pill primary button breaks 02-fluent-win11 4px radius`);
+              }
+              if (/border-radius\s*:\s*(2[0-9]|3[0-9])px/i.test(line)) {
+                errors.push(`${rel}:${i + 1}: oversized border-radius >= 20px breaks 02-fluent-win11`);
+              }
+            }
+          }
+
+          if (!hasLight || !hasDark) {
+            errors.push(`Dual-theme CSS parity missing: light=${hasLight}, dark=${hasDark}`);
+          }
+          if (!hasFluentCue) {
+            errors.push('Expected --fluent-mica or --fluent-ctl-stroke-b WinUI tokens in CSS');
+          }
+
+          if (errors.length > 0) {
+            console.error('Style drift check failed:\n' + errors.map((e) => '  - ' + e).join('\n'));
+            process.exit(1);
+          }
+          console.log('OK: style drift audit passed for 02-fluent-win11');
+          EOF
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: TypeScript typecheck
+        run: pnpm typecheck
+
+      - name: Frontend unit tests
+        run: pnpm test
+
+      - name: Build frontend bundle
+        run: pnpm build
+
+      - name: Rust Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Release build check
+        run: cargo build --workspace --release

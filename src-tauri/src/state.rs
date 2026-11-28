@@ -1,0 +1,808 @@
+//! Shared thread-safe desktop host state, atomic config persistence, clipboard/file output,
+//! history archiving, and ephemeral OCR/Scroll/Record supervisors.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use prtsc_capture::{CaptureBackend, PermissionStatus};
+use prtsc_core::clipboard::{
+    read_clipboard_image, write_clipboard_image_rgba, write_clipboard_text,
+};
+use prtsc_core::config::{
+    AppConfig, DataDirResolution, ImageFormat, LanguageSetting, RecordFormat as CoreRecordFormat,
+    ThemeSetting, config_path_in, format_filename,
+};
+use prtsc_core::geometry::RectI32;
+use prtsc_core::history::{HistoryItem, HistoryStore};
+use prtsc_core::image_buf::RgbaBuffer;
+use prtsc_core::memory::{MemorySnapshot, MemoryTracker};
+use prtsc_native_ui::{PinManager, PinSummary, UiLocale, UiTheme};
+use prtsc_ocr::{OcrRequest, OcrResponse, OcrSupervisor};
+use prtsc_record::{
+    RecordConfig as WorkerRecordConfig, RecordFormat as WorkerRecordFormat, RecordRegion,
+    RecordSupervisor, RecordWorkerSummary,
+};
+use prtsc_scroll::{
+    ScrollCaptureLoop, ScrollCaptureMode, ScrollDirection, ScrollLoopConfig, ScrollStepAction,
+    ScrollWheelTrigger, send_scroll_wheel,
+};
+use serde::{Deserialize, Serialize};
+use tauri_plugin_global_shortcut::Shortcut;
+use uuid::Uuid;
+
+/// Scroll capture preferences exposed to the Settings UI alongside [`AppConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrollSettings {
+    pub mode: ScrollCaptureMode,
+}
+
+/// Complete serializable desktop host configuration aligning 1:1 with the Settings frontend.
+///
+/// Flattens [`prtsc_core::config::AppConfig`] so `config.json` remains 100% readable by both
+/// `prtsc-core` and the Settings UI.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostAppConfig {
+    #[serde(flatten)]
+    pub core: AppConfig,
+    pub scroll: ScrollSettings,
+}
+
+impl HostAppConfig {
+    /// Sanitizes embedded core configuration bounds.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.core = self.core.sanitized();
+        self
+    }
+}
+
+/// Action bound to a registered global keyboard shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeyAction {
+    CaptureRegion,
+    CaptureLastRegion,
+    PinClipboard,
+    TogglePinsClickThrough,
+    ScrollCapture,
+    RecordScreen,
+}
+
+/// Platform metadata returned by `get_platform_info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformInfoDto {
+    pub os: String,
+    pub arch: String,
+    pub app_version: String,
+    pub portable_mode: bool,
+    pub data_dir: String,
+}
+
+/// Loads `HostAppConfig` from `data_dir/config.json`, falling back to sanitized defaults if absent.
+pub fn load_host_config_from(data_dir: &Path) -> Result<HostAppConfig, String> {
+    let path = config_path_in(data_dir);
+    if !path.exists() {
+        return Ok(HostAppConfig::default());
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|err| format!("failed to read config '{}': {err}", path.display()))?;
+    let parsed: HostAppConfig = serde_json::from_str(&raw)
+        .map_err(|err| format!("failed to parse config '{}': {err}", path.display()))?;
+    Ok(parsed.sanitized())
+}
+
+/// Atomically persists `HostAppConfig` to `data_dir/config.json`.
+pub fn save_host_config_to(data_dir: &Path, config: &HostAppConfig) -> Result<HostAppConfig, String> {
+    let clean = config.clone().sanitized();
+    let payload = serde_json::to_string_pretty(&clean)
+        .map_err(|err| format!("failed to serialize config: {err}"))?;
+    let path = config_path_in(data_dir);
+    write_bytes_atomic(&path, payload.as_bytes())?;
+    Ok(clean)
+}
+
+/// Atomically writes `bytes` to `target` via a unique sibling temporary file and rename.
+pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("target path has no parent: {}", target.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create directory '{}': {err}", parent.display()))?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::new_v4()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write '{}': {err}", tmp_path.display()));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if target.exists() {
+            let _ = fs::remove_file(target);
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to rename '{}' to '{}': {err}",
+            tmp_path.display(),
+            target.display()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Central application state managed by the Tauri v2 desktop host.
+pub struct HostState {
+    pub data_dir: PathBuf,
+    pub portable_mode: bool,
+    pub from_env: bool,
+    config: RwLock<HostAppConfig>,
+    history: Mutex<HistoryStore>,
+    pub memory_tracker: Arc<MemoryTracker>,
+    pub pin_manager: Mutex<PinManager>,
+    pub settings_supervisor: crate::settings_worker::SettingsSupervisor,
+    ocr_supervisor: Mutex<OcrSupervisor>,
+    record_supervisor: RecordSupervisor,
+    capture_backend: Box<dyn CaptureBackend>,
+    shortcut_map: RwLock<HashMap<Shortcut, HotkeyAction>>,
+    last_region: Mutex<Option<RectI32>>,
+    scroll_active: AtomicBool,
+    quitting: AtomicBool,
+}
+
+impl HostState {
+    /// Initializes host state from a resolved data directory and loaded configuration.
+    pub fn new(
+        resolution: DataDirResolution,
+        config: HostAppConfig,
+        capture_backend: Box<dyn CaptureBackend>,
+    ) -> Self {
+        let history = HistoryStore::new(&resolution.path, config.core.history.clone());
+        let ocr_ttl = config.core.ocr.worker_idle_ttl_secs;
+        Self {
+            data_dir: resolution.path,
+            portable_mode: resolution.portable_mode,
+            from_env: resolution.from_env,
+            config: RwLock::new(config),
+            history: Mutex::new(history),
+            memory_tracker: Arc::new(MemoryTracker::new()),
+            pin_manager: Mutex::new(PinManager::new()),
+            settings_supervisor: crate::settings_worker::SettingsSupervisor::new(),
+            ocr_supervisor: Mutex::new(OcrSupervisor::new(ocr_ttl)),
+            record_supervisor: RecordSupervisor::new(),
+            capture_backend,
+            shortcut_map: RwLock::new(HashMap::new()),
+            last_region: Mutex::new(None),
+            scroll_active: AtomicBool::new(false),
+            quitting: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns a cloned snapshot of the active configuration.
+    pub fn get_config(&self) -> Result<HostAppConfig, String> {
+        self.config
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|_| "config lock poisoned".to_string())
+    }
+
+    /// Saves updated configuration atomically, updating dependent subsystems.
+    pub fn save_config(&self, next: HostAppConfig) -> Result<(HostAppConfig, HostAppConfig), String> {
+        let prev = self.get_config()?;
+        let saved = save_host_config_to(&self.data_dir, &next)?;
+        {
+            let mut guard = self
+                .config
+                .write()
+                .map_err(|_| "config lock poisoned".to_string())?;
+            *guard = saved.clone();
+        }
+        if let Ok(mut hist) = self.history.lock() {
+            hist.set_config(saved.core.history.clone());
+        }
+        if saved.core.ocr.worker_idle_ttl_secs != prev.core.ocr.worker_idle_ttl_secs
+            && let Ok(mut sup) = self.ocr_supervisor.lock()
+        {
+            sup.shutdown();
+            *sup = OcrSupervisor::new(saved.core.ocr.worker_idle_ttl_secs);
+        }
+        Ok((prev, saved))
+    }
+
+    /// Returns static + runtime platform metadata for the Settings UI.
+    #[must_use]
+    pub fn platform_info(&self) -> PlatformInfoDto {
+        let os = if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "windows"
+        };
+        PlatformInfoDto {
+            os: os.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            portable_mode: self.portable_mode,
+            data_dir: self.data_dir.to_string_lossy().into_owned(),
+        }
+    }
+
+    /// Non-blocking OS permission query via the active capture backend.
+    #[must_use]
+    pub fn check_permissions(&self) -> PermissionStatus {
+        self.capture_backend.check_permissions()
+    }
+
+    /// Accesses the active capture backend.
+    #[must_use]
+    pub fn capture_backend(&self) -> &dyn CaptureBackend {
+        self.capture_backend.as_ref()
+    }
+
+    /// Synchronizes pin and worker liveness counters into `MemoryTracker` and samples OS RSS.
+    #[must_use]
+    pub fn memory_snapshot(&self) -> MemorySnapshot {
+        if let Ok(pins) = self.pin_manager.lock() {
+            self.memory_tracker
+                .set_pin_stats(pins.active_count(), pins.total_pixel_bytes());
+        }
+        let ocr_running = self
+            .ocr_supervisor
+            .lock()
+            .map(|sup| sup.is_worker_running())
+            .unwrap_or(false);
+        self.memory_tracker.set_ocr_worker_running(ocr_running);
+        self.memory_tracker
+            .set_record_worker_running(self.record_supervisor.is_worker_running());
+        self.memory_tracker
+            .set_settings_webview_open(self.settings_supervisor.is_open());
+        self.memory_tracker.snapshot()
+    }
+
+    /// Lists all active floating pins for Settings / Memory Diagnostics.
+    pub fn list_active_pins(&self) -> Result<Vec<PinSummary>, String> {
+        let pins = self
+            .pin_manager
+            .lock()
+            .map_err(|_| "pin manager lock poisoned".to_string())?;
+        Ok(pins.summaries())
+    }
+
+    /// Immediately compresses all uncompressed pin buffers to reclaim raw RGBA memory.
+    pub fn release_idle_pin_caches(&self) -> Result<MemorySnapshot, String> {
+        {
+            let mut pins = self
+                .pin_manager
+                .lock()
+                .map_err(|_| "pin manager lock poisoned".to_string())?;
+            let _ = pins.compress_all_now();
+        }
+        Ok(self.memory_snapshot())
+    }
+
+    /// Compresses pins that have been idle longer than `config.pin.compress_idle_after_secs`.
+    pub fn sweep_idle_pins(&self) -> usize {
+        let idle_secs = self
+            .get_config()
+            .map(|cfg| cfg.core.pin.compress_idle_after_secs)
+            .unwrap_or(30);
+        if idle_secs == 0 {
+            return 0;
+        }
+        let compressed = self
+            .pin_manager
+            .lock()
+            .map(|mut pins| pins.compress_idle_pins(Duration::from_secs(idle_secs)))
+            .unwrap_or(0);
+        let _ = self.memory_snapshot();
+        compressed
+    }
+
+    /// Lists recorded history items (always empty when history is disabled).
+    pub fn get_history_items(&self) -> Result<Vec<HistoryItem>, String> {
+        let hist = self
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        hist.list().map_err(|err| err.to_string())
+    }
+
+    /// Clears all archived history thumbnails and metadata.
+    pub fn clear_history(&self) -> Result<(), String> {
+        let hist = self
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        hist.clear().map_err(|err| err.to_string())
+    }
+
+    /// Records the most recently captured logical region for Repeat Last Region capture.
+    pub fn set_last_region(&self, region: RectI32) {
+        if let Ok(mut guard) = self.last_region.lock() {
+            *guard = Some(region);
+        }
+    }
+
+    /// Returns the most recently captured logical region, if any.
+    #[must_use]
+    pub fn last_region(&self) -> Option<RectI32> {
+        self.last_region.lock().ok().and_then(|g| *g)
+    }
+
+    /// Stores the active global shortcut-to-action lookup table.
+    pub fn replace_shortcut_map(&self, map: HashMap<Shortcut, HotkeyAction>) {
+        if let Ok(mut guard) = self.shortcut_map.write() {
+            *guard = map;
+        }
+    }
+
+    /// Resolves a pressed global shortcut to its configured [`HotkeyAction`].
+    #[must_use]
+    pub fn resolve_shortcut(&self, shortcut: &Shortcut) -> Option<HotkeyAction> {
+        self.shortcut_map
+            .read()
+            .ok()
+            .and_then(|map| map.get(shortcut).copied())
+    }
+
+    /// Writes `image` to the OS clipboard in Palex-compatible public PNG/CF_DIBV5 formats.
+    pub fn copy_image(&self, image: &RgbaBuffer, label: &str) -> Result<(), String> {
+        write_clipboard_image_rgba(image).map_err(|err| err.to_string())?;
+        self.record_history_best_effort(image, None, Some(label.to_string()));
+        Ok(())
+    }
+
+    /// Writes UTF-8 text (e.g., OCR output or sampled HEX color) to the OS clipboard.
+    pub fn copy_text(&self, text: &str) -> Result<(), String> {
+        write_clipboard_text(text).map_err(|err| err.to_string())
+    }
+
+    /// Reads an RGBA image from the OS clipboard, if present.
+    pub fn read_clipboard_image(&self) -> Result<Option<RgbaBuffer>, String> {
+        read_clipboard_image().map_err(|err| err.to_string())
+    }
+
+    /// Encodes and atomically saves `image` into the configured output directory.
+    pub fn save_image(&self, image: &RgbaBuffer, label: &str) -> Result<PathBuf, String> {
+        let cfg = self.get_config()?;
+        let output_dir = self.resolve_output_dir(&cfg);
+        let unix_secs = now_unix_secs();
+        let ext = cfg.core.output.format.extension();
+        let filename = format_filename(&cfg.core.output.filename_template, unix_secs, ext);
+        let target = unique_output_path(&output_dir, &filename);
+
+        let encoded = match cfg.core.output.format {
+            ImageFormat::Png => image.encode_png(),
+            ImageFormat::Jpeg => image.encode_jpeg(cfg.core.output.jpeg_quality),
+            ImageFormat::Webp => image.encode_webp(),
+        }
+        .map_err(|err| err.to_string())?;
+
+        write_bytes_atomic(&target, &encoded)?;
+        self.record_history_best_effort(
+            image,
+            Some(target.to_string_lossy().into_owned()),
+            Some(label.to_string()),
+        );
+        Ok(target)
+    }
+
+    /// Runs ephemeral OCR + QR recognition via `OcrSupervisor` and copies recognized output.
+    pub fn run_ocr(&self, image: &RgbaBuffer) -> Result<OcrResponse, String> {
+        let cfg = self.get_config()?;
+        let png_bytes = image.encode_png().map_err(|err| err.to_string())?;
+        let req = OcrRequest {
+            width: image.width(),
+            height: image.height(),
+            png_bytes,
+            languages: cfg.core.ocr.preferred_languages,
+            detect_qr: cfg.core.ocr.detect_qr,
+        };
+
+        let response = {
+            let sup = self
+                .ocr_supervisor
+                .lock()
+                .map_err(|_| "ocr supervisor lock poisoned".to_string())?;
+            sup.recognize(&req).map_err(|err| err.to_string())?
+        };
+
+        let _ = self.memory_snapshot();
+        let mut combined = response.full_text();
+        if combined.trim().is_empty() && !response.qr_codes.is_empty() {
+            combined = response
+                .qr_codes
+                .iter()
+                .map(|q| q.payload.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if !combined.trim().is_empty() {
+            let _ = write_clipboard_text(&combined);
+        }
+        Ok(response)
+    }
+
+    /// Returns `true` when the ephemeral recorder worker is currently active.
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.record_supervisor.is_worker_running()
+    }
+
+    /// Starts or stops the ephemeral `--worker record` subprocess.
+    /// Returns `Ok(Some(summary))` when stopping an active recording, or `Ok(None)` when started.
+    pub fn toggle_recording(
+        &self,
+        region: Option<RectI32>,
+    ) -> Result<Option<RecordWorkerSummary>, String> {
+        if self.record_supervisor.is_worker_running() {
+            let summary = self
+                .record_supervisor
+                .stop()
+                .map_err(|err| err.to_string())?;
+            let _ = self.memory_snapshot();
+            return Ok(Some(summary));
+        }
+
+        let cfg = self.get_config()?;
+        let format = match cfg.core.record.format {
+            CoreRecordFormat::Mp4 => WorkerRecordFormat::Mp4,
+            CoreRecordFormat::Gif => WorkerRecordFormat::Gif,
+        };
+        let ext = match format {
+            WorkerRecordFormat::Mp4 => "mp4",
+            WorkerRecordFormat::Gif => "gif",
+        };
+        let output_dir = self.resolve_output_dir(&cfg);
+        fs::create_dir_all(&output_dir).map_err(|err| {
+            format!(
+                "failed to create recording directory '{}': {err}",
+                output_dir.display()
+            )
+        })?;
+        let filename = format_filename(&cfg.core.output.filename_template, now_unix_secs(), ext);
+        let output_path = unique_output_path(&output_dir, &filename);
+
+        let rec_cfg = WorkerRecordConfig {
+            format,
+            output_path,
+            region: region.map(RecordRegion::from),
+            fps: cfg.core.record.fps,
+            max_duration_secs: cfg.core.record.max_duration_secs,
+        };
+
+        self.record_supervisor
+            .start(&rec_cfg)
+            .map_err(|err| err.to_string())?;
+        let _ = self.memory_snapshot();
+        Ok(None)
+    }
+
+    /// Executes a scrolling capture session over `region` (or primary display center if omitted),
+    /// stitching frames with bounded memory and saving the final lossless PNG.
+    pub fn run_scroll_capture(&self, region: Option<RectI32>) -> Result<PathBuf, String> {
+        if self
+            .scroll_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("scroll capture is already in progress".to_string());
+        }
+        let _guard = ScrollActiveGuard(&self.scroll_active);
+
+        let cfg = self.get_config()?;
+        let target_region = match region.or_else(|| self.last_region()) {
+            Some(r) if r.width > 0 && r.height > 0 => r,
+            _ => {
+                let displays = self
+                    .capture_backend
+                    .list_displays()
+                    .map_err(|err| err.to_string())?;
+                let primary = displays
+                    .iter()
+                    .find(|d| d.is_primary)
+                    .or_else(|| displays.first())
+                    .ok_or_else(|| "no active display found for scroll capture".to_string())?;
+                primary.bounds
+            }
+        };
+
+        let loop_cfg = ScrollLoopConfig {
+            mode: cfg.scroll.mode,
+            direction: ScrollDirection::Vertical,
+            ..ScrollLoopConfig::default()
+        };
+        let step_delay = loop_cfg.step_delay;
+        let scroll_delta = loop_cfg.scroll_delta_lines;
+        let max_steps = loop_cfg.max_frames.min(40);
+
+        let mut scroll_loop = ScrollCaptureLoop::new(loop_cfg);
+        scroll_loop.start().map_err(|err| err.to_string())?;
+        let trigger = ScrollWheelTrigger::from_explicit_user_action();
+
+        for _ in 0..max_steps {
+            let session = self
+                .capture_backend
+                .capture_all_displays(&[], false)
+                .map_err(|err| err.to_string())?;
+            let frame = session
+                .crop_virtual_rect(&target_region)
+                .map_err(|err| err.to_string())?;
+            drop(session);
+
+            match scroll_loop.push_frame(&frame).map_err(|err| err.to_string())? {
+                ScrollStepAction::Continue {
+                    should_send_scroll, ..
+                } => {
+                    if should_send_scroll {
+                        let _ =
+                            send_scroll_wheel(&trigger, ScrollDirection::Vertical, scroll_delta);
+                    }
+                    std::thread::sleep(step_delay);
+                }
+                ScrollStepAction::AutoStopped { .. }
+                | ScrollStepAction::MaxFramesReached { .. } => {
+                    break;
+                }
+            }
+        }
+
+        let output_dir = self.resolve_output_dir(&cfg);
+        fs::create_dir_all(&output_dir).map_err(|err| {
+            format!(
+                "failed to create output directory '{}': {err}",
+                output_dir.display()
+            )
+        })?;
+        let filename = format_filename(&cfg.core.output.filename_template, now_unix_secs(), "png");
+        let output_path = unique_output_path(&output_dir, &filename);
+
+        scroll_loop
+            .finish_to_png(&output_path)
+            .map_err(|err| err.to_string())?;
+
+        if cfg.core.capture.copy_on_finish
+            && let Ok(bytes) = fs::read(&output_path)
+            && let Ok(decoded) = RgbaBuffer::decode_png(&bytes)
+        {
+            let _ = write_clipboard_image_rgba(&decoded);
+            self.record_history_best_effort(
+                &decoded,
+                Some(output_path.to_string_lossy().into_owned()),
+                Some("scroll".to_string()),
+            );
+        }
+
+        Ok(output_path)
+    }
+
+    /// Resolves effective UI locale for native HUD overlays and menus.
+    #[must_use]
+    pub fn resolve_ui_locale(&self) -> UiLocale {
+        let lang = self
+            .get_config()
+            .map(|c| c.core.language)
+            .unwrap_or(LanguageSetting::Auto);
+        match lang {
+            LanguageSetting::ZhCn => UiLocale::ZhCn,
+            LanguageSetting::En => UiLocale::En,
+            LanguageSetting::Auto => {
+                if let Ok(env_lang) = std::env::var("LANG") {
+                    UiLocale::from_tag(&env_lang)
+                } else {
+                    UiLocale::En
+                }
+            }
+        }
+    }
+
+    /// Resolves effective UI theme for native HUD overlays.
+    #[must_use]
+    pub fn resolve_ui_theme(&self) -> UiTheme {
+        let theme = self
+            .get_config()
+            .map(|c| c.core.theme)
+            .unwrap_or(ThemeSetting::System);
+        match theme {
+            ThemeSetting::Light => UiTheme::Light,
+            ThemeSetting::Dark => UiTheme::Dark,
+            ThemeSetting::System => {
+                if crate::tray::is_os_dark_mode() {
+                    UiTheme::Dark
+                } else {
+                    UiTheme::Light
+                }
+            }
+        }
+    }
+
+    /// Marks the app as explicitly quitting so `RunEvent::ExitRequested` permits termination.
+    pub fn mark_quitting(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when explicit app quit has been initiated.
+    #[must_use]
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    /// Tears down all ephemeral workers and releases pin buffers before process exit.
+    pub fn shutdown(&self) {
+        self.mark_quitting();
+        self.settings_supervisor.shutdown();
+        if let Ok(sup) = self.ocr_supervisor.lock() {
+            sup.shutdown();
+        }
+        if self.record_supervisor.is_worker_running() {
+            let _ = self.record_supervisor.stop();
+        }
+        if let Ok(mut pins) = self.pin_manager.lock() {
+            let _ = pins.close_all();
+        }
+        self.memory_tracker.set_pin_stats(0, 0);
+        self.memory_tracker.set_ocr_worker_running(false);
+        self.memory_tracker.set_record_worker_running(false);
+        self.memory_tracker.set_settings_webview_open(false);
+    }
+
+    fn resolve_output_dir(&self, cfg: &HostAppConfig) -> PathBuf {
+        if let Some(ref custom) = cfg.core.output.save_dir {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if self.from_env || self.portable_mode {
+            return self.data_dir.join("captures");
+        }
+        default_pictures_dir().unwrap_or_else(|| self.data_dir.join("captures"))
+    }
+
+    fn record_history_best_effort(
+        &self,
+        image: &RgbaBuffer,
+        saved_path: Option<String>,
+        label: Option<String>,
+    ) {
+        if let Ok(hist) = self.history.lock() {
+            let _ = hist.record_capture(image, saved_path, label);
+        }
+    }
+}
+
+struct ScrollActiveGuard<'a>(&'a AtomicBool);
+
+impl Drop for ScrollActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unique_output_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("prtsc");
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png");
+    for suffix in 1..1000u32 {
+        let next = dir.join(format!("{stem}_{suffix}.{ext}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}_{}.{ext}", Uuid::new_v4()))
+}
+
+fn default_pictures_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures").join("prtsc-tools"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE")
+            .map(|h| PathBuf::from(h).join("Pictures").join("prtsc-tools"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures").join("prtsc-tools"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prtsc_capture::mock::MockCaptureBackend;
+
+    #[test]
+    fn host_config_roundtrips_with_scroll_and_core_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = HostAppConfig::default();
+        cfg.core.output.jpeg_quality = 250;
+        cfg.scroll.mode = ScrollCaptureMode::Manual;
+
+        let saved = save_host_config_to(dir.path(), &cfg).expect("save host config");
+        assert_eq!(saved.core.output.jpeg_quality, 100);
+        assert_eq!(saved.scroll.mode, ScrollCaptureMode::Manual);
+
+        let reloaded = load_host_config_from(dir.path()).expect("reload host config");
+        assert_eq!(reloaded, saved);
+
+        // Verify prtsc-core can also load the exact same file cleanly.
+        let core_only = prtsc_core::config::load_config_from(dir.path()).expect("core load");
+        assert_eq!(core_only, saved.core);
+    }
+
+    #[test]
+    fn memory_snapshot_tracks_pins_and_idle_cache_release() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolution = DataDirResolution {
+            path: dir.path().to_path_buf(),
+            portable_mode: false,
+            from_env: true,
+        };
+        let state = HostState::new(
+            resolution,
+            HostAppConfig::default(),
+            Box::new(MockCaptureBackend::new_4k()),
+        );
+
+        let buf = RgbaBuffer::new_solid(256, 256, [40, 120, 220, 255]).expect("solid buf");
+        let raw_bytes = buf.byte_len() as u64;
+        {
+            let mut pins = state.pin_manager.lock().expect("pin lock");
+            pins.create_pin(RectI32::new(10, 10, 256, 256), buf, 1.0);
+        }
+
+        let before = state.memory_snapshot();
+        assert_eq!(before.active_pins, 1);
+        assert_eq!(before.pin_pixel_bytes, raw_bytes);
+        assert!(!before.settings_webview_open);
+
+        let after = state
+            .release_idle_pin_caches()
+            .expect("release idle caches");
+        assert_eq!(after.active_pins, 1);
+        assert!(after.pin_pixel_bytes < raw_bytes / 10);
+
+        state.shutdown();
+        let final_snap = state.memory_snapshot();
+        assert_eq!(final_snap.active_pins, 0);
+        assert_eq!(final_snap.pin_pixel_bytes, 0);
+    }
+}
