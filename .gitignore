@@ -1,0 +1,11 @@
+/target/
+/node_modules/
+/dist/
+/dist-release/
+/release-artifacts/
+/release-stage/
+/prtsc-tools-data/
+/.DS_Store
+/.vscode/
+/.idea/
+*.log
