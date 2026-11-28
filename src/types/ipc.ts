@@ -1,0 +1,151 @@
+export type LanguagePref = "auto" | "en" | "zh-CN";
+export type ResolvedLocale = "en" | "zh-CN";
+export type ThemePref = "system" | "light" | "dark";
+export type ResolvedTheme = "light" | "dark";
+export type PlatformOs = "macos" | "windows";
+export type MagnifierFormat = "hex" | "rgb" | "hsl";
+export type PinScrollAction = "zoom" | "opacity";
+export type PinDoubleClickAction = "close" | "collapse";
+export type OutputFormat = "png" | "jpeg" | "webp";
+export type ScrollMode = "auto" | "manual";
+export type RecordFormat = "mp4" | "gif";
+export type RecordFps = 15 | 30 | 60;
+
+export type SettingsTabId =
+  | "general"
+  | "hotkeys"
+  | "capture-pin"
+  | "output-palex"
+  | "ocr-scroll"
+  | "recording"
+  | "memory";
+
+export interface HotkeysConfig {
+  capture_region: string;
+  capture_last_region: string;
+  pin_clipboard: string;
+  toggle_pins_clickthrough: string;
+  scroll_capture: string;
+  record_screen: string;
+}
+
+export type HotkeyActionKey = keyof HotkeysConfig;
+
+export interface CaptureConfig {
+  window_snap: boolean;
+  element_snap: boolean;
+  magnifier_format: MagnifierFormat;
+  copy_on_finish: boolean;
+}
+
+export interface PinConfig {
+  default_opacity: number;
+  scroll_action: PinScrollAction;
+  double_click_action: PinDoubleClickAction;
+  compress_idle_after_secs: number;
+  show_shadow: boolean;
+}
+
+export interface OutputConfig {
+  save_dir: string | null;
+  filename_template: string;
+  format: OutputFormat;
+  jpeg_quality: number;
+  palex_compatible_clipboard: boolean;
+}
+
+export interface HistoryConfig {
+  enabled: boolean;
+  max_items: number;
+  max_disk_mb: number;
+}
+
+export interface OcrConfig {
+  preferred_languages: string[];
+  worker_idle_ttl_secs: number;
+  detect_qr: boolean;
+}
+
+export interface ScrollConfig {
+  mode: ScrollMode;
+}
+
+export interface RecordConfig {
+  format: RecordFormat;
+  fps: number;
+  max_duration_secs: number;
+}
+
+export interface AppConfig {
+  language: LanguagePref;
+  theme: ThemePref;
+  launch_at_login: boolean;
+  hotkeys: HotkeysConfig;
+  capture: CaptureConfig;
+  pin: PinConfig;
+  output: OutputConfig;
+  history: HistoryConfig;
+  ocr: OcrConfig;
+  scroll: ScrollConfig;
+  record: RecordConfig;
+}
+
+export interface MemorySnapshot {
+  rss_bytes: number;
+  virtual_bytes: number;
+  active_pins: number;
+  pin_pixel_bytes: number;
+  live_buffer_bytes: number;
+  ocr_worker_running: boolean;
+  record_worker_running: boolean;
+  settings_webview_open: boolean;
+}
+
+export interface PinSummary {
+  id: number | string;
+  width: number;
+  height: number;
+  x?: number;
+  y?: number;
+  scale: number;
+  opacity: number;
+  rotation?: number;
+  flip_h?: boolean;
+  flip_v?: boolean;
+  click_through: boolean;
+  collapsed: boolean;
+  compressed: boolean;
+  memory_bytes: number;
+}
+
+export interface HistoryItem {
+  id: string;
+  created_at_ms: number;
+  width: number;
+  height: number;
+  format: string;
+  file_size_bytes: number;
+  thumbnail_path: string;
+  saved_path?: string | null;
+  label?: string | null;
+}
+
+export interface PlatformInfo {
+  os: PlatformOs;
+  arch: string;
+  app_version: string;
+  portable_mode: boolean;
+  data_dir: string;
+}
+
+export interface PermissionStatus {
+  screen_recording: boolean;
+  accessibility: boolean;
+}
+
+export interface QueryPreviewOverrides {
+  theme?: ResolvedTheme;
+  locale?: ResolvedLocale;
+  platform?: PlatformOs;
+  tab?: SettingsTabId;
+}

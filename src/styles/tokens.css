@@ -1,0 +1,190 @@
+/* ============================================================================
+   UI Style Preset: 02-fluent-win11 (Windows 11 Fluent / WinUI 3)
+   Accent (Light / Dark): #0067c0 / #60cdff
+   Depth Physics: Mica shell + inset layer + bottom-stroke controls + Acrylic
+   Supports: :root[data-theme="light"|"dark"] and .dark class
+   ============================================================================ */
+
+:root {
+  --ui-font-sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --ui-font-display: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --ui-font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "Microsoft YaHei UI", monospace;
+
+  --ui-space-unit: 4px;
+  --ui-titlebar-h: 48px;
+  --ui-sidebar-w: 264px;
+  --ui-row-h: 52px;
+
+  --ui-radius-xs: 3px;
+  --ui-radius-sm: 4px;
+  --ui-radius-md: 6px;
+  --ui-radius-lg: 8px;
+  --ui-radius-xl: 8px;
+  --ui-radius-pill: 9999px;
+
+  --ui-ease: cubic-bezier(0.1, 0.9, 0.2, 1);
+  --ui-ease-fast: 150ms cubic-bezier(0, 0, 0, 1);
+}
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Unified semantic surfaces */
+  --ui-bg-chrome: #f3f3f3;
+  --ui-bg-sidebar: #f3f3f3;
+  --ui-bg-canvas: #fbfbfb;
+  --ui-bg-surface: #ffffff;
+  --ui-bg-elevated: #f9f9f9;
+  --ui-bg-subtle: #f3f3f3;
+  --ui-bg-inset: rgba(0, 0, 0, 0.055);
+  --ui-bg-control: rgba(255, 255, 255, 0.75);
+  --ui-bg-hover: rgba(0, 0, 0, 0.045);
+  --ui-bg-press: rgba(0, 0, 0, 0.03);
+  --ui-bg-selected: rgba(0, 103, 192, 0.09);
+
+  /* Unified semantic borders */
+  --ui-border-subtle: rgba(0, 0, 0, 0.08);
+  --ui-border-control: rgba(0, 0, 0, 0.06);
+  --ui-border-strong: rgba(0, 0, 0, 0.16);
+
+  /* Unified semantic typography */
+  --ui-text-primary: #1a1a1a;
+  --ui-text-secondary: #545454;
+  --ui-text-muted: #666666;
+
+  /* Unified semantic accent */
+  --ui-accent: #0067c0;
+  --ui-accent-hover: #1975c5;
+  --ui-accent-text: #005a9e;
+  --ui-on-accent: #ffffff;
+  --ui-accent-soft: rgba(0, 103, 192, 0.1);
+  --ui-accent-border: rgba(0, 103, 192, 0.35);
+
+  /* Unified semantic status */
+  --ui-ok: #0f7b0f;
+  --ui-ok-soft: rgba(15, 123, 15, 0.1);
+  --ui-warn: #9d5d00;
+  --ui-warn-soft: rgba(157, 93, 0, 0.1);
+  --ui-danger: #c42b1c;
+  --ui-danger-soft: rgba(196, 43, 28, 0.08);
+
+  /* Focus, scrim, shadows, toast */
+  --ui-focus: #000000;
+  --ui-scrim: rgba(0, 0, 0, 0.3);
+  --ui-shadow-card: none;
+  --ui-shadow-control: none;
+  --ui-shadow-popover: 0 16px 32px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.12);
+  --ui-shadow-modal: 0 32px 64px rgba(0, 0, 0, 0.26), 0 2px 21px rgba(0, 0, 0, 0.18);
+  --ui-toast-bg: #2b2b2b;
+  --ui-toast-fg: #ffffff;
+
+  /* Preset signature tokens */
+  --fluent-mica-t1: rgba(0, 103, 192, 0.075);
+  --fluent-mica-t2: rgba(142, 96, 214, 0.06);
+  --fluent-layer-stroke: rgba(0, 0, 0, 0.1);
+  --fluent-ctl-bg-h: #f6f6f6;
+  --fluent-ctl-bg-p: #f1f1f1;
+  --fluent-ctl-stroke-b: rgba(0, 0, 0, 0.17);
+  --fluent-input-b: rgba(0, 0, 0, 0.46);
+  --fluent-accent-press: #3183ca;
+  --fluent-nav-sel: rgba(0, 0, 0, 0.06);
+  --fluent-sw-off-stroke: rgba(0, 0, 0, 0.6);
+  --fluent-sw-knob-off: rgba(0, 0, 0, 0.62);
+  --fluent-seg-thumb: #ffffff;
+  --fluent-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+  --fluent-flyout-bg: rgba(249, 249, 249, 0.8);
+  --fluent-flyout-stroke: rgba(0, 0, 0, 0.12);
+  --fluent-dialog-foot: #f3f3f3;
+}
+
+:root[data-theme="dark"],
+.dark {
+  color-scheme: dark;
+
+  /* Unified semantic surfaces */
+  --ui-bg-chrome: #202020;
+  --ui-bg-sidebar: #202020;
+  --ui-bg-canvas: #2b2b2b;
+  --ui-bg-surface: #343434;
+  --ui-bg-elevated: #2b2b2b;
+  --ui-bg-subtle: #202020;
+  --ui-bg-inset: rgba(255, 255, 255, 0.07);
+  --ui-bg-control: rgba(255, 255, 255, 0.065);
+  --ui-bg-hover: rgba(255, 255, 255, 0.06);
+  --ui-bg-press: rgba(255, 255, 255, 0.04);
+  --ui-bg-selected: rgba(96, 205, 255, 0.12);
+
+  /* Unified semantic borders */
+  --ui-border-subtle: rgba(255, 255, 255, 0.08);
+  --ui-border-control: rgba(255, 255, 255, 0.1);
+  --ui-border-strong: rgba(255, 255, 255, 0.2);
+
+  /* Unified semantic typography */
+  --ui-text-primary: #ffffff;
+  --ui-text-secondary: #d0d0d0;
+  --ui-text-muted: #adadad;
+
+  /* Unified semantic accent */
+  --ui-accent: #60cdff;
+  --ui-accent-hover: #58b9e3;
+  --ui-accent-text: #60cdff;
+  --ui-on-accent: #0a0a0a;
+  --ui-accent-soft: rgba(96, 205, 255, 0.13);
+  --ui-accent-border: rgba(96, 205, 255, 0.4);
+
+  /* Unified semantic status */
+  --ui-ok: #6ccb5f;
+  --ui-ok-soft: rgba(108, 203, 95, 0.14);
+  --ui-warn: #fce100;
+  --ui-warn-soft: rgba(252, 225, 0, 0.12);
+  --ui-danger: #ff99a4;
+  --ui-danger-soft: rgba(255, 153, 164, 0.13);
+
+  /* Focus, scrim, shadows, toast */
+  --ui-focus: #ffffff;
+  --ui-scrim: rgba(0, 0, 0, 0.5);
+  --ui-shadow-card: none;
+  --ui-shadow-control: none;
+  --ui-shadow-popover: 0 16px 32px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --ui-shadow-modal: 0 32px 64px rgba(0, 0, 0, 0.6), 0 2px 21px rgba(0, 0, 0, 0.45);
+  --ui-toast-bg: #343434;
+  --ui-toast-fg: #ffffff;
+
+  /* Preset signature tokens */
+  --fluent-mica-t1: rgba(96, 205, 255, 0.06);
+  --fluent-mica-t2: rgba(160, 120, 255, 0.065);
+  --fluent-layer-stroke: rgba(255, 255, 255, 0.07);
+  --fluent-ctl-bg-h: rgba(255, 255, 255, 0.095);
+  --fluent-ctl-bg-p: rgba(255, 255, 255, 0.045);
+  --fluent-ctl-stroke-b: rgba(255, 255, 255, 0.06);
+  --fluent-input-b: rgba(255, 255, 255, 0.56);
+  --fluent-accent-press: #4ea3c8;
+  --fluent-nav-sel: rgba(255, 255, 255, 0.08);
+  --fluent-sw-off-stroke: rgba(255, 255, 255, 0.6);
+  --fluent-sw-knob-off: rgba(255, 255, 255, 0.8);
+  --fluent-seg-thumb: rgba(255, 255, 255, 0.16);
+  --fluent-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --fluent-flyout-bg: rgba(44, 44, 44, 0.78);
+  --fluent-flyout-stroke: rgba(255, 255, 255, 0.1);
+  --fluent-dialog-foot: #202020;
+}
+
+.ui-mica-backdrop {
+  background-color: var(--ui-bg-chrome);
+  background-image:
+    radial-gradient(1100px 620px at 6% -8%, var(--fluent-mica-t1), transparent 62%),
+    radial-gradient(900px 640px at 104% 108%, var(--fluent-mica-t2), transparent 60%);
+  background-attachment: fixed;
+}
+
+.ui-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-theme-transition,
+  .ui-theme-transition * {
+    transition-duration: 0.001ms !important;
+  }
+}

@@ -1,0 +1,428 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  resolveEffectiveLocale,
+  resolveEffectiveTheme,
+  resolveQueryOverrides,
+} from "./lib/format";
+import { createTranslator } from "./lib/i18n";
+import {
+  checkPermissions,
+  clearHistory,
+  closeAllPins,
+  closeSettingsWindow,
+  getConfig,
+  getHistoryItems,
+  getMemoryStats,
+  getPlatformInfo,
+  isTauriRuntime,
+  listActivePins,
+  releaseIdlePinCaches,
+  saveConfig,
+  triggerCapture,
+  triggerPinClipboard,
+} from "./lib/ipc";
+import type {
+  AppConfig,
+  HistoryItem,
+  MemorySnapshot,
+  PermissionStatus,
+  PinSummary,
+  PlatformInfo,
+  PlatformOs,
+  ResolvedLocale,
+  ResolvedTheme,
+  SettingsTabId,
+} from "./types/ipc";
+import { Sidebar } from "./components/Sidebar";
+import { TitleBar } from "./components/TitleBar";
+import { GeneralView } from "./views/GeneralView";
+import { HotkeysView } from "./views/HotkeysView";
+import { CapturePinView } from "./views/CapturePinView";
+import { OutputPalexView } from "./views/OutputPalexView";
+import { OcrScrollView } from "./views/OcrScrollView";
+import { RecordingView } from "./views/RecordingView";
+import { MemoryView } from "./views/MemoryView";
+
+function readSystemDarkPreference(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
+export function App() {
+  const queryOverrides = useMemo(
+    () =>
+      resolveQueryOverrides(
+        typeof window !== "undefined" ? window.location.search : "",
+      ),
+    [],
+  );
+
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(
+    queryOverrides.tab ?? "general",
+  );
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
+  const [permissions, setPermissions] = useState<PermissionStatus | null>(null);
+  const [memory, setMemory] = useState<MemorySnapshot | null>(null);
+  const [pins, setPins] = useState<PinSummary[]>([]);
+  const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [systemDark, setSystemDark] = useState<boolean>(readSystemDarkPreference);
+  const [manualThemeOverride, setManualThemeOverride] = useState<
+    ResolvedTheme | undefined
+  >(queryOverrides.theme);
+  const [manualLocaleOverride, setManualLocaleOverride] = useState<
+    ResolvedLocale | undefined
+  >(queryOverrides.locale);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const toastTimerRef = useRef<number | null>(null);
+  const previewMode = !isTauriRuntime();
+
+  const effectivePlatform: PlatformOs =
+    queryOverrides.platform ?? platformInfo?.os ?? "macos";
+
+  const effectiveTheme: ResolvedTheme = resolveEffectiveTheme(
+    config?.theme ?? "system",
+    systemDark,
+    manualThemeOverride,
+  );
+
+  const effectiveLocale: ResolvedLocale = resolveEffectiveLocale(
+    config?.language ?? "auto",
+    typeof navigator !== "undefined" ? navigator.language : "en",
+    manualLocaleOverride,
+  );
+
+  const t = useMemo(() => createTranslator(effectiveLocale), [effectiveLocale]);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = (event: MediaQueryListEvent) => {
+      setSystemDark(event.matches);
+    };
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute("data-theme", effectiveTheme);
+    root.setAttribute("data-platform", effectivePlatform);
+    root.lang = effectiveLocale;
+    root.classList.toggle("dark", effectiveTheme === "dark");
+  }, [effectiveTheme, effectivePlatform, effectiveLocale]);
+
+  const loadAllData = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const info = await getPlatformInfo();
+      const osHint = queryOverrides.platform ?? info.os;
+      const [cfg, perms, mem, activePins, history] = await Promise.all([
+        getConfig(osHint),
+        checkPermissions(),
+        getMemoryStats(),
+        listActivePins(),
+        getHistoryItems(),
+      ]);
+      setPlatformInfo(info);
+      setConfig(cfg);
+      setPermissions(perms);
+      setMemory(mem);
+      setPins(activePins);
+      setHistoryItems(history);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLoadError(msg);
+    } finally {
+      setLoading(false);
+    }
+  }, [queryOverrides.platform]);
+
+  useEffect(() => {
+    void loadAllData();
+  }, [loadAllData]);
+
+  const refreshTelemetry = useCallback(async () => {
+    try {
+      const [mem, activePins] = await Promise.all([
+        getMemoryStats(),
+        listActivePins(),
+      ]);
+      setMemory(mem);
+      setPins(activePins);
+    } catch {
+      // Ignore transient telemetry polling failures.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== "memory" || loading) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      void refreshTelemetry();
+    }, 3000);
+    return () => window.clearInterval(id);
+  }, [activeTab, loading, refreshTelemetry]);
+
+  const handleUpdateConfig = useCallback(
+    (updater: (prev: AppConfig) => AppConfig) => {
+      setConfig((prev) => {
+        if (!prev) {
+          return prev;
+        }
+        const next = updater(prev);
+        if (next === prev) {
+          return prev;
+        }
+        if (next.theme !== prev.theme) {
+          setManualThemeOverride(undefined);
+        }
+        if (next.language !== prev.language) {
+          setManualLocaleOverride(undefined);
+        }
+        void saveConfig(next)
+          .then(async (saved) => {
+            setConfig(saved);
+            if (saved.history.enabled !== prev.history.enabled) {
+              const items = await getHistoryItems();
+              setHistoryItems(items);
+            }
+            showToast(t("app.saved"));
+          })
+          .catch((err) => {
+            const reason = err instanceof Error ? err.message : String(err);
+            showToast(t("app.saveError", { reason }));
+          });
+        return next;
+      });
+    },
+    [showToast, t],
+  );
+
+  const handleToggleThemeQuick = useCallback(() => {
+    const nextTheme: ResolvedTheme = effectiveTheme === "dark" ? "light" : "dark";
+    setManualThemeOverride(nextTheme);
+    if (config) {
+      handleUpdateConfig((prev) => ({ ...prev, theme: nextTheme }));
+    }
+  }, [config, effectiveTheme, handleUpdateConfig]);
+
+  const handleToggleLocaleQuick = useCallback(() => {
+    const nextLocale: ResolvedLocale = effectiveLocale === "zh-CN" ? "en" : "zh-CN";
+    setManualLocaleOverride(nextLocale);
+    if (config) {
+      handleUpdateConfig((prev) => ({ ...prev, language: nextLocale }));
+    }
+  }, [config, effectiveLocale, handleUpdateConfig]);
+
+  const handleQuickCapture = useCallback(() => {
+    void triggerCapture().then(() => {
+      showToast(t("titlebar.captureTriggered"));
+    });
+  }, [showToast, t]);
+
+  const handleQuickPin = useCallback(() => {
+    void triggerPinClipboard().then(async () => {
+      await refreshTelemetry();
+      showToast(t("titlebar.pinTriggered"));
+    });
+  }, [refreshTelemetry, showToast, t]);
+
+  const handleRefreshPermissions = useCallback(() => {
+    void checkPermissions().then((perms) => {
+      setPermissions(perms);
+      showToast(t("general.permissionsRefreshed"));
+    });
+  }, [showToast, t]);
+
+  const handleClearHistory = useCallback(() => {
+    void clearHistory().then(() => {
+      setHistoryItems([]);
+      showToast(t("outputPalex.historyCleared"));
+    });
+  }, [showToast, t]);
+
+  const handleReleaseIdleCaches = useCallback(() => {
+    void releaseIdlePinCaches().then(async (mem) => {
+      setMemory(mem);
+      const activePins = await listActivePins();
+      setPins(activePins);
+      showToast(t("memory.releasedToast"));
+    });
+  }, [showToast, t]);
+
+  const handleCloseAllPins = useCallback(() => {
+    void closeAllPins().then(async (count) => {
+      await refreshTelemetry();
+      showToast(t("memory.closedPinsToast", { count }));
+    });
+  }, [refreshTelemetry, showToast, t]);
+
+  const handleCloseWindow = useCallback(() => {
+    if (isTauriRuntime()) {
+      void closeSettingsWindow();
+    } else {
+      showToast(t("titlebar.closePreviewNote"));
+    }
+  }, [showToast, t]);
+
+  return (
+    <div className="app-shell ui-mica-backdrop">
+      <a href="#main-content-heading" className="skip-link">
+        {t("app.skipToContent")}
+      </a>
+
+      <TitleBar
+        t={t}
+        platform={effectivePlatform}
+        theme={effectiveTheme}
+        locale={effectiveLocale}
+        memory={memory}
+        onQuickCapture={handleQuickCapture}
+        onQuickPin={handleQuickPin}
+        onOpenMemoryTab={() => setActiveTab("memory")}
+        onToggleTheme={handleToggleThemeQuick}
+        onToggleLocale={handleToggleLocaleQuick}
+        onCloseWindow={handleCloseWindow}
+      />
+
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        t={t}
+        platformInfo={platformInfo}
+        previewMode={previewMode}
+      />
+
+      <main className="app-canvas">
+        {loading ? (
+          <div className="state-center">
+            <progress aria-label={t("app.loading")} />
+            <span>{t("app.loading")}</span>
+          </div>
+        ) : loadError || !config ? (
+          <div className="state-center" role="alert">
+            <h1 className="pane-title">{t("app.loadErrorTitle")}</h1>
+            <p className="pane-desc">{loadError ?? ""}</p>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void loadAllData()}
+            >
+              {t("app.loadErrorRetry")}
+            </button>
+          </div>
+        ) : (
+          <div className="canvas-scroll">
+            {activeTab === "general" ? (
+              <GeneralView
+                config={config}
+                platform={effectivePlatform}
+                platformInfo={platformInfo}
+                permissions={permissions}
+                t={t}
+                onUpdateConfig={handleUpdateConfig}
+                onRefreshPermissions={handleRefreshPermissions}
+                onNotify={showToast}
+              />
+            ) : null}
+
+            {activeTab === "hotkeys" ? (
+              <HotkeysView
+                config={config}
+                platform={effectivePlatform}
+                t={t}
+                onUpdateConfig={handleUpdateConfig}
+                onNotify={showToast}
+              />
+            ) : null}
+
+            {activeTab === "capture-pin" ? (
+              <CapturePinView
+                config={config}
+                t={t}
+                onUpdateConfig={handleUpdateConfig}
+              />
+            ) : null}
+
+            {activeTab === "output-palex" ? (
+              <OutputPalexView
+                config={config}
+                locale={effectiveLocale}
+                historyItems={historyItems}
+                t={t}
+                onUpdateConfig={handleUpdateConfig}
+                onClearHistory={handleClearHistory}
+              />
+            ) : null}
+
+            {activeTab === "ocr-scroll" ? (
+              <OcrScrollView
+                config={config}
+                t={t}
+                onUpdateConfig={handleUpdateConfig}
+              />
+            ) : null}
+
+            {activeTab === "recording" ? (
+              <RecordingView
+                config={config}
+                t={t}
+                onUpdateConfig={handleUpdateConfig}
+              />
+            ) : null}
+
+            {activeTab === "memory" ? (
+              <MemoryView
+                memory={memory}
+                pins={pins}
+                t={t}
+                onRefresh={() => {
+                  void refreshTelemetry().then(() => {
+                    showToast(t("memory.refreshed"));
+                  });
+                }}
+                onReleaseIdleCaches={handleReleaseIdleCaches}
+                onCloseAllPins={handleCloseAllPins}
+                onCloseSettingsWindow={handleCloseWindow}
+              />
+            ) : null}
+          </div>
+        )}
+      </main>
+
+      <div className="toast-container" aria-live="polite" aria-atomic="true">
+        {toast ? <div className="toast-pill">{toast}</div> : null}
+      </div>
+    </div>
+  );
+}
+export default App;

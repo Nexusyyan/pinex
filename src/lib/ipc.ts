@@ -1,0 +1,454 @@
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type {
+  AppConfig,
+  HistoryItem,
+  MemorySnapshot,
+  PermissionStatus,
+  PinSummary,
+  PlatformInfo,
+  PlatformOs,
+} from "../types/ipc";
+import { getDefaultHotkeys, resolveQueryOverrides } from "./format";
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && typeof window.__TAURI_INTERNALS__ !== "undefined";
+}
+
+function detectBrowserPlatform(): PlatformOs {
+  if (typeof navigator === "undefined") {
+    return "macos";
+  }
+  const ua = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`.toLowerCase();
+  return ua.includes("win") ? "windows" : "macos";
+}
+
+function resolveMockPlatform(explicit?: PlatformOs): PlatformOs {
+  if (explicit) {
+    return explicit;
+  }
+  if (typeof window !== "undefined") {
+    const override = resolveQueryOverrides(window.location.search).platform;
+    if (override) {
+      return override;
+    }
+  }
+  return detectBrowserPlatform();
+}
+
+function buildMockPlatformInfo(os: PlatformOs): PlatformInfo {
+  const isMac = os === "macos";
+  return {
+    os,
+    arch: isMac ? "aarch64" : "x86_64",
+    app_version: "0.1.0",
+    portable_mode: false,
+    data_dir: isMac
+      ? "~/Library/Application Support/io.github.nexusyyan.prtsc-tools"
+      : "C:\\Users\\demo\\AppData\\Roaming\\prtsc-tools",
+  };
+}
+
+function buildMockHistoryItems(os: PlatformOs): HistoryItem[] {
+  const isMac = os === "macos";
+  return [
+    {
+      id: "hist-01",
+      created_at_ms: Date.now() - 4 * 60 * 1000,
+      width: 1920,
+      height: 1080,
+      format: "webp",
+      file_size_bytes: 482_304,
+      thumbnail_path: isMac
+        ? "~/Library/Application Support/io.github.nexusyyan.prtsc-tools/history/hist-01.webp"
+        : "C:\\Users\\demo\\AppData\\Roaming\\prtsc-tools\\history\\hist-01.webp",
+      saved_path: isMac
+        ? "~/Pictures/prtsc-tools/prtsc_20261128_194800.png"
+        : "C:\\Users\\demo\\Pictures\\prtsc-tools\\prtsc_20261128_194800.png",
+      label: "capture",
+    },
+    {
+      id: "hist-02",
+      created_at_ms: Date.now() - 28 * 60 * 1000,
+      width: 1120,
+      height: 4680,
+      format: "webp",
+      file_size_bytes: 1_248_910,
+      thumbnail_path: isMac
+        ? "~/Library/Application Support/io.github.nexusyyan.prtsc-tools/history/hist-02.webp"
+        : "C:\\Users\\demo\\AppData\\Roaming\\prtsc-tools\\history\\hist-02.webp",
+      saved_path: isMac
+        ? "~/Pictures/prtsc-tools/prtsc_20261128_192412.png"
+        : "C:\\Users\\demo\\Pictures\\prtsc-tools\\prtsc_20261128_192412.png",
+      label: "scroll",
+    },
+  ];
+}
+
+export function createDefaultConfig(platform: PlatformOs = "macos"): AppConfig {
+  return {
+    language: "auto",
+    theme: "system",
+    launch_at_login: false,
+    hotkeys: getDefaultHotkeys(platform),
+    capture: {
+      window_snap: true,
+      element_snap: false,
+      magnifier_format: "hex",
+      copy_on_finish: true,
+    },
+    pin: {
+      default_opacity: 1.0,
+      scroll_action: "zoom",
+      double_click_action: "close",
+      compress_idle_after_secs: 30,
+      show_shadow: true,
+    },
+    output: {
+      save_dir: null,
+      filename_template: "prtsc_{yyyy}{MM}{dd}_{HH}{mm}{ss}",
+      format: "png",
+      jpeg_quality: 90,
+      palex_compatible_clipboard: true,
+    },
+    history: {
+      enabled: false,
+      max_items: 30,
+      max_disk_mb: 64,
+    },
+    ocr: {
+      preferred_languages: ["zh-Hans", "en-US"],
+      worker_idle_ttl_secs: 15,
+      detect_qr: true,
+    },
+    scroll: {
+      mode: "auto",
+    },
+    record: {
+      format: "mp4",
+      fps: 30,
+      max_duration_secs: 300,
+    },
+  };
+}
+
+export function normalizeAppConfig(
+  raw: Partial<AppConfig> | null | undefined,
+  platform: PlatformOs = "macos",
+): AppConfig {
+  const defaults = createDefaultConfig(platform);
+  if (!raw) {
+    return defaults;
+  }
+  return {
+    language: raw.language ?? defaults.language,
+    theme: raw.theme ?? defaults.theme,
+    launch_at_login: raw.launch_at_login ?? defaults.launch_at_login,
+    hotkeys: {
+      ...defaults.hotkeys,
+      ...(raw.hotkeys ?? {}),
+    },
+    capture: {
+      ...defaults.capture,
+      ...(raw.capture ?? {}),
+    },
+    pin: {
+      ...defaults.pin,
+      ...(raw.pin ?? {}),
+    },
+    output: {
+      ...defaults.output,
+      ...(raw.output ?? {}),
+    },
+    history: {
+      ...defaults.history,
+      ...(raw.history ?? {}),
+    },
+    ocr: {
+      ...defaults.ocr,
+      ...(raw.ocr ?? {}),
+      preferred_languages:
+        raw.ocr?.preferred_languages && raw.ocr.preferred_languages.length > 0
+          ? [...raw.ocr.preferred_languages]
+          : [...defaults.ocr.preferred_languages],
+    },
+    scroll: {
+      ...defaults.scroll,
+      ...(raw.scroll ?? {}),
+    },
+    record: {
+      ...defaults.record,
+      ...(raw.record ?? {}),
+    },
+  };
+}
+
+interface MockState {
+  config: AppConfig;
+  configDirty: boolean;
+  pins: PinSummary[];
+  history: HistoryItem[];
+  historyCleared: boolean;
+  permissions: PermissionStatus;
+  platform: PlatformInfo;
+  rssBytes: number;
+  virtualBytes: number;
+  liveBufferBytes: number;
+  ocrWorkerRunning: boolean;
+  recordWorkerRunning: boolean;
+}
+
+function createInitialMockState(): MockState {
+  const os = resolveMockPlatform();
+  return {
+    config: createDefaultConfig(os),
+    configDirty: false,
+    pins: [
+      {
+        id: 1,
+        width: 1280,
+        height: 720,
+        x: 160,
+        y: 120,
+        scale: 1.0,
+        opacity: 1.0,
+        rotation: 0,
+        flip_h: false,
+        flip_v: false,
+        click_through: false,
+        collapsed: false,
+        compressed: false,
+        memory_bytes: 3_686_400,
+      },
+      {
+        id: 2,
+        width: 840,
+        height: 520,
+        x: 520,
+        y: 260,
+        scale: 0.85,
+        opacity: 0.92,
+        rotation: 0,
+        flip_h: false,
+        flip_v: false,
+        click_through: true,
+        collapsed: false,
+        compressed: true,
+        memory_bytes: 214_820,
+      },
+    ],
+    history: buildMockHistoryItems(os),
+    historyCleared: false,
+    permissions: {
+      screen_recording: true,
+      accessibility: false,
+    },
+    platform: buildMockPlatformInfo(os),
+    rssBytes: 14_889_780,
+    virtualBytes: 428_867_584,
+    liveBufferBytes: 0,
+    ocrWorkerRunning: false,
+    recordWorkerRunning: false,
+  };
+}
+
+let mockState: MockState = createInitialMockState();
+
+export function resetMockIpcState(): void {
+  mockState = createInitialMockState();
+}
+
+function buildMockMemorySnapshot(): MemorySnapshot {
+  const pinPixelBytes = mockState.pins.reduce((sum, pin) => sum + pin.memory_bytes, 0);
+  return {
+    rss_bytes: mockState.rssBytes + pinPixelBytes,
+    virtual_bytes: mockState.virtualBytes,
+    active_pins: mockState.pins.length,
+    pin_pixel_bytes: pinPixelBytes,
+    live_buffer_bytes: mockState.liveBufferBytes,
+    ocr_worker_running: mockState.ocrWorkerRunning,
+    record_worker_running: mockState.recordWorkerRunning,
+    settings_webview_open: true,
+  };
+}
+
+export async function getConfig(platformHint?: PlatformOs): Promise<AppConfig> {
+  const effectiveOs = resolveMockPlatform(platformHint);
+  if (isTauriRuntime()) {
+    const raw = await invoke<Partial<AppConfig>>("get_config");
+    return normalizeAppConfig(raw, effectiveOs);
+  }
+  if (!mockState.configDirty) {
+    mockState.config = createDefaultConfig(effectiveOs);
+  }
+  return structuredClone(mockState.config);
+}
+
+export async function saveConfig(config: AppConfig): Promise<AppConfig> {
+  if (isTauriRuntime()) {
+    const saved = await invoke<Partial<AppConfig>>("save_config", { config });
+    return normalizeAppConfig(
+      {
+        ...saved,
+        scroll: saved.scroll ?? config.scroll,
+      },
+      mockState.platform.os,
+    );
+  }
+  mockState.config = structuredClone(config);
+  mockState.configDirty = true;
+  return structuredClone(mockState.config);
+}
+
+export async function getMemoryStats(): Promise<MemorySnapshot> {
+  if (isTauriRuntime()) {
+    return await invoke<MemorySnapshot>("get_memory_stats");
+  }
+  return buildMockMemorySnapshot();
+}
+
+export async function listActivePins(): Promise<PinSummary[]> {
+  if (isTauriRuntime()) {
+    return await invoke<PinSummary[]>("list_active_pins");
+  }
+  return structuredClone(mockState.pins);
+}
+
+export async function closeAllPins(): Promise<number> {
+  if (isTauriRuntime()) {
+    return await invoke<number>("close_all_pins");
+  }
+  const closed = mockState.pins.length;
+  mockState.pins = [];
+  return closed;
+}
+
+export async function releaseIdlePinCaches(): Promise<MemorySnapshot> {
+  if (isTauriRuntime()) {
+    return await invoke<MemorySnapshot>("release_idle_pin_caches");
+  }
+  mockState.pins = mockState.pins.map((pin) => {
+    if (pin.compressed) {
+      return pin;
+    }
+    return {
+      ...pin,
+      compressed: true,
+      memory_bytes: Math.max(98_304, Math.round(pin.memory_bytes * 0.08)),
+    };
+  });
+  return buildMockMemorySnapshot();
+}
+
+export async function getHistoryItems(): Promise<HistoryItem[]> {
+  if (isTauriRuntime()) {
+    return await invoke<HistoryItem[]>("get_history_items");
+  }
+  if (!mockState.config.history.enabled || mockState.historyCleared) {
+    return [];
+  }
+  const os = resolveMockPlatform();
+  if (mockState.platform.os !== os) {
+    mockState.history = buildMockHistoryItems(os);
+  }
+  return structuredClone(mockState.history);
+}
+
+export async function clearHistory(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("clear_history");
+    return;
+  }
+  mockState.history = [];
+  mockState.historyCleared = true;
+}
+
+export async function getPlatformInfo(): Promise<PlatformInfo> {
+  if (isTauriRuntime()) {
+    return await invoke<PlatformInfo>("get_platform_info");
+  }
+  const os = resolveMockPlatform();
+  mockState.platform = buildMockPlatformInfo(os);
+  return structuredClone(mockState.platform);
+}
+
+export async function checkPermissions(): Promise<PermissionStatus> {
+  if (isTauriRuntime()) {
+    return await invoke<PermissionStatus>("check_permissions");
+  }
+  return structuredClone(mockState.permissions);
+}
+
+export async function triggerCapture(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("trigger_capture");
+    return;
+  }
+  mockState.liveBufferBytes = 0;
+}
+
+export async function triggerPinClipboard(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("trigger_pin_clipboard");
+    return;
+  }
+  const nextId =
+    mockState.pins.reduce(
+      (maxId, pin) => (typeof pin.id === "number" ? Math.max(maxId, pin.id) : maxId),
+      0,
+    ) + 1;
+  mockState.pins = [
+    ...mockState.pins,
+    {
+      id: nextId,
+      width: 640,
+      height: 400,
+      x: 200 + nextId * 24,
+      y: 180 + nextId * 24,
+      scale: 1.0,
+      opacity: mockState.config.pin.default_opacity,
+      rotation: 0,
+      flip_h: false,
+      flip_v: false,
+      click_through: false,
+      collapsed: false,
+      compressed: false,
+      memory_bytes: 1_024_000,
+    },
+  ];
+}
+
+export async function closeSettingsWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      await getCurrentWindow().close();
+    } catch {
+      await invoke<void>("close_settings_window");
+    }
+    return;
+  }
+}
+
+export async function minimizeSettingsWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await getCurrentWindow().minimize();
+  }
+}
+
+export async function toggleMaximizeSettingsWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await getCurrentWindow().toggleMaximize();
+  }
+}
+
+export async function startSettingsWindowDrag(): Promise<void> {
+  if (isTauriRuntime()) {
+    await getCurrentWindow().startDragging();
+  }
+}
