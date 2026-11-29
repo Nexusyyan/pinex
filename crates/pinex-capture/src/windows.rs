@@ -6,10 +6,10 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use pinex_core::geometry::{DisplayInfo, RectI32};
+use pinex_core::geometry::{DisplayInfo, PointI32, RectI32, clamp_rect};
 use pinex_core::image_buf::RgbaBuffer;
 use tracing::debug;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -19,15 +19,19 @@ use windows::Win32::Graphics::Gdi::{
     GetDIBits, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC,
     SRCCOPY, SelectObject,
 };
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible,
 };
-use windows::core::PWSTR;
+use windows::core::{BOOL, PWSTR};
 
 use crate::{
     CaptureBackend, CaptureError, CaptureSession, DisplayFrame, PermissionStatus, SnapCandidate,
@@ -212,7 +216,22 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     };
 
     let app_name = query_process_basename(pid).unwrap_or_else(|| "Application".to_string());
-    if title.is_empty() && app_name.eq_ignore_ascii_case("explorer.exe") {
+    if app_name.eq_ignore_ascii_case("pinex.exe") {
+        return BOOL(1);
+    }
+
+    let mut class_buf = [0_u16; 128];
+    let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    let class_name = if class_len > 0 {
+        String::from_utf16_lossy(&class_buf[..class_len as usize])
+    } else {
+        String::new()
+    };
+    if class_name == "Progman"
+        || class_name == "WorkerW"
+        || class_name == "Shell_SecondaryTrayWnd"
+        || (title.is_empty() && app_name.eq_ignore_ascii_case("explorer.exe"))
+    {
         return BOOL(1);
     }
 
@@ -222,9 +241,124 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         app_name,
         z_order: ctx.z_order,
         is_element: false,
+        owner_pid: pid as i32,
     });
     ctx.z_order += 1;
     BOOL(1)
+}
+
+/// Returns usable per-monitor work areas (`MONITORINFO.rcWork`, excluding the Windows Taskbar)
+/// so floating capture toolbars and scroll HUDs never get obscured by the Taskbar.
+pub fn list_work_areas() -> Vec<RectI32> {
+    unsafe extern "system" fn work_area_proc(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let out = unsafe { &mut *(lparam.0 as *mut Vec<RectI32>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut _ as *mut _).as_bool() }
+        {
+            let w = info.monitorInfo.rcWork;
+            let width = (w.right - w.left).max(0);
+            let height = (w.bottom - w.top).max(0);
+            if width > 0 && height > 0 {
+                out.push(RectI32::new(w.left, w.top, width, height));
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut areas = Vec::new();
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(work_area_proc),
+            LPARAM((&mut areas as *mut Vec<RectI32>) as isize),
+        )
+    };
+    areas
+}
+
+/// Performs a deep Windows UI Automation (`IUIAutomation::ElementFromPoint`) hit-test at `pt`
+/// and walks parent UI elements up to 12 hops inside `clip_bounds`, ordered tightest-first.
+///
+/// Designed to run on a background worker thread (`COINIT_MULTITHREADED`) so the Win32 overlay
+/// message loop never stalls on slow COM/UIA providers.
+pub fn hit_test_uia_hierarchy(
+    owner_pid: i32,
+    pt: PointI32,
+    clip_bounds: RectI32,
+) -> Vec<(RectI32, String)> {
+    if owner_pid <= 0 {
+        return Vec::new();
+    }
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = hr.is_ok();
+
+    let result = (|| -> Option<Vec<(RectI32, String)>> {
+        let uia: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+        let walker = unsafe { uia.RawViewWalker().ok()? };
+        let mut current = unsafe { uia.ElementFromPoint(POINT { x: pt.x, y: pt.y }).ok()? };
+        let mut rects: Vec<(RectI32, String)> = Vec::new();
+
+        for _ in 0..12 {
+            if let Ok(elem_pid) = unsafe { current.CurrentProcessId() }
+                && elem_pid != owner_pid
+                && !rects.is_empty()
+            {
+                break;
+            }
+            if let Ok(raw) = unsafe { current.CurrentBoundingRectangle() } {
+                let raw_rect = RectI32::new(
+                    raw.left,
+                    raw.top,
+                    (raw.right - raw.left).max(0),
+                    (raw.bottom - raw.top).max(0),
+                );
+                let clipped = clamp_rect(raw_rect, clip_bounds);
+                let contains_cursor = pt.x >= clipped.x
+                    && pt.y >= clipped.y
+                    && pt.x < clipped.right()
+                    && pt.y < clipped.bottom();
+                if contains_cursor
+                    && clipped.width >= 16
+                    && clipped.height >= 16
+                    && (clipped.width < clip_bounds.width.saturating_sub(4)
+                        || clipped.height < clip_bounds.height.saturating_sub(4))
+                {
+                    let dup = rects.iter().any(|(existing, _)| {
+                        (existing.x - clipped.x).abs() <= 4
+                            && (existing.y - clipped.y).abs() <= 4
+                            && (existing.width - clipped.width).abs() <= 4
+                            && (existing.height - clipped.height).abs() <= 4
+                    });
+                    if !dup {
+                        rects.push((clipped, String::new()));
+                    }
+                }
+            }
+            match unsafe { walker.GetParentElement(&current) } {
+                Ok(parent) => current = parent,
+                Err(_) => break,
+            }
+        }
+
+        rects.sort_by_key(|(r, _)| i64::from(r.width) * i64::from(r.height));
+        Some(rects)
+    })()
+    .unwrap_or_default();
+
+    if need_uninit {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
 }
 
 fn query_process_basename(pid: u32) -> Option<String> {
@@ -302,15 +436,17 @@ fn capture_rect_gdi(bounds: RectI32) -> Result<RgbaBuffer, CaptureError> {
         return Err(CaptureError::CaptureFailed(format!("BitBlt failed: {err}")));
     }
 
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: bounds.width,
-        // Negative height requests a top-down DIB directly matching RgbaBuffer layout.
-        biHeight: -bounds.height,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bounds.width,
+            // Negative height requests a top-down DIB directly matching RgbaBuffer layout.
+            biHeight: -bounds.height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -394,6 +530,21 @@ impl CaptureBackend for WindowsCaptureBackend {
                 LPARAM((&mut ctx as *mut WindowEnumContext) as isize),
             )
         };
+        // Append full display bounds at the bottom of Z-order so bare desktop areas snap cleanly.
+        if let Ok(displays) = self.list_displays() {
+            for (idx, disp) in displays.into_iter().enumerate() {
+                if disp.bounds.width > 0 && disp.bounds.height > 0 {
+                    ctx.candidates.push(SnapCandidate {
+                        bounds: disp.bounds,
+                        title: disp.name.clone(),
+                        app_name: disp.name,
+                        z_order: i32::MAX - 1024 + (idx as i32),
+                        is_element: false,
+                        owner_pid: 0,
+                    });
+                }
+            }
+        }
         debug!(count = ctx.candidates.len(), "enumerated Win32 snap windows");
         Ok(ctx.candidates)
     }

@@ -12,8 +12,11 @@ use tracing::debug;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod mock;
+pub mod visual_snap;
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+pub use visual_snap::VisualSnapIndex;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -62,6 +65,8 @@ pub struct SnapCandidate {
     pub app_name: String,
     pub z_order: i32,
     pub is_element: bool,
+    #[serde(default)]
+    pub owner_pid: i32,
 }
 
 impl SnapCandidate {
@@ -152,6 +157,40 @@ impl CaptureSession {
             .iter()
             .find(|f| f.display.is_primary)
             .or_else(|| self.frames.first())
+    }
+
+    /// Returns the display frame containing logical point `pt`, falling back to `primary_frame()`.
+    pub fn frame_at_point(&self, pt: PointI32) -> Option<&DisplayFrame> {
+        self.frames
+            .iter()
+            .find(|f| {
+                let b = f.display.bounds;
+                pt.x >= b.x && pt.y >= b.y && pt.x < b.x + b.width && pt.y < b.y + b.height
+            })
+            .or_else(|| self.primary_frame())
+    }
+
+    /// Returns the effective DPI pixel scale used when cropping `rect`.
+    /// Matches `crop_virtual_rect`: single-display crops use that display's scale, while
+    /// multi-display crops composite at the highest overlapping display scale.
+    pub fn effective_scale_for_rect(&self, rect: &RectI32) -> f64 {
+        if let Some(frame) = self.frames.iter().find(|f| rect_inside(&f.display.bounds, rect)) {
+            return frame.effective_scale_x().max(1.0);
+        }
+        let mut max_scale = 0.0_f64;
+        for frame in &self.frames {
+            if rect_intersection(&frame.display.bounds, rect).is_some() {
+                max_scale = max_scale
+                    .max(frame.effective_scale_x())
+                    .max(frame.effective_scale_y());
+            }
+        }
+        if max_scale >= 1.0 {
+            max_scale
+        } else {
+            self.primary_frame()
+                .map_or(1.0, |f| f.effective_scale_x().max(1.0))
+        }
     }
 
     /// Z-ordered window and optional accessibility element snap candidates.
@@ -522,6 +561,19 @@ mod tests {
             .expect("multi crop");
         assert_eq!(spanning.width(), 80);
         assert_eq!(spanning.height(), 40);
+
+        // Multi-display point lookup and effective scale lookup.
+        assert_eq!(
+            session.frame_at_point(PointI32::new(50, 50)).map(|f| f.display.id),
+            Some(1)
+        );
+        assert_eq!(
+            session.frame_at_point(PointI32::new(150, 50)).map(|f| f.display.id),
+            Some(2)
+        );
+        assert!((session.effective_scale_for_rect(&RectI32::new(10, 10, 20, 20)) - 2.0).abs() < 0.01);
+        assert!((session.effective_scale_for_rect(&RectI32::new(110, 10, 20, 20)) - 1.0).abs() < 0.01);
+        assert!((session.effective_scale_for_rect(&RectI32::new(80, 10, 40, 20)) - 2.0).abs() < 0.01);
     }
 
     #[test]

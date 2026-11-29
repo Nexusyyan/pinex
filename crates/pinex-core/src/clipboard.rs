@@ -382,13 +382,13 @@ mod macos {
 mod windows {
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{HANDLE, HGLOBAL};
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
         RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalSize, GlobalUnlock,
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
 
     use super::{decode_dibv5, encode_dibv5};

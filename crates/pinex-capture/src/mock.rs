@@ -187,6 +187,7 @@ fn default_mock_candidates() -> Vec<SnapCandidate> {
             app_name: "Code".to_string(),
             z_order: 0,
             is_element: false,
+            owner_pid: 1001,
         },
         SnapCandidate {
             bounds: RectI32::new(110, 96, 220, 560),
@@ -194,6 +195,7 @@ fn default_mock_candidates() -> Vec<SnapCandidate> {
             app_name: "Code".to_string(),
             z_order: 0,
             is_element: true,
+            owner_pid: 1001,
         },
         SnapCandidate {
             bounds: RectI32::new(340, 120, 680, 520),
@@ -201,6 +203,7 @@ fn default_mock_candidates() -> Vec<SnapCandidate> {
             app_name: "Code".to_string(),
             z_order: 0,
             is_element: true,
+            owner_pid: 1001,
         },
         SnapCandidate {
             bounds: RectI32::new(820, 180, 980, 720),
@@ -208,6 +211,7 @@ fn default_mock_candidates() -> Vec<SnapCandidate> {
             app_name: "Browser".to_string(),
             z_order: 1,
             is_element: false,
+            owner_pid: 1002,
         },
         SnapCandidate {
             bounds: RectI32::new(200, 540, 760, 440),
@@ -215,6 +219,7 @@ fn default_mock_candidates() -> Vec<SnapCandidate> {
             app_name: "Terminal".to_string(),
             z_order: 2,
             is_element: false,
+            owner_pid: 1003,
         },
     ]
 }
