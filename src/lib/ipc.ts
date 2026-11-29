@@ -11,6 +11,7 @@ import type {
   PlatformOs,
   SettingsTabId,
   TrayStatusDto,
+  UpdateStatusDto,
 } from "../types/ipc";
 import { getDefaultHotkeys, resolveQueryOverrides } from "./format";
 
@@ -99,6 +100,7 @@ export function createDefaultConfig(platform: PlatformOs = "macos"): AppConfig {
     language: "auto",
     theme: "system",
     launch_at_login: false,
+    auto_check_updates: true,
     hotkeys: getDefaultHotkeys(platform),
     capture: {
       window_snap: true,
@@ -153,6 +155,7 @@ export function normalizeAppConfig(
     language: raw.language ?? defaults.language,
     theme: raw.theme ?? defaults.theme,
     launch_at_login: raw.launch_at_login ?? defaults.launch_at_login,
+    auto_check_updates: raw.auto_check_updates ?? defaults.auto_check_updates,
     hotkeys: {
       ...defaults.hotkeys,
       ...(raw.hotkeys ?? {}),
@@ -206,6 +209,55 @@ interface MockState {
   liveBufferBytes: number;
   ocrWorkerRunning: boolean;
   recordWorkerRunning: boolean;
+  updateStatus: UpdateStatusDto;
+  updateDirty: boolean;
+}
+
+function resolveInitialMockUpdate(): UpdateStatusDto {
+  const base: UpdateStatusDto = {
+    phase: "idle",
+    current_version: "0.1.0",
+    latest_version: null,
+    release_notes: null,
+    published_at: null,
+    downloaded_bytes: 0,
+    total_bytes: null,
+    error: null,
+    checked_at_ms: null,
+    can_install_in_app: true,
+  };
+  if (typeof window !== "undefined") {
+    const override = resolveQueryOverrides(window.location.search).update;
+    if (override === "available") {
+      return {
+        ...base,
+        phase: "available",
+        latest_version: "0.2.0",
+        release_notes:
+          "Faster multi-monitor Retina snapping, native Windows scroll capture HUD, and signed one-click updates.",
+        published_at: "2026-12-01T00:00:00Z",
+        checked_at_ms: Date.now(),
+      };
+    }
+    if (override === "downloading") {
+      return {
+        ...base,
+        phase: "downloading",
+        latest_version: "0.2.0",
+        downloaded_bytes: 5_242_880,
+        total_bytes: 8_388_608,
+        checked_at_ms: Date.now(),
+      };
+    }
+    if (override === "up_to_date") {
+      return {
+        ...base,
+        phase: "up_to_date",
+        checked_at_ms: Date.now(),
+      };
+    }
+  }
+  return base;
 }
 
 function resolveMockPermissions(): PermissionStatus {
@@ -273,6 +325,8 @@ function createInitialMockState(): MockState {
     liveBufferBytes: 0,
     ocrWorkerRunning: false,
     recordWorkerRunning: false,
+    updateStatus: resolveInitialMockUpdate(),
+    updateDirty: false,
   };
 }
 
@@ -451,6 +505,9 @@ export async function getTrayStatus(): Promise<TrayStatusDto> {
   if (!mockState.permissionsDirty) {
     mockState.permissions = resolveMockPermissions();
   }
+  if (!mockState.updateDirty) {
+    mockState.updateStatus = resolveInitialMockUpdate();
+  }
   return {
     memory: buildMockMemorySnapshot(),
     permissions: structuredClone(mockState.permissions),
@@ -458,7 +515,65 @@ export async function getTrayStatus(): Promise<TrayStatusDto> {
     all_pins_click_through:
       mockState.pins.length > 0 && mockState.pins.every((p) => p.click_through),
     platform,
+    available_update_version:
+      mockState.updateStatus.phase === "available"
+        ? mockState.updateStatus.latest_version
+        : null,
   };
+}
+
+export async function getUpdateStatus(): Promise<UpdateStatusDto> {
+  if (isTauriRuntime()) {
+    return await invoke<UpdateStatusDto>("get_update_status");
+  }
+  if (!mockState.updateDirty) {
+    mockState.updateStatus = resolveInitialMockUpdate();
+  }
+  return structuredClone(mockState.updateStatus);
+}
+
+export async function checkForUpdates(): Promise<UpdateStatusDto> {
+  if (isTauriRuntime()) {
+    return await invoke<UpdateStatusDto>("check_for_updates");
+  }
+  mockState.updateDirty = true;
+  if (mockState.updateStatus.phase === "available") {
+    mockState.updateStatus = {
+      ...mockState.updateStatus,
+      checked_at_ms: Date.now(),
+    };
+    return structuredClone(mockState.updateStatus);
+  }
+  mockState.updateStatus = {
+    ...mockState.updateStatus,
+    phase: "up_to_date",
+    error: null,
+    checked_at_ms: Date.now(),
+  };
+  return structuredClone(mockState.updateStatus);
+}
+
+export async function installUpdate(): Promise<UpdateStatusDto> {
+  if (isTauriRuntime()) {
+    return await invoke<UpdateStatusDto>("install_update");
+  }
+  mockState.updateDirty = true;
+  mockState.updateStatus = {
+    ...mockState.updateStatus,
+    phase: "downloading",
+    downloaded_bytes: 5_242_880,
+    total_bytes: 8_388_608,
+    error: null,
+  };
+  return structuredClone(mockState.updateStatus);
+}
+
+export async function openReleasesPage(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("open_releases_page");
+  } else if (typeof window !== "undefined") {
+    window.open("https://github.com/Nexusyyan/pinex/releases", "_blank", "noopener,noreferrer");
+  }
 }
 
 export async function triggerScrollCapture(): Promise<void> {

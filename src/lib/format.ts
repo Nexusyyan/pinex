@@ -422,6 +422,11 @@ export function resolveQueryOverrides(search: string): QueryPreviewOverrides {
     overrides.guide = "permissions";
   }
 
+  const update = params.get("update");
+  if (update === "available" || update === "downloading" || update === "up_to_date") {
+    overrides.update = update;
+  }
+
   return overrides;
 }
 

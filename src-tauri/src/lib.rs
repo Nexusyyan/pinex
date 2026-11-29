@@ -8,6 +8,7 @@ pub mod native_bridge;
 pub mod settings_worker;
 pub mod state;
 pub mod tray;
+pub mod updater;
 
 use std::fs;
 use std::sync::Arc;
@@ -34,6 +35,7 @@ pub fn run() {
 /// `--open-settings` / `--audit-settings` is passed alongside `PINEX_DATA_DIR`).
 pub fn run_with_options(options: DesktopLaunchOptions) {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -82,6 +84,7 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
 
             app.manage(Arc::clone(&host_state));
             tray::setup_tray(app.handle())?;
+            updater::schedule_startup_check(app.handle().clone(), Arc::clone(&host_state));
 
             // Low-power background sweep compressing idle pin buffers without waking when idle.
             let sweep_state = Arc::clone(&host_state);
@@ -132,6 +135,10 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             commands::reveal_app_in_finder,
             commands::relaunch_app,
             commands::get_tray_status,
+            commands::get_update_status,
+            commands::check_for_updates,
+            commands::install_update,
+            commands::open_releases_page,
             commands::trigger_capture,
             commands::trigger_pin_clipboard,
             commands::trigger_scroll_capture,

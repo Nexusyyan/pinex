@@ -29,6 +29,7 @@ use crate::commands::{self, SETTINGS_WINDOW_LABEL};
 use crate::native_bridge;
 use crate::state::{HostAppConfig, HostState, PlatformInfoDto, TrayStatusDto};
 use crate::tray::{self, TRAY_POPUP_HEIGHT, TRAY_POPUP_LABEL, TRAY_POPUP_WIDTH};
+use crate::updater::{self, UpdateStatusDto};
 
 const RPC_PREFIX: &str = "PINEX_RPC ";
 #[cfg(target_os = "macos")]
@@ -769,6 +770,16 @@ fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
         "reveal_app_in_finder" => commands::reveal_app_in_finder_action().map(|()| Value::Null),
         "relaunch_app" => commands::relaunch_application(app).map(|()| Value::Null),
         "get_tray_status" => serde_json::to_value(state.tray_status()).map_err(|e| e.to_string()),
+        "get_update_status" => {
+            serde_json::to_value(state.updater.snapshot()).map_err(|e| e.to_string())
+        }
+        "check_for_updates" => {
+            let dto = updater::start_check_for_updates(app, &state, false);
+            serde_json::to_value(dto).map_err(|e| e.to_string())
+        }
+        "install_update" => updater::start_install_update(app, &state)
+            .and_then(|dto| serde_json::to_value(dto).map_err(|e| e.to_string())),
+        "open_releases_page" => updater::open_releases_page().map(|()| Value::Null),
         "trigger_capture" => {
             tray::hide_tray_popup(app);
             commands::start_capture_overlay(app).map(|()| Value::Null)
@@ -1269,6 +1280,10 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
             reveal_app_in_finder,
             relaunch_app,
             get_tray_status,
+            get_update_status,
+            check_for_updates,
+            install_update,
+            open_releases_page,
             trigger_capture,
             trigger_pin_clipboard,
             trigger_scroll_capture,
@@ -1473,6 +1488,10 @@ pub fn run_tray_worker(args: TrayWorkerArgs) -> i32 {
             reveal_app_in_finder,
             relaunch_app,
             get_tray_status,
+            get_update_status,
+            check_for_updates,
+            install_update,
+            open_releases_page,
             trigger_capture,
             trigger_pin_clipboard,
             trigger_scroll_capture,
@@ -1610,6 +1629,41 @@ async fn get_tray_status(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<TrayStat
     tauri::async_runtime::spawn_blocking(move || client.call("get_tray_status", Value::Null))
         .await
         .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn get_update_status(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<UpdateStatusDto, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("get_update_status", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn check_for_updates(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<UpdateStatusDto, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("check_for_updates", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn install_update(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<UpdateStatusDto, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("install_update", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn open_releases_page(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let _: Value = tauri::async_runtime::spawn_blocking(move || {
+        client.call("open_releases_page", Value::Null)
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
 }
 
 #[tauri::command]

@@ -277,13 +277,19 @@ impl Default for RecordConfig {
     }
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 /// Root persisted application configuration.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub language: LanguageSetting,
     pub theme: ThemeSetting,
     pub launch_at_login: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
     pub hotkeys: HotkeyConfig,
     pub capture: CaptureConfig,
     pub pin: PinConfig,
@@ -291,6 +297,24 @@ pub struct AppConfig {
     pub history: HistoryConfig,
     pub ocr: OcrConfig,
     pub record: RecordConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            language: LanguageSetting::default(),
+            theme: ThemeSetting::default(),
+            launch_at_login: false,
+            auto_check_updates: true,
+            hotkeys: HotkeyConfig::default(),
+            capture: CaptureConfig::default(),
+            pin: PinConfig::default(),
+            output: OutputConfig::default(),
+            history: HistoryConfig::default(),
+            ocr: OcrConfig::default(),
+            record: RecordConfig::default(),
+        }
+    }
 }
 
 impl AppConfig {

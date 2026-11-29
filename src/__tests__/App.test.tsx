@@ -234,4 +234,48 @@ describe("App Settings & Memory Diagnostics smoke tests", () => {
       ).not.toBeInTheDocument();
     });
   });
+
+  it("checks for updates and displays available update actions in Settings and Tray", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(
+      {},
+      "",
+      "/?tab=general&theme=light&locale=en&platform=windows",
+    );
+    const { unmount } = render(<App />);
+
+    const checkBtn = await screen.findByRole("button", { name: /Check for Updates/i });
+    await user.click(checkBtn);
+    expect(await screen.findByText("Up to date")).toBeInTheDocument();
+
+    const autoToggle = screen.getByRole("switch", {
+      name: /Check automatically on startup/i,
+    });
+    expect(autoToggle).toHaveAttribute("aria-checked", "true");
+    await user.click(autoToggle);
+    expect(autoToggle).toHaveAttribute("aria-checked", "false");
+    unmount();
+
+    resetMockIpcState();
+    window.history.replaceState(
+      {},
+      "",
+      "/?tab=general&theme=dark&locale=en&platform=macos&update=available",
+    );
+    const { unmount: unmountAvail } = render(<App />);
+    expect(await screen.findByText("v0.2.0 available")).toBeInTheDocument();
+    const installBtn = screen.getByRole("button", { name: /Install & Relaunch v0\.2\.0/i });
+    await user.click(installBtn);
+    expect(await screen.findByRole("progressbar")).toBeInTheDocument();
+    unmountAvail();
+
+    resetMockIpcState();
+    window.history.replaceState(
+      {},
+      "",
+      "/?view=tray&theme=dark&locale=en&platform=windows&update=available",
+    );
+    render(<App />);
+    expect(await screen.findByText("Update v0.2.0")).toBeInTheDocument();
+  });
 });

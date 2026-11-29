@@ -80,6 +80,7 @@ export interface AppConfig {
   language: LanguagePref;
   theme: ThemePref;
   launch_at_login: boolean;
+  auto_check_updates: boolean;
   hotkeys: HotkeysConfig;
   capture: CaptureConfig;
   pin: PinConfig;
@@ -145,12 +146,35 @@ export interface PermissionStatus {
 
 export type PermissionKind = "screen_recording" | "accessibility";
 
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "error";
+
+export interface UpdateStatusDto {
+  phase: UpdatePhase;
+  current_version: string;
+  latest_version: string | null;
+  release_notes: string | null;
+  published_at: string | null;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  error: string | null;
+  checked_at_ms: number | null;
+  can_install_in_app: boolean;
+}
+
 export interface TrayStatusDto {
   memory: MemorySnapshot;
   permissions: PermissionStatus;
   recording: boolean;
   all_pins_click_through: boolean;
   platform: PlatformInfo;
+  available_update_version?: string | null;
 }
 
 export interface QueryPreviewOverrides {
@@ -160,4 +184,5 @@ export interface QueryPreviewOverrides {
   tab?: SettingsTabId;
   view?: "settings" | "tray";
   guide?: "permissions";
+  update?: "available" | "downloading" | "up_to_date";
 }

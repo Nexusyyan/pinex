@@ -6,6 +6,7 @@ import {
 } from "./lib/format";
 import { createTranslator, type TranslationKey } from "./lib/i18n";
 import {
+  checkForUpdates,
   checkPermissions,
   clearHistory,
   closeAllPins,
@@ -14,9 +15,12 @@ import {
   getHistoryItems,
   getMemoryStats,
   getPlatformInfo,
+  getUpdateStatus,
+  installUpdate,
   isTauriRuntime,
   listActivePins,
   openPermissionSettings,
+  openReleasesPage,
   quitApp,
   relaunchApp,
   releaseIdlePinCaches,
@@ -38,6 +42,7 @@ import type {
   ResolvedLocale,
   ResolvedTheme,
   SettingsTabId,
+  UpdateStatusDto,
 } from "./types/ipc";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
@@ -97,6 +102,7 @@ function SettingsApp({
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
   const [permissions, setPermissions] = useState<PermissionStatus | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto | null>(null);
   const [memory, setMemory] = useState<MemorySnapshot | null>(null);
   const [pins, setPins] = useState<PinSummary[]>([]);
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
@@ -176,12 +182,13 @@ function SettingsApp({
     try {
       const info = await getPlatformInfo();
       const osHint = queryOverrides.platform ?? info.os;
-      const [cfg, perms, mem, activePins, history] = await Promise.all([
+      const [cfg, perms, mem, activePins, history, upd] = await Promise.all([
         getConfig(osHint),
         checkPermissions(),
         getMemoryStats(),
         listActivePins(),
         getHistoryItems(),
+        getUpdateStatus(),
       ]);
       setPlatformInfo(info);
       setConfig(cfg);
@@ -189,6 +196,7 @@ function SettingsApp({
       setMemory(mem);
       setPins(activePins);
       setHistoryItems(history);
+      setUpdateStatus(upd);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setLoadError(msg);
@@ -349,6 +357,73 @@ function SettingsApp({
     void relaunchApp();
   }, [showToast, t]);
 
+  const prevUpdatePhaseRef = useRef<string | null>(null);
+
+  const handleCheckUpdates = useCallback(() => {
+    void checkForUpdates()
+      .then((next) => {
+        setUpdateStatus(next);
+        if (next.phase === "up_to_date") {
+          showToast(t("general.updatesUpToDateToast"));
+        } else if (next.phase === "available" && next.latest_version) {
+          showToast(
+            t("general.updatesAvailableToast", { version: next.latest_version }),
+          );
+        }
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(msg);
+      });
+  }, [showToast, t]);
+
+  const handleInstallUpdate = useCallback(() => {
+    void installUpdate()
+      .then((next) => {
+        setUpdateStatus(next);
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(msg);
+      });
+  }, [showToast]);
+
+  const handleOpenReleases = useCallback(() => {
+    void openReleasesPage();
+  }, []);
+
+  useEffect(() => {
+    const phase = updateStatus?.phase;
+    const prevPhase = prevUpdatePhaseRef.current;
+    prevUpdatePhaseRef.current = phase ?? null;
+
+    if (prevPhase === "checking" && phase === "up_to_date") {
+      showToast(t("general.updatesUpToDateToast"));
+    } else if (
+      prevPhase === "checking" &&
+      phase === "available" &&
+      updateStatus?.latest_version
+    ) {
+      showToast(
+        t("general.updatesAvailableToast", { version: updateStatus.latest_version }),
+      );
+    }
+
+    if (
+      phase !== "checking" &&
+      phase !== "downloading" &&
+      phase !== "installing"
+    ) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      void getUpdateStatus()
+        .then((next) => setUpdateStatus(next))
+        .catch(() => {});
+    }, 350);
+    return () => window.clearInterval(id);
+  }, [updateStatus?.phase, updateStatus?.latest_version, showToast, t]);
+
   // Auto-refresh macOS permissions whenever the user returns from System Settings,
   // and honor parent-dispatched `pinex:navigate` focus requests (e.g., capture-blocked guide).
   useEffect(() => {
@@ -475,6 +550,7 @@ function SettingsApp({
                 platform={effectivePlatform}
                 platformInfo={platformInfo}
                 permissions={permissions}
+                updateStatus={updateStatus}
                 previewMode={previewMode}
                 highlightPermissions={highlightPermissions}
                 t={t}
@@ -484,6 +560,9 @@ function SettingsApp({
                 onOpenPermissionSettings={handleOpenPermissionSettings}
                 onRevealApp={handleRevealApp}
                 onRelaunchApp={handleRelaunchApp}
+                onCheckUpdates={handleCheckUpdates}
+                onInstallUpdate={handleInstallUpdate}
+                onOpenReleases={handleOpenReleases}
                 onNotify={showToast}
               />
             ) : null}

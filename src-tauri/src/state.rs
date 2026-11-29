@@ -92,6 +92,8 @@ pub struct TrayStatusDto {
     pub recording: bool,
     pub all_pins_click_through: bool,
     pub platform: PlatformInfoDto,
+    #[serde(default)]
+    pub available_update_version: Option<String>,
 }
 
 /// Loads `HostAppConfig` from `data_dir/config.json`, falling back to sanitized defaults if absent.
@@ -173,6 +175,7 @@ pub struct HostState {
     pub pin_manager: Mutex<PinManager>,
     pub settings_supervisor: crate::settings_worker::SettingsSupervisor,
     pub tray_supervisor: crate::settings_worker::TraySupervisor,
+    pub updater: crate::updater::UpdaterManager,
     ocr_supervisor: Mutex<OcrSupervisor>,
     record_supervisor: RecordSupervisor,
     capture_backend: Box<dyn CaptureBackend>,
@@ -201,6 +204,10 @@ impl HostState {
             pin_manager: Mutex::new(PinManager::new()),
             settings_supervisor: crate::settings_worker::SettingsSupervisor::new(),
             tray_supervisor: crate::settings_worker::TraySupervisor::new(),
+            updater: crate::updater::UpdaterManager::new(
+                env!("CARGO_PKG_VERSION"),
+                resolution.portable_mode,
+            ),
             ocr_supervisor: Mutex::new(OcrSupervisor::new(ocr_ttl)),
             record_supervisor: RecordSupervisor::new(),
             capture_backend,
@@ -608,6 +615,48 @@ impl HostState {
         Ok(output_path)
     }
 
+    /// Marks the scroll capture session active if no other scroll session is running.
+    #[must_use]
+    pub fn try_begin_scroll_session(&self) -> bool {
+        self.scroll_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Returns `true` while an interactive or background scroll capture session is running.
+    #[must_use]
+    pub fn is_scroll_active(&self) -> bool {
+        self.scroll_active.load(Ordering::Acquire)
+    }
+
+    /// Releases the active scroll capture session lock.
+    pub fn end_scroll_session(&self) {
+        self.scroll_active.store(false, Ordering::Release);
+    }
+
+    /// Ensures the configured output directory exists and returns a unique PNG path for scroll captures.
+    pub fn allocate_scroll_output_path(&self) -> Result<PathBuf, String> {
+        let cfg = self.get_config()?;
+        let output_dir = self.resolve_output_dir(&cfg);
+        fs::create_dir_all(&output_dir).map_err(|err| {
+            format!(
+                "failed to create output directory '{}': {err}",
+                output_dir.display()
+            )
+        })?;
+        let filename = format_filename(&cfg.core.output.filename_template, now_unix_secs(), "png");
+        Ok(unique_output_path(&output_dir, &filename))
+    }
+
+    /// Records a finished scroll capture into opt-in history without failing the user workflow.
+    pub fn record_saved_scroll_history(&self, image: &RgbaBuffer, saved_path: Option<PathBuf>) {
+        self.record_history_best_effort(
+            image,
+            saved_path.map(|p| p.to_string_lossy().into_owned()),
+            Some("scroll".to_string()),
+        );
+    }
+
     /// Resolves effective UI locale for native HUD overlays and menus.
     #[must_use]
     pub fn resolve_ui_locale(&self) -> UiLocale {
@@ -618,13 +667,7 @@ impl HostState {
         match lang {
             LanguageSetting::ZhCn => UiLocale::ZhCn,
             LanguageSetting::En => UiLocale::En,
-            LanguageSetting::Auto => {
-                if let Ok(env_lang) = std::env::var("LANG") {
-                    UiLocale::from_tag(&env_lang)
-                } else {
-                    UiLocale::En
-                }
-            }
+            LanguageSetting::Auto => detect_os_ui_locale(),
         }
     }
 
@@ -669,6 +712,7 @@ impl HostState {
             recording: self.is_recording(),
             all_pins_click_through: self.are_all_pins_click_through(),
             platform: self.platform_info(),
+            available_update_version: self.updater.available_version(),
         }
     }
 
@@ -763,6 +807,33 @@ fn unique_output_path(dir: &Path, filename: &str) -> PathBuf {
         }
     }
     dir.join(format!("{stem}_{}.{ext}", Uuid::new_v4()))
+}
+
+fn detect_os_ui_locale() -> UiLocale {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "-g", "AppleLanguages"])
+            .output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let cleaned = line
+                    .trim()
+                    .trim_matches(|ch: char| ch == '(' || ch == ')' || ch == ',' || ch == '"')
+                    .trim();
+                if !cleaned.is_empty() {
+                    return UiLocale::from_tag(cleaned);
+                }
+            }
+        }
+    }
+    if let Ok(env_lang) = std::env::var("LANG") {
+        UiLocale::from_tag(&env_lang)
+    } else {
+        UiLocale::En
+    }
 }
 
 fn default_pictures_dir() -> Option<PathBuf> {

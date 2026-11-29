@@ -30,6 +30,7 @@ serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "~2.12", features = ["macos-private-api", "protocol-asset", "tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-updater = "2"
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

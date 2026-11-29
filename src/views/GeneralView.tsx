@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { formatBytes } from "../lib/format";
 import type { TranslationKey } from "../lib/i18n";
 import type {
   AppConfig,
@@ -8,6 +9,7 @@ import type {
   PlatformInfo,
   PlatformOs,
   ThemePref,
+  UpdateStatusDto,
 } from "../types/ipc";
 import { BrandLogo } from "../components/BrandLogo";
 import {
@@ -19,6 +21,7 @@ import {
 } from "../components/Controls";
 import {
   CopyIcon,
+  DownloadUpdateIcon,
   ExternalLinkIcon,
   FolderShareIcon,
   RefreshIcon,
@@ -30,6 +33,7 @@ interface GeneralViewProps {
   platform: PlatformOs;
   platformInfo: PlatformInfo | null;
   permissions: PermissionStatus | null;
+  updateStatus: UpdateStatusDto | null;
   previewMode: boolean;
   highlightPermissions?: boolean;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
@@ -39,6 +43,9 @@ interface GeneralViewProps {
   onOpenPermissionSettings: (kind: PermissionKind) => void;
   onRevealApp: () => void;
   onRelaunchApp: () => void;
+  onCheckUpdates: () => void;
+  onInstallUpdate: () => void;
+  onOpenReleases: () => void;
   onNotify: (message: string) => void;
 }
 
@@ -47,6 +54,7 @@ export function GeneralView({
   platform,
   platformInfo,
   permissions,
+  updateStatus,
   previewMode,
   highlightPermissions = false,
   t,
@@ -56,6 +64,9 @@ export function GeneralView({
   onOpenPermissionSettings,
   onRevealApp,
   onRelaunchApp,
+  onCheckUpdates,
+  onInstallUpdate,
+  onOpenReleases,
   onNotify,
 }: GeneralViewProps) {
   const permSectionRef = useRef<HTMLElement | null>(null);
@@ -93,6 +104,49 @@ export function GeneralView({
   const screenGranted = Boolean(permissions?.screen_recording);
   const accessGranted = Boolean(permissions?.accessibility);
   const needsAnyMacPerm = platform === "macos" && (!screenGranted || !accessGranted);
+
+  const updatePhase = updateStatus?.phase ?? "idle";
+  const isCheckingUpdate = updatePhase === "checking";
+  const isDownloadingUpdate = updatePhase === "downloading";
+  const isInstallingUpdate = updatePhase === "installing";
+  const isUpdateBusy = isCheckingUpdate || isDownloadingUpdate || isInstallingUpdate;
+  const latestVersion = updateStatus?.latest_version ?? "";
+  const canInstallInApp = updateStatus?.can_install_in_app ?? !platformInfo?.portable_mode;
+  const downloadPercent =
+    updateStatus?.total_bytes && updateStatus.total_bytes > 0
+      ? Math.min(
+          100,
+          Math.round((updateStatus.downloaded_bytes / updateStatus.total_bytes) * 100),
+        )
+      : null;
+
+  const updateBadge = (() => {
+    switch (updatePhase) {
+      case "checking":
+        return { tone: "neutral" as const, label: t("general.updatesStatusChecking") };
+      case "up_to_date":
+        return { tone: "ok" as const, label: t("general.updatesStatusUpToDate") };
+      case "available":
+        return {
+          tone: "ok" as const,
+          label: t("general.updatesStatusAvailable", { version: latestVersion }),
+        };
+      case "downloading":
+        return {
+          tone: "neutral" as const,
+          label:
+            downloadPercent !== null
+              ? t("general.updatesStatusDownloading", { percent: downloadPercent })
+              : t("general.updatesStatusDownloadingIndet"),
+        };
+      case "installing":
+        return { tone: "ok" as const, label: t("general.updatesStatusInstalling") };
+      case "error":
+        return { tone: "warn" as const, label: t("general.updatesStatusError") };
+      default:
+        return { tone: "neutral" as const, label: versionText };
+    }
+  })();
 
   const handleCopyPath = async () => {
     try {
@@ -170,6 +224,111 @@ export function GeneralView({
                 ariaLabel={t("general.launchAtLoginLabel")}
                 onChange={(launch_at_login) =>
                   onUpdateConfig((prev) => ({ ...prev, launch_at_login }))
+                }
+              />
+            }
+          />
+        </div>
+      </section>
+
+      {/* Cross-Platform Software Updates */}
+      <section className="setting-section">
+        <div className="section-heading">
+          <span>{t("general.updatesGroup")}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={onOpenReleases}
+          >
+            <ExternalLinkIcon size={13} />
+            <span>{t("general.updatesReleasesLink")}</span>
+          </button>
+        </div>
+        <div className="setting-card">
+          <SettingRow
+            label={`${t("general.updatesVersionLabel")} ${versionText}`}
+            description={t("general.updatesDesc")}
+            control={
+              <div className="update-row-actions">
+                <StatusBadge tone={updateBadge.tone} label={updateBadge.label} />
+                {updatePhase === "available" && latestVersion ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={isUpdateBusy}
+                    onClick={canInstallInApp ? onInstallUpdate : onOpenReleases}
+                  >
+                    <DownloadUpdateIcon size={13} />
+                    <span>
+                      {canInstallInApp
+                        ? t("general.updatesInstallBtn", { version: latestVersion })
+                        : t("general.updatesPortableBtn")}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={isUpdateBusy}
+                    onClick={onCheckUpdates}
+                  >
+                    <RefreshIcon size={13} />
+                    <span>
+                      {isCheckingUpdate
+                        ? t("general.updatesCheckingBtn")
+                        : t("general.updatesCheckBtn")}
+                    </span>
+                  </button>
+                )}
+              </div>
+            }
+          />
+
+          {isDownloadingUpdate || isInstallingUpdate ? (
+            <div className="update-progress-wrap">
+              <div className="update-progress-track" role="progressbar" aria-valuenow={downloadPercent ?? undefined} aria-valuemin={0} aria-valuemax={100}>
+                <div
+                  className={`update-progress-fill ${downloadPercent === null && !isInstallingUpdate ? "is-indeterminate" : ""}`}
+                  style={{ width: `${isInstallingUpdate ? 100 : (downloadPercent ?? 35)}%` }}
+                />
+              </div>
+              <span className="update-progress-meta mono tabular">
+                {isInstallingUpdate
+                  ? t("general.updatesStatusInstalling")
+                  : updateStatus?.total_bytes
+                    ? `${formatBytes(updateStatus.downloaded_bytes)} / ${formatBytes(updateStatus.total_bytes)}`
+                    : formatBytes(updateStatus?.downloaded_bytes ?? 0)}
+              </span>
+            </div>
+          ) : null}
+
+          {updatePhase === "available" && updateStatus?.release_notes ? (
+            <div className="update-notes-panel">
+              <div className="update-notes-title">
+                {t("general.updatesNotesTitle", { version: latestVersion })}
+              </div>
+              <p className="update-notes-body">{updateStatus.release_notes}</p>
+              {!canInstallInApp ? (
+                <p className="update-notes-hint">{t("general.updatesPortableHint")}</p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {updatePhase === "error" && updateStatus?.error ? (
+            <div className="update-error-note" role="status">
+              {updateStatus.error}
+            </div>
+          ) : null}
+
+          <SettingRow
+            label={t("general.updatesAutoLabel")}
+            description={t("general.updatesAutoDesc")}
+            control={
+              <ToggleSwitch
+                checked={config.auto_check_updates}
+                ariaLabel={t("general.updatesAutoLabel")}
+                onChange={(auto_check_updates) =>
+                  onUpdateConfig((prev) => ({ ...prev, auto_check_updates }))
                 }
               />
             }

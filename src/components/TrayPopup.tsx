@@ -438,7 +438,13 @@ export function TrayPopup() {
           >
             <SlidersIcon size={15} />
             <span>{t("tray.openSettings")}</span>
-            <span className="tray-nav-right">v{status?.platform.app_version ?? "0.1.0"}</span>
+            {status?.available_update_version ? (
+              <span className="tray-update-pill">
+                {t("tray.updateBadge", { version: status.available_update_version })}
+              </span>
+            ) : (
+              <span className="tray-nav-right">v{status?.platform.app_version ?? "0.1.0"}</span>
+            )}
           </button>
         </div>
 

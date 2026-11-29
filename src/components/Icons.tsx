@@ -292,6 +292,16 @@ export function PowerIcon(props: IconProps) {
   );
 }
 
+export function DownloadUpdateIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M10 3.5v8.25" />
+      <path d="M6.75 8.75 10 12l3.25-3.25" />
+      <path d="M4 14.25v1a1.5 1.5 0 0 0 1.5 1.5h9a1.5 1.5 0 0 0 1.5-1.5v-1" />
+    </BaseIcon>
+  );
+}
+
 export function MinimizeGlyph() {
   return (
     <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">

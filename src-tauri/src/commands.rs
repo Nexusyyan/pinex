@@ -4,7 +4,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::sync::Mutex;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::time::Duration;
 
 use pinex_capture::{PermissionKind, PermissionStatus};
 use pinex_core::config::{HotkeyConfig, PinDoubleClickAction};
@@ -13,6 +19,14 @@ use pinex_core::history::HistoryItem;
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_core::memory::MemorySnapshot;
 use pinex_native_ui::PinSummary;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use pinex_native_ui::{ScrollHudAction, ScrollHudSnapshot};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use pinex_scroll::{
+    ScrollCaptureLoop, ScrollCaptureMode, ScrollDirection, ScrollLoopConfig, ScrollLoopState,
+    ScrollStepAction, ScrollWheelTrigger, StitchConfig, StitchFrameOutcome,
+    send_scroll_wheel_pixels,
+};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
@@ -20,6 +34,7 @@ use crate::autostart;
 use crate::native_bridge;
 use crate::state::{HostAppConfig, HostState, HotkeyAction, PlatformInfoDto, TrayStatusDto};
 use crate::tray;
+use crate::updater::{self, UpdateStatusDto};
 
 /// Window label for the ephemeral, hard-destroyed Settings WebView window.
 pub const SETTINGS_WINDOW_LABEL: &str = "settings";
@@ -332,6 +347,15 @@ pub fn relaunch_application(app: &AppHandle) -> Result<(), String> {
 
 /// Captures all displays and opens the native zero-WebView capture overlay.
 pub fn start_capture_overlay(app: &AppHandle) -> Result<(), String> {
+    open_overlay_with_mode(app, false)
+}
+
+/// Captures all displays and opens the capture overlay in scroll-region-picker mode.
+pub fn start_scroll_region_picker(app: &AppHandle) -> Result<(), String> {
+    open_overlay_with_mode(app, true)
+}
+
+fn open_overlay_with_mode(app: &AppHandle, scroll_pick_mode: bool) -> Result<(), String> {
     let state = app
         .try_state::<Arc<HostState>>()
         .ok_or_else(|| "host state unavailable".to_string())?;
@@ -344,13 +368,14 @@ pub fn start_capture_overlay(app: &AppHandle) -> Result<(), String> {
 
     let theme = state.resolve_ui_theme();
     let locale = state.resolve_ui_locale();
-    native_bridge::open_capture_overlay(
+    native_bridge::open_capture_overlay_with_mode(
         app,
         session,
         cfg.core.capture.window_snap,
         cfg.core.capture.element_snap,
         theme,
         locale,
+        scroll_pick_mode,
     )
 }
 
@@ -445,7 +470,11 @@ pub fn toggle_all_pins_clickthrough_action(app: &AppHandle) {
     tray::refresh_tray_status(app);
 }
 
-/// Launches a background scrolling capture session without blocking the UI thread.
+/// Launches a scrolling capture flow:
+/// - On macOS/Windows with `region == None`, opens the visual scroll-region picker overlay first.
+/// - On macOS/Windows with `region == Some(r)`, runs the live interactive Scroll Capture HUD session
+///   (click-through emerald border, floating control pill, and growing side preview strip).
+/// - On other platforms, runs the bounded headless background scroll stitcher.
 pub fn start_scroll_capture_background(app: &AppHandle, region: Option<RectI32>) {
     let Some(state) = app.try_state::<Arc<HostState>>() else {
         return;
@@ -453,21 +482,476 @@ pub fn start_scroll_capture_background(app: &AppHandle, region: Option<RectI32>)
     if ensure_screen_recording_or_guide(app, &state).is_err() {
         return;
     }
-    let shared = Arc::clone(state.inner());
-    let app_handle = app.clone();
-    let _ = thread::Builder::new()
-        .name("pinex-scroll-capture".to_string())
-        .spawn(move || {
-            match shared.run_scroll_capture(region) {
-                Ok(path) => {
-                    tracing::info!(path = %path.display(), "scroll capture saved");
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if state.is_scroll_active() {
+            tracing::info!("scroll capture session already active; ignoring duplicate trigger");
+            return;
+        }
+        let Some(target_region) = region else {
+            if let Err(err) = start_scroll_region_picker(app) {
+                tracing::warn!(error = %err, "failed to open scroll capture region picker");
+            }
+            return;
+        };
+        let shared = Arc::clone(state.inner());
+        let app_handle = app.clone();
+        let _ = thread::Builder::new()
+            .name("pinex-scroll-capture".to_string())
+            .spawn(move || {
+                run_interactive_scroll_session(app_handle, shared, target_region);
+            });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let shared = Arc::clone(state.inner());
+        let app_handle = app.clone();
+        let _ = thread::Builder::new()
+            .name("pinex-scroll-capture".to_string())
+            .spawn(move || {
+                match shared.run_scroll_capture(region) {
+                    Ok(path) => {
+                        tracing::info!(path = %path.display(), "scroll capture saved");
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "scroll capture failed");
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(error = %err, "scroll capture failed");
+                tray::refresh_tray_status(&app_handle);
+            });
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct InteractiveScrollGuard(Arc<HostState>);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for InteractiveScrollGuard {
+    fn drop(&mut self) {
+        self.0.end_scroll_session();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct ScrollSessionControl {
+    auto_scroll: AtomicBool,
+    mode_changed: AtomicBool,
+    pending_finish: Mutex<Option<ScrollHudAction>>,
+    last_snapshot: Mutex<ScrollHudSnapshot>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl ScrollSessionControl {
+    fn new(initial: ScrollHudSnapshot) -> Self {
+        Self {
+            auto_scroll: AtomicBool::new(initial.auto_scroll),
+            mode_changed: AtomicBool::new(false),
+            pending_finish: Mutex::new(None),
+            last_snapshot: Mutex::new(initial),
+        }
+    }
+
+    fn set_pending_finish(&self, action: ScrollHudAction) {
+        if let Ok(mut guard) = self.pending_finish.lock()
+            && guard.is_none()
+        {
+            *guard = Some(action);
+        }
+    }
+
+    fn pending_finish(&self) -> Option<ScrollHudAction> {
+        self.pending_finish.lock().ok().and_then(|g| *g)
+    }
+
+    fn update_snapshot(&self, snapshot: ScrollHudSnapshot) {
+        if let Ok(mut guard) = self.last_snapshot.lock() {
+            *guard = snapshot;
+        }
+    }
+
+    fn current_snapshot(&self) -> ScrollHudSnapshot {
+        self.last_snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_region: RectI32) {
+    if !state.try_begin_scroll_session() {
+        return;
+    }
+    let _guard = InteractiveScrollGuard(Arc::clone(&state));
+
+    if target_region.width < 16 || target_region.height < 16 {
+        tracing::warn!(?target_region, "ignoring scroll capture region smaller than 16x16");
+        return;
+    }
+
+    // Allow the preceding capture overlay to finish ordering out before Frame 0.
+    thread::sleep(Duration::from_millis(130));
+
+    let Ok(cfg) = state.get_config() else {
+        return;
+    };
+    let screen_bounds = resolve_screen_bounds_for_region(&state, target_region);
+    let ax_trusted = state.check_permissions().accessibility;
+    let initial_auto = cfg.scroll.mode == ScrollCaptureMode::Auto && ax_trusted;
+    let initial_snapshot = ScrollHudSnapshot {
+        stitched_width: 0,
+        stitched_height: 0,
+        frames_stitched: 0,
+        auto_scroll: initial_auto,
+        at_bottom: false,
+        ax_trusted,
+    };
+
+    let control = Arc::new(ScrollSessionControl::new(initial_snapshot.clone()));
+    let control_cb = Arc::clone(&control);
+    let state_cb = Arc::clone(&state);
+    let app_cb = app.clone();
+
+    let hud_cb: pinex_native_ui::ScrollHudCallback = Arc::new(move |action: ScrollHudAction| {
+        match action {
+            ScrollHudAction::ToggleAuto => {
+                let live_trusted = state_cb.check_permissions().accessibility;
+                let was_auto = control_cb.auto_scroll.load(Ordering::Acquire);
+                if !was_auto && !live_trusted {
+                    let _ = pinex_capture::request_permission(PermissionKind::Accessibility);
+                    return;
+                }
+                let next_auto = !was_auto;
+                control_cb.auto_scroll.store(next_auto, Ordering::Release);
+                control_cb.mode_changed.store(true, Ordering::Release);
+                let mut snap = control_cb.current_snapshot();
+                snap.auto_scroll = next_auto;
+                snap.ax_trusted = live_trusted;
+                if next_auto {
+                    snap.at_bottom = false;
+                }
+                control_cb.update_snapshot(snap.clone());
+                native_bridge::update_scroll_hud(&app_cb, snap, None);
+            }
+            ScrollHudAction::FinishCopy
+            | ScrollHudAction::FinishPin
+            | ScrollHudAction::FinishSave
+            | ScrollHudAction::Cancel => {
+                control_cb.set_pending_finish(action);
+            }
+        }
+    });
+
+    let theme = state.resolve_ui_theme();
+    let locale = state.resolve_ui_locale();
+    let hud_window_ids = match native_bridge::open_scroll_hud(
+        &app,
+        target_region,
+        screen_bounds,
+        initial_snapshot,
+        theme,
+        locale,
+        hud_cb,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to open macOS live scroll HUD");
+            return;
+        }
+    };
+
+    let loop_cfg = ScrollLoopConfig {
+        mode: if initial_auto {
+            ScrollCaptureMode::Auto
+        } else {
+            ScrollCaptureMode::Manual
+        },
+        direction: ScrollDirection::Vertical,
+        max_frames: 150,
+        stitch: StitchConfig {
+            max_consecutive_duplicates: 4,
+            ..StitchConfig::default()
+        },
+        ..ScrollLoopConfig::default()
+    };
+
+    let mut scroll_loop = ScrollCaptureLoop::new(loop_cfg);
+    if let Err(err) = scroll_loop.start() {
+        tracing::warn!(error = %err, "failed to start scroll capture loop");
+        native_bridge::close_scroll_hud(&app);
+        return;
+    }
+
+    let trigger = ScrollWheelTrigger::from_explicit_user_action();
+    let mut at_bottom = false;
+    let mut reached_max = false;
+
+    while control.pending_finish().is_none() && !state.is_quitting() {
+        let auto_active = control.auto_scroll.load(Ordering::Acquire);
+
+        if reached_max {
+            sleep_interruptible(&control, &state, 120);
+            continue;
+        }
+
+        scroll_loop.set_mode(if auto_active {
+            ScrollCaptureMode::Auto
+        } else {
+            ScrollCaptureMode::Manual
+        });
+
+        let session = match state
+            .capture_backend()
+            .capture_all_displays(&hud_window_ids, false)
+        {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(error = %err, "scroll frame capture failed");
+                break;
+            }
+        };
+        let frame = match session.crop_virtual_rect(&target_region) {
+            Ok(f) => f,
+            Err(err) => {
+                tracing::warn!(error = %err, "scroll frame crop failed");
+                break;
+            }
+        };
+        drop(session);
+
+        match scroll_loop.push_frame(&frame) {
+            Ok(ScrollStepAction::Continue {
+                outcome,
+                should_send_scroll,
+                stats,
+            }) => {
+                let grew = matches!(
+                    outcome,
+                    StitchFrameOutcome::Initialized | StitchFrameOutcome::Appended { .. }
+                );
+                if grew {
+                    at_bottom = false;
+                    let preview = scroll_loop.build_preview_thumbnail(260, 840);
+                    let snap = ScrollHudSnapshot {
+                        stitched_width: stats.stitched_width,
+                        stitched_height: stats.stitched_height,
+                        frames_stitched: stats.frames_stitched,
+                        auto_scroll: auto_active,
+                        at_bottom: false,
+                        ax_trusted: state.check_permissions().accessibility,
+                    };
+                    control.update_snapshot(snap.clone());
+                    native_bridge::update_scroll_hud(&app, snap, preview);
+                } else if control.mode_changed.swap(false, Ordering::AcqRel) {
+                    let snap = ScrollHudSnapshot {
+                        stitched_width: stats.stitched_width,
+                        stitched_height: stats.stitched_height,
+                        frames_stitched: stats.frames_stitched,
+                        auto_scroll: auto_active,
+                        at_bottom,
+                        ax_trusted: state.check_permissions().accessibility,
+                    };
+                    control.update_snapshot(snap.clone());
+                    native_bridge::update_scroll_hud(&app, snap, None);
+                }
+
+                if should_send_scroll && auto_active && control.pending_finish().is_none() {
+                    let step_px =
+                        -((f64::from(target_region.height) * 0.42).clamp(110.0, 260.0) as i32);
+                    let target_pt = (
+                        target_region.x + target_region.width / 2,
+                        target_region.y + target_region.height / 2,
+                    );
+                    if let Err(err) = send_scroll_wheel_pixels(
+                        &trigger,
+                        ScrollDirection::Vertical,
+                        step_px,
+                        Some(target_pt),
+                    ) {
+                        tracing::warn!(
+                            error = %err,
+                            "synthetic scroll failed; falling back to manual scroll mode"
+                        );
+                        control.auto_scroll.store(false, Ordering::Release);
+                        let snap = ScrollHudSnapshot {
+                            stitched_width: stats.stitched_width,
+                            stitched_height: stats.stitched_height,
+                            frames_stitched: stats.frames_stitched,
+                            auto_scroll: false,
+                            at_bottom,
+                            ax_trusted: false,
+                        };
+                        control.update_snapshot(snap.clone());
+                        native_bridge::update_scroll_hud(&app, snap, None);
+                    }
                 }
             }
-            tray::refresh_tray_status(&app_handle);
-        });
+            Ok(ScrollStepAction::AutoStopped { stats }) => {
+                control.auto_scroll.store(false, Ordering::Release);
+                at_bottom = true;
+                scroll_loop.resume_manual_after_autostop();
+                let snap = ScrollHudSnapshot {
+                    stitched_width: stats.stitched_width,
+                    stitched_height: stats.stitched_height,
+                    frames_stitched: stats.frames_stitched,
+                    auto_scroll: false,
+                    at_bottom: true,
+                    ax_trusted: state.check_permissions().accessibility,
+                };
+                control.update_snapshot(snap.clone());
+                native_bridge::update_scroll_hud(&app, snap, None);
+            }
+            Ok(ScrollStepAction::MaxFramesReached { stats }) => {
+                control.auto_scroll.store(false, Ordering::Release);
+                at_bottom = true;
+                reached_max = true;
+                let snap = ScrollHudSnapshot {
+                    stitched_width: stats.stitched_width,
+                    stitched_height: stats.stitched_height,
+                    frames_stitched: stats.frames_stitched,
+                    auto_scroll: false,
+                    at_bottom: true,
+                    ax_trusted: state.check_permissions().accessibility,
+                };
+                control.update_snapshot(snap.clone());
+                native_bridge::update_scroll_hud(&app, snap, None);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "scroll stitcher error");
+                break;
+            }
+        }
+
+        let delay_ms = if control.auto_scroll.load(Ordering::Acquire) {
+            280
+        } else {
+            140
+        };
+        sleep_interruptible(&control, &state, delay_ms);
+    }
+
+    native_bridge::close_scroll_hud(&app);
+
+    let finish_action = if state.is_quitting() {
+        ScrollHudAction::Cancel
+    } else {
+        control.pending_finish().unwrap_or(ScrollHudAction::Cancel)
+    };
+
+    if scroll_loop.state() == ScrollLoopState::Idle || scroll_loop.stats().frames_stitched == 0 {
+        scroll_loop.cancel();
+        tray::refresh_tray_status(&app);
+        return;
+    }
+
+    match finish_action {
+        ScrollHudAction::Cancel | ScrollHudAction::ToggleAuto => {
+            scroll_loop.cancel();
+        }
+        ScrollHudAction::FinishCopy => match scroll_loop.finish_to_buffer() {
+            Ok(img) => {
+                if let Err(err) = state.copy_image(&img, "scroll") {
+                    tracing::warn!(error = %err, "failed to copy stitched scroll image");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to finalize stitched scroll buffer");
+            }
+        },
+        ScrollHudAction::FinishSave => match state.allocate_scroll_output_path() {
+            Ok(output_path) => match scroll_loop.finish_to_png(&output_path) {
+                Ok(_) => {
+                    tracing::info!(path = %output_path.display(), "scroll capture saved");
+                    let copy_also = state
+                        .get_config()
+                        .map(|c| c.core.capture.copy_on_finish)
+                        .unwrap_or(true);
+                    if let Ok(bytes) = std::fs::read(&output_path)
+                        && let Ok(decoded) = RgbaBuffer::decode_png(&bytes)
+                    {
+                        if copy_also {
+                            let _ = pinex_core::clipboard::write_clipboard_image_rgba(&decoded);
+                        }
+                        state.record_saved_scroll_history(&decoded, Some(output_path));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to write stitched scroll PNG");
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to allocate scroll output path");
+            }
+        },
+        ScrollHudAction::FinishPin => match scroll_loop.finish_to_buffer() {
+            Ok(img) => {
+                let scale =
+                    (f64::from(img.width()) / f64::from(target_region.width.max(1))).clamp(1.0, 4.0);
+                let logical_w = (f64::from(img.width()) / scale).max(64.0);
+                let logical_h = (f64::from(img.height()) / scale).max(64.0);
+                let max_w = f64::from(target_region.width.clamp(180, 640));
+                let max_h = f64::from((screen_bounds.height - 80).clamp(240, 820));
+                let fit = (max_w / logical_w).min(max_h / logical_h).min(1.0);
+                let pin_w = (logical_w * fit).round().max(120.0) as i32;
+                let pin_h = (logical_h * fit).round().max(120.0) as i32;
+                let pin_x = target_region.x.clamp(
+                    screen_bounds.x + 16,
+                    (screen_bounds.right() - pin_w - 16).max(screen_bounds.x + 16),
+                );
+                let pin_y = target_region.y.clamp(
+                    screen_bounds.y + 32,
+                    (screen_bounds.bottom() - pin_h - 16).max(screen_bounds.y + 32),
+                );
+                let pin_bounds = RectI32::new(pin_x, pin_y, pin_w, pin_h);
+                if let Err(err) = create_pin_from_image(&app, &state, pin_bounds, img) {
+                    tracing::warn!(error = %err, "failed to pin stitched scroll capture");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to finalize stitched scroll buffer for pin");
+            }
+        },
+    }
+
+    tray::refresh_tray_status(&app);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn resolve_screen_bounds_for_region(state: &HostState, region: RectI32) -> RectI32 {
+    let cx = region.x + region.width / 2;
+    let cy = region.y + region.height / 2;
+    if let Ok(displays) = state.capture_backend().list_displays() {
+        if let Some(d) = displays.iter().find(|d| {
+            cx >= d.bounds.x
+                && cy >= d.bounds.y
+                && cx < d.bounds.right()
+                && cy < d.bounds.bottom()
+        }) {
+            return d.bounds;
+        }
+        if let Some(primary) = displays.iter().find(|d| d.is_primary).or_else(|| displays.first()) {
+            return primary.bounds;
+        }
+    }
+    RectI32::new(0, 0, 1440, 900)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn sleep_interruptible(control: &ScrollSessionControl, state: &HostState, total_ms: u64) {
+    let mut elapsed = 0u64;
+    while elapsed < total_ms {
+        if control.pending_finish().is_some()
+            || state.is_quitting()
+            || control.mode_changed.load(Ordering::Acquire)
+        {
+            break;
+        }
+        let step = (total_ms - elapsed).min(25);
+        thread::sleep(Duration::from_millis(step));
+        elapsed += step;
+    }
 }
 
 /// Starts or stops the isolated `--worker record` subprocess and updates the tray icon.
@@ -506,6 +990,7 @@ pub fn toggle_recording_action(app: &AppHandle, region: Option<RectI32>) {
 /// Gracefully shuts down all workers/pins and terminates the application.
 pub fn quit_application(app: &AppHandle) {
     native_bridge::close_capture_overlay(app);
+    native_bridge::close_scroll_hud(app);
     native_bridge::close_all_pin_windows(app);
     if let Some(state) = app.try_state::<Arc<HostState>>() {
         state.shutdown();
@@ -621,6 +1106,32 @@ pub async fn relaunch_app(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn get_tray_status(state: State<'_, Arc<HostState>>) -> TrayStatusDto {
     state.tray_status()
+}
+
+#[tauri::command]
+pub fn get_update_status(state: State<'_, Arc<HostState>>) -> UpdateStatusDto {
+    state.updater.snapshot()
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, Arc<HostState>>,
+) -> Result<UpdateStatusDto, String> {
+    Ok(updater::start_check_for_updates(&app, state.inner(), false))
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    state: State<'_, Arc<HostState>>,
+) -> Result<UpdateStatusDto, String> {
+    updater::start_install_update(&app, state.inner())
+}
+
+#[tauri::command]
+pub async fn open_releases_page() -> Result<(), String> {
+    updater::open_releases_page()
 }
 
 #[tauri::command]
