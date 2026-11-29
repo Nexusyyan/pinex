@@ -146,11 +146,11 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
         .expect("error while building pinex desktop host");
 
     app.run(|app_handle, event| match event {
-        RunEvent::ExitRequested { api, .. } => {
+        RunEvent::ExitRequested { api, code, .. } => {
             let quitting = app_handle
                 .try_state::<Arc<HostState>>()
                 .is_some_and(|state| state.is_quitting());
-            if !quitting {
+            if code.is_none() && !quitting {
                 api.prevent_exit();
             }
         }

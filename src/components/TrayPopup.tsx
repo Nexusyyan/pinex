@@ -127,14 +127,28 @@ export function TrayPopup() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         void hideTrayPopup();
+        return;
+      }
+      if (platform === "macos" && event.metaKey && !event.ctrlKey && !event.altKey) {
+        const key = event.key.toLowerCase();
+        if (key === "q") {
+          event.preventDefault();
+          void quitApp();
+        } else if (key === "w") {
+          event.preventDefault();
+          void hideTrayPopup();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [platform]);
 
   const rssBytes = status?.memory.rss_bytes ?? 0;
   const rssMbText = formatMegabytes(rssBytes);

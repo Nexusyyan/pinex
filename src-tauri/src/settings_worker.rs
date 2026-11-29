@@ -31,6 +31,70 @@ use crate::state::{HostAppConfig, HostState, PlatformInfoDto, TrayStatusDto};
 use crate::tray::{self, TRAY_POPUP_HEIGHT, TRAY_POPUP_LABEL, TRAY_POPUP_WIDTH};
 
 const RPC_PREFIX: &str = "PINEX_RPC ";
+#[cfg(target_os = "macos")]
+const WORKER_QUIT_MENU_ID: &str = "pinex-worker-quit";
+
+#[cfg(target_os = "macos")]
+fn build_worker_macos_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+    // Route Cmd+Q to our custom menu item instead of PredefinedMenuItem::quit so quitting from
+    // an ephemeral worker notifies the parent tray daemon via PINEX_RPC and exits the whole app.
+    let quit_item = MenuItem::with_id(
+        app,
+        WORKER_QUIT_MENU_ID,
+        "Quit Pinex",
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
+    let app_menu = Submenu::with_items(
+        app,
+        "Pinex",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, None, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &quit_item,
+        ],
+    )?;
+    let file_menu = Submenu::with_items(
+        app,
+        "File",
+        true,
+        &[&PredefinedMenuItem::close_window(app, None)?],
+    )?;
+    let edit_menu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+    Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu])
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_worker_quit(app: &AppHandle, rpc: &Arc<ChildRpcClient>) {
+    let handle = app.clone();
+    let client = Arc::clone(rpc);
+    let _ = thread::Builder::new()
+        .name("pinex-worker-quit".to_string())
+        .spawn(move || {
+            let _ = client.call::<Value>("quit_app", Value::Null);
+            handle.exit(0);
+        });
+}
 
 /// Request sent from the ephemeral `--worker settings` child to the main tray daemon over stdout.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -976,13 +1040,29 @@ async fn worker_close_settings_window(app: AppHandle) -> Result<(), String> {
 pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
     let rpc = Arc::new(ChildRpcClient::new());
     let rpc_for_setup = Arc::clone(&rpc);
+    #[cfg(target_os = "macos")]
+    let rpc_for_menu = Arc::clone(&rpc);
 
     let app = tauri::Builder::default()
+        .enable_macos_default_menu(false)
         .manage(Arc::clone(&rpc))
+        .on_menu_event(move |app, event| {
+            #[cfg(target_os = "macos")]
+            if event.id().as_ref() == WORKER_QUIT_MENU_ID {
+                dispatch_worker_quit(app, &rpc_for_menu);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (app, event);
+            }
+        })
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                if let Ok(menu) = build_worker_macos_menu(app.handle()) {
+                    let _ = app.set_menu(menu);
+                }
             }
 
             if let Ok(res) = pinex_core::config::resolve_data_dir_info() {
@@ -1215,13 +1295,29 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
 pub fn run_tray_worker(args: TrayWorkerArgs) -> i32 {
     let rpc = Arc::new(ChildRpcClient::new());
     let rpc_for_setup = Arc::clone(&rpc);
+    #[cfg(target_os = "macos")]
+    let rpc_for_menu = Arc::clone(&rpc);
 
     let app = tauri::Builder::default()
+        .enable_macos_default_menu(false)
         .manage(Arc::clone(&rpc))
+        .on_menu_event(move |app, event| {
+            #[cfg(target_os = "macos")]
+            if event.id().as_ref() == WORKER_QUIT_MENU_ID {
+                dispatch_worker_quit(app, &rpc_for_menu);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (app, event);
+            }
+        })
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                if let Ok(menu) = build_worker_macos_menu(app.handle()) {
+                    let _ = app.set_menu(menu);
+                }
             }
 
             let rx_rpc = Arc::clone(&rpc_for_setup);

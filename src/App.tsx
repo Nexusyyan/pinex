@@ -17,6 +17,7 @@ import {
   isTauriRuntime,
   listActivePins,
   openPermissionSettings,
+  quitApp,
   relaunchApp,
   releaseIdlePinCaches,
   requestPermission,
@@ -199,6 +200,26 @@ function SettingsApp({
   useEffect(() => {
     void loadAllData();
   }, [loadAllData]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || effectivePlatform !== "macos") {
+        return;
+      }
+      if (event.metaKey && !event.ctrlKey && !event.altKey) {
+        const key = event.key.toLowerCase();
+        if (key === "q") {
+          event.preventDefault();
+          void quitApp();
+        } else if (key === "w") {
+          event.preventDefault();
+          void closeSettingsWindow();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [effectivePlatform]);
 
   const refreshTelemetry = useCallback(async () => {
     try {
