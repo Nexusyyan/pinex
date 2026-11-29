@@ -18,7 +18,7 @@
  *   node scripts/generate-pinex-assets.mjs
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -530,23 +530,49 @@ async function main() {
   ]);
   writeBin("src-tauri/icons/icon.ico", icoBuf);
 
-  const icnsBuf = buildIcnsBuffer([
-    { type: "icp4", data: rendered.get("mac-16").png },
-    { type: "icp5", data: rendered.get("mac-32").png },
-    { type: "ic11", data: rendered.get("mac-32").png },
-    { type: "icp6", data: rendered.get("mac-64").png },
-    { type: "ic12", data: rendered.get("mac-64").png },
-    { type: "ic07", data: rendered.get("mac-128").png },
-    { type: "ic13", data: rendered.get("mac-256").png },
-    { type: "ic08", data: rendered.get("mac-256").png },
-    { type: "ic14", data: rendered.get("mac-512").png },
-    { type: "ic09", data: rendered.get("mac-512").png },
-    { type: "ic10", data: rendered.get("mac-1024").png },
-  ]);
-  writeBin("src-tauri/icons/icon.icns", icnsBuf);
+  let icnsSize = 0;
+  if (process.platform === "darwin") {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pinex-icns-"));
+    const iconsetDir = path.join(tmpDir, "Pinex.iconset");
+    fs.mkdirSync(iconsetDir, { recursive: true });
+    const iconsetFiles = {
+      "icon_16x16.png": rendered.get("mac-16").png,
+      "icon_16x16@2x.png": rendered.get("mac-32").png,
+      "icon_32x32.png": rendered.get("mac-32").png,
+      "icon_32x32@2x.png": rendered.get("mac-64").png,
+      "icon_128x128.png": rendered.get("mac-128").png,
+      "icon_128x128@2x.png": rendered.get("mac-256").png,
+      "icon_256x256.png": rendered.get("mac-256").png,
+      "icon_256x256@2x.png": rendered.get("mac-512").png,
+      "icon_512x512.png": rendered.get("mac-512").png,
+      "icon_512x512@2x.png": rendered.get("mac-1024").png,
+    };
+    for (const [name, buf] of Object.entries(iconsetFiles)) {
+      fs.writeFileSync(path.join(iconsetDir, name), buf);
+    }
+    const outIcns = path.join(REPO_ROOT, "src-tauri", "icons", "icon.icns");
+    execFileSync("iconutil", ["-c", "icns", "-o", outIcns, iconsetDir], {
+      stdio: "inherit",
+    });
+    icnsSize = fs.statSync(outIcns).size;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } else {
+    const icnsBuf = buildIcnsBuffer([
+      { type: "ic11", data: rendered.get("mac-32").png },
+      { type: "ic12", data: rendered.get("mac-64").png },
+      { type: "ic07", data: rendered.get("mac-128").png },
+      { type: "ic13", data: rendered.get("mac-256").png },
+      { type: "ic08", data: rendered.get("mac-256").png },
+      { type: "ic14", data: rendered.get("mac-512").png },
+      { type: "ic09", data: rendered.get("mac-512").png },
+      { type: "ic10", data: rendered.get("mac-1024").png },
+    ]);
+    writeBin("src-tauri/icons/icon.icns", icnsBuf);
+    icnsSize = icnsBuf.length;
+  }
 
   console.log(
-    `Generated Pinex assets successfully: logo.svg, favicon.svg, 5 PNG sizes, icon.ico (${icoBuf.length} B), icon.icns (${icnsBuf.length} B), 3 tray PNGs, social-preview.svg/.png.`,
+    `Generated Pinex assets successfully: logo.svg, favicon.svg, 5 PNG sizes, icon.ico (${icoBuf.length} B), icon.icns (${icnsSize} B), 3 tray PNGs, social-preview.svg/.png.`,
   );
 }
 
