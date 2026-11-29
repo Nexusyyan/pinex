@@ -80,6 +80,7 @@ jobs:
         run: |
           pnpm typecheck
           pnpm test
+          pnpm build
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
@@ -196,6 +197,7 @@ jobs:
         run: |
           pnpm typecheck
           pnpm test
+          pnpm build
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
