@@ -87,13 +87,44 @@ impl ScrollWheelTrigger {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CgPointF64 {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGWarpMouseCursorPosition(new_cursor_position: CgPointF64) -> i32;
+}
+
 /// Dispatches one OS wheel scroll event (guarded by `ScrollWheelTrigger`).
 pub fn send_scroll_wheel(
-    _trigger: &ScrollWheelTrigger,
+    trigger: &ScrollWheelTrigger,
     direction: ScrollDirection,
     delta_lines: i32,
 ) -> Result<(), ScrollError> {
-    if delta_lines == 0 {
+    send_scroll_wheel_pixels(trigger, direction, delta_lines.saturating_mul(36), None)
+}
+
+/// Dispatches one smooth pixel-based OS wheel scroll event (optionally warping cursor into
+/// `target_point` first so the scroll lands inside the selected viewport rather than a toolbar).
+pub fn send_scroll_wheel_pixels(
+    _trigger: &ScrollWheelTrigger,
+    direction: ScrollDirection,
+    delta_pixels: i32,
+    target_point: Option<(i32, i32)>,
+) -> Result<(), ScrollError> {
+    if delta_pixels == 0 {
         return Ok(());
     }
 
@@ -101,13 +132,27 @@ pub fn send_scroll_wheel(
     {
         use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGScrollEventUnit};
 
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(ScrollError::PlatformInput(
+                "macOS Accessibility permission is required for automatic scrolling".to_string(),
+            ));
+        }
+        if let Some((tx, ty)) = target_point {
+            unsafe {
+                let _ = CGWarpMouseCursorPosition(CgPointF64 {
+                    x: f64::from(tx),
+                    y: f64::from(ty),
+                });
+            }
+        }
+
         let (wheel1, wheel2) = match direction {
-            ScrollDirection::Vertical => (delta_lines, 0),
-            ScrollDirection::Horizontal => (0, delta_lines),
+            ScrollDirection::Vertical => (delta_pixels, 0),
+            ScrollDirection::Horizontal => (0, delta_pixels),
         };
         let event = CGEvent::new_scroll_wheel_event2(
             None,
-            CGScrollEventUnit::Line,
+            CGScrollEventUnit::Pixel,
             2,
             wheel1,
             wheel2,
@@ -126,13 +171,21 @@ pub fn send_scroll_wheel(
             INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
             SendInput,
         };
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
+        if let Some((tx, ty)) = target_point {
+            unsafe {
+                let _ = SetCursorPos(tx, ty);
+            }
+        }
         const WHEEL_DELTA: i32 = 120;
+        let lines = (delta_pixels / 36).clamp(-12, 12);
+        let lines = if lines == 0 { delta_pixels.signum() } else { lines };
         let flags = match direction {
             ScrollDirection::Vertical => MOUSEEVENTF_WHEEL,
             ScrollDirection::Horizontal => MOUSEEVENTF_HWHEEL,
         };
-        let wheel_amount = delta_lines.saturating_mul(WHEEL_DELTA) as u32;
+        let wheel_amount = lines.saturating_mul(WHEEL_DELTA) as u32;
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -157,7 +210,7 @@ pub fn send_scroll_wheel(
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = direction;
+        let _ = (direction, target_point);
         Err(ScrollError::PlatformInput(
             "synthetic scroll input is only supported on macOS and Windows".to_string(),
         ))
@@ -194,6 +247,25 @@ impl ScrollCaptureLoop {
         self.stitcher.stats()
     }
 
+    /// Switches between automatic wheel injection and manual user-driven scrolling mid-session.
+    pub fn set_mode(&mut self, mode: ScrollCaptureMode) {
+        self.config.mode = mode;
+    }
+
+    /// Builds a fast live preview thumbnail of the currently stitched strip.
+    pub fn build_preview_thumbnail(&self, max_w: u32, max_h: u32) -> Option<RgbaBuffer> {
+        self.stitcher.build_preview_thumbnail(max_w, max_h)
+    }
+
+    /// Resumes manual frame acceptance after an automatic bottom stop so an interactive HUD
+    /// stays open for user inspection, extra manual scrolling, or Copy/Pin/Save selection.
+    pub fn resume_manual_after_autostop(&mut self) {
+        if self.state == ScrollLoopState::Completed {
+            self.config.mode = ScrollCaptureMode::Manual;
+            self.state = ScrollLoopState::Capturing;
+        }
+    }
+
     /// Transitions from `Idle` to `Capturing`.
     pub fn start(&mut self) -> Result<(), ScrollError> {
         if self.state != ScrollLoopState::Idle {
@@ -219,11 +291,27 @@ impl ScrollCaptureLoop {
         let stats = self.stitcher.stats();
 
         if matches!(outcome, StitchFrameOutcome::AutoStopped { .. }) {
+            // In Manual mode never auto-stop when the user pauses between scroll gestures.
+            if self.config.mode == ScrollCaptureMode::Manual {
+                let consecutive = match outcome {
+                    StitchFrameOutcome::AutoStopped {
+                        consecutive_duplicates,
+                    } => consecutive_duplicates,
+                    _ => 0,
+                };
+                return Ok(ScrollStepAction::Continue {
+                    outcome: StitchFrameOutcome::Duplicate {
+                        consecutive_duplicates: consecutive,
+                    },
+                    should_send_scroll: false,
+                    stats,
+                });
+            }
             self.state = ScrollLoopState::Completed;
             return Ok(ScrollStepAction::AutoStopped { stats });
         }
 
-        if stats.frames_submitted >= self.config.max_frames {
+        if stats.frames_stitched >= self.config.max_frames {
             self.state = ScrollLoopState::Completed;
             return Ok(ScrollStepAction::MaxFramesReached { stats });
         }

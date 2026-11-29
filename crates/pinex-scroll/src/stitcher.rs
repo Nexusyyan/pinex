@@ -414,6 +414,50 @@ impl ScrollStitcher {
         })
     }
 
+    /// Builds a fast, bounded-RAM downsampled preview thumbnail of the stitched image tail
+    /// for live HUD feedback (vertical mode) without touching spilled strip files on disk.
+    pub fn build_preview_thumbnail(&self, max_w: u32, max_h: u32) -> Option<RgbaBuffer> {
+        if self.frame_width == 0 || max_w == 0 || max_h == 0 || self.transposed_horizontal {
+            return None;
+        }
+        let avail_rows = self.in_mem_rows + self.trailing_footer_rows;
+        if avail_rows == 0 {
+            return None;
+        }
+        let src_w = self.frame_width;
+        let scale = (f64::from(max_w) / f64::from(src_w))
+            .min(f64::from(max_h) / f64::from(avail_rows))
+            .min(1.0);
+        let out_w = ((f64::from(src_w) * scale).round() as u32).max(1).min(max_w);
+        let out_h = ((f64::from(avail_rows) * scale).round() as u32)
+            .max(1)
+            .min(max_h);
+
+        let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+        let src_row_bytes = (src_w as usize) * 4;
+        for dy in 0..out_h {
+            let sy = (((u64::from(dy) * u64::from(avail_rows)) / u64::from(out_h)) as u32)
+                .min(avail_rows - 1);
+            let src_row = if sy < self.in_mem_rows {
+                let off = (sy as usize) * src_row_bytes;
+                &self.in_mem_pixels[off..off + src_row_bytes]
+            } else {
+                let fy = sy - self.in_mem_rows;
+                let off = (fy as usize) * src_row_bytes;
+                &self.trailing_footer[off..off + src_row_bytes]
+            };
+            let dst_row_off = (dy as usize) * (out_w as usize) * 4;
+            for dx in 0..out_w {
+                let sx = (((u64::from(dx) * u64::from(src_w)) / u64::from(out_w)) as u32)
+                    .min(src_w - 1);
+                let src_px = (sx as usize) * 4;
+                let dst_px = dst_row_off + (dx as usize) * 4;
+                out[dst_px..dst_px + 4].copy_from_slice(&src_row[src_px..src_px + 4]);
+            }
+        }
+        RgbaBuffer::from_raw(out_w, out_h, out).ok()
+    }
+
     /// Streams all spilled strips, remaining in-memory rows, and trailing footer directly
     /// into a lossless PNG file on disk without loading the entire long image into RAM.
     pub fn finish_to_png(&mut self, output_path: &Path) -> Result<StitchStats, ScrollError> {

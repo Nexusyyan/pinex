@@ -306,7 +306,7 @@ fn capture_loop_state_machine_supports_auto_and_manual_modes() {
     assert_eq!(buf.width(), width);
     assert_eq!(buf.height(), content_h);
 
-    // Verify manual mode never requests synthetic OS wheel scrolling.
+    // Verify manual mode never requests synthetic OS wheel scrolling and never auto-stops on pauses.
     let mut manual_loop = ScrollCaptureLoop::new(ScrollLoopConfig {
         mode: ScrollCaptureMode::Manual,
         ..ScrollLoopConfig::default()
@@ -319,6 +319,19 @@ fn capture_loop_state_machine_supports_auto_and_manual_modes() {
             ..
         }
     ));
+    for _ in 0..6 {
+        assert!(matches!(
+            manual_loop.push_frame(&f0).expect("manual pause duplicate"),
+            ScrollStepAction::Continue {
+                should_send_scroll: false,
+                ..
+            }
+        ));
+    }
+    let thumb = manual_loop
+        .build_preview_thumbnail(160, 320)
+        .expect("preview thumbnail generated");
+    assert!(thumb.width() <= 160 && thumb.height() <= 320);
     manual_loop.cancel();
     assert_eq!(manual_loop.state(), ScrollLoopState::Cancelled);
 }

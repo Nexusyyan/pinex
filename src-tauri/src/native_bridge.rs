@@ -8,8 +8,8 @@ use pinex_capture::CaptureSession;
 use pinex_core::geometry::RectI32;
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_native_ui::{
-    CaptureCommitAction, NativeUiCallback, NativeUiEvent, PinContextAction, PinId, UiLocale,
-    UiTheme,
+    CaptureCommitAction, NativeUiCallback, NativeUiEvent, PinContextAction, PinId,
+    ScrollHudCallback, ScrollHudSnapshot, UiLocale, UiTheme,
 };
 use tauri::{AppHandle, Manager};
 
@@ -26,6 +26,8 @@ thread_local! {
         const { RefCell::new(None) };
     static MAC_PINS: RefCell<HashMap<PinId, pinex_native_ui::macos::PinexPinPanel>> =
         RefCell::new(HashMap::new());
+    static MAC_SCROLL_HUD: RefCell<Option<pinex_native_ui::macos::PinexScrollHud>> =
+        const { RefCell::new(None) };
 }
 
 #[cfg(target_os = "windows")]
@@ -34,6 +36,8 @@ thread_local! {
         const { RefCell::new(None) };
     static WIN_PINS: RefCell<HashMap<PinId, pinex_native_ui::windows::PinHwnd>> =
         RefCell::new(HashMap::new());
+    static WIN_SCROLL_HUD: RefCell<Option<pinex_native_ui::windows::ScrollHudHwnd>> =
+        const { RefCell::new(None) };
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -56,6 +60,27 @@ pub fn open_capture_overlay(
     theme: UiTheme,
     locale: UiLocale,
 ) -> Result<(), String> {
+    open_capture_overlay_with_mode(
+        app,
+        session,
+        window_snap,
+        element_snap,
+        theme,
+        locale,
+        false,
+    )
+}
+
+/// Opens the native zero-WebView capture overlay, optionally in scroll-capture region-picker mode.
+pub fn open_capture_overlay_with_mode(
+    app: &AppHandle,
+    session: CaptureSession,
+    window_snap: bool,
+    element_snap: bool,
+    theme: UiTheme,
+    locale: UiLocale,
+    scroll_pick_mode: bool,
+) -> Result<(), String> {
     let app_handle = app.clone();
     let callback = make_native_ui_callback(app.clone());
 
@@ -71,13 +96,14 @@ pub fn open_capture_overlay(
                     if let Some(existing) = slot.borrow_mut().take() {
                         existing.close();
                     }
-                    match pinex_native_ui::macos::PinexOverlayPanel::open(
+                    match pinex_native_ui::macos::PinexOverlayPanel::open_with_mode(
                         mtm,
                         session,
                         window_snap,
                         element_snap,
                         theme,
                         locale,
+                        scroll_pick_mode,
                         Some(callback),
                     ) {
                         Ok(panel) => {
@@ -100,12 +126,13 @@ pub fn open_capture_overlay(
                     if let Some(mut existing) = slot.borrow_mut().take() {
                         existing.close();
                     }
-                    match pinex_native_ui::windows::OverlayHwnd::open(
+                    match pinex_native_ui::windows::OverlayHwnd::open_with_mode(
                         session,
                         window_snap,
                         element_snap,
                         theme,
                         locale,
+                        scroll_pick_mode,
                         Some(callback),
                     ) {
                         Ok(hwnd) => {
@@ -122,8 +149,169 @@ pub fn open_capture_overlay(
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (app_handle, session, window_snap, element_snap, theme, locale, callback);
+        let _ = (
+            app_handle,
+            session,
+            window_snap,
+            element_snap,
+            theme,
+            locale,
+            scroll_pick_mode,
+            callback,
+        );
         Ok(())
+    }
+}
+
+/// Opens the native zero-WebView live Scroll Capture HUD and returns its OS window IDs for capture exclusion.
+pub fn open_scroll_hud(
+    app: &AppHandle,
+    region: RectI32,
+    screen_bounds: RectI32,
+    initial: ScrollHudSnapshot,
+    theme: UiTheme,
+    locale: UiLocale,
+    callback: ScrollHudCallback,
+) -> Result<Vec<u32>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u32>, String>>(1);
+        app.run_on_main_thread(move || {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                let _ = tx.send(Err("open_scroll_hud invoked off macOS main thread".to_string()));
+                return;
+            };
+            MAC_SCROLL_HUD.with(|slot| {
+                if let Some(existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+                match pinex_native_ui::macos::PinexScrollHud::open(
+                    mtm,
+                    region,
+                    screen_bounds,
+                    initial,
+                    theme,
+                    locale,
+                    callback,
+                ) {
+                    Ok(hud) => {
+                        let ids = hud.window_numbers();
+                        *slot.borrow_mut() = Some(hud);
+                        let _ = tx.send(Ok(ids));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                    }
+                }
+            });
+        })
+        .map_err(|err| format!("failed to dispatch scroll HUD to main thread: {err}"))?;
+
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|err| format!("timed out waiting for scroll HUD creation: {err}"))?
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u32>, String>>(1);
+        app.run_on_main_thread(move || {
+            WIN_SCROLL_HUD.with(|slot| {
+                if let Some(mut existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+                match pinex_native_ui::windows::ScrollHudHwnd::open(
+                    region,
+                    screen_bounds,
+                    initial,
+                    theme,
+                    locale,
+                    callback,
+                ) {
+                    Ok(hud) => {
+                        let ids = hud.window_numbers();
+                        *slot.borrow_mut() = Some(hud);
+                        let _ = tx.send(Ok(ids));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                    }
+                }
+            });
+        })
+        .map_err(|err| format!("failed to dispatch scroll HUD to main thread: {err}"))?;
+
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|err| format!("timed out waiting for scroll HUD creation: {err}"))?
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, region, screen_bounds, initial, theme, locale, callback);
+        Ok(Vec::new())
+    }
+}
+
+/// Updates the native live Scroll Capture HUD counters, mode pill, and optional stitched preview thumbnail.
+pub fn update_scroll_hud(
+    app: &AppHandle,
+    snapshot: ScrollHudSnapshot,
+    preview: Option<RgbaBuffer>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            MAC_SCROLL_HUD.with(|slot| {
+                if let Some(hud) = slot.borrow().as_ref() {
+                    hud.update(snapshot, preview.as_ref());
+                }
+            });
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            WIN_SCROLL_HUD.with(|slot| {
+                if let Some(hud) = slot.borrow_mut().as_mut() {
+                    hud.update(snapshot, preview);
+                }
+            });
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, snapshot, preview);
+    }
+}
+
+/// Closes any open native live Scroll Capture HUD on the OS main thread.
+pub fn close_scroll_hud(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(|| {
+            MAC_SCROLL_HUD.with(|slot| {
+                if let Some(existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+            });
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app.run_on_main_thread(|| {
+            WIN_SCROLL_HUD.with(|slot| {
+                if let Some(mut existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+            });
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
     }
 }
 
@@ -486,7 +674,10 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
             spawn_ocr_job(app.clone(), Arc::clone(&state), image);
         }
         NativeUiEvent::ScrollCaptureRequested { region } => {
+            state.set_last_region(region);
+            close_capture_overlay(app);
             commands::start_scroll_capture_background(app, Some(region));
+            tray::refresh_tray_status(app);
         }
         NativeUiEvent::RecordRequested { region } => {
             commands::toggle_recording_action(app, Some(region));

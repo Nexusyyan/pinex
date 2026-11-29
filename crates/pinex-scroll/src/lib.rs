@@ -5,7 +5,7 @@ use thiserror::Error;
 
 pub use capture_loop::{
     ScrollCaptureLoop, ScrollCaptureMode, ScrollLoopConfig, ScrollLoopState, ScrollStepAction,
-    ScrollWheelTrigger, send_scroll_wheel,
+    ScrollWheelTrigger, send_scroll_wheel, send_scroll_wheel_pixels,
 };
 pub use stitcher::{
     ScrollDirection, ScrollStitcher, StitchConfig, StitchFrameOutcome, StitchStats,
