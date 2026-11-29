@@ -41,12 +41,21 @@ Traditional all-in-one screenshot and pinning tools frequently grow to **500 MB 
 
 ## Key Features
 
-- **Region Capture & Smart Snapping**: Modern `ScreenCaptureKit` (`SCScreenshotManager`) on macOS 14+ and Per-Monitor DPI capture on Windows, window/element snapping, pixel magnifier loupe, and HEX/RGB/HSL color picker.
+- **Region Capture & Smart Snapping**: Modern `ScreenCaptureKit` (`SCScreenshotManager`) on macOS 14+ and Per-Monitor DPI capture on Windows, hybrid Visual + AX / UIA snapping with 120Hz morphing highlight (`Tab`/`Space`/wheel cycling, Dock/Taskbar-safe layout), pixel magnifier loupe, and HEX/RGB/HSL color picker.
 - **Non-Destructive Vector Annotations**: Rectangle, ellipse, arrow, line, freehand, highlighter, step numbers, native IME text (CJK + Latin), block mosaic, and Gaussian blur -- 100 undo steps take `< 50 KB`.
 - **Floating Screen Pins**: Always-on-top native windows with scroll zoom, opacity adjustment, rotation/flip, mouse click-through, idle lossless compression, and in-place re-annotation.
 - **Offline OS-Native OCR & QR**: Accurate Chinese/English recognition and QR decoding with zero bundled AI weights.
-- **Long Scrolling Capture**: Downsampled luminance NCC alignment with sticky header/footer masking and bounded-RAM disk strip spillover.
+- **Interactive Long Scrolling Capture**: Live click-through emerald viewfinder, floating control bar, and growing preview strip on both macOS and Windows, powered by downsampled luminance NCC alignment with sticky header/footer masking and bounded-RAM disk spillover.
 - **Hardware MP4 & Streaming GIF Recording**: Isolated worker with bounded memory and zero AGPL dependencies.
+- **Signed In-App Auto-Update**: Ed25519-verified one-click updates on macOS & Windows via GitHub Releases (`Settings -> General -> Software Updates`), while keeping Portable Mode read-safe.
+
+## Installation
+
+Download the latest release from [GitHub Releases](https://github.com/Nexusyyan/pinex/releases):
+
+- **macOS (Apple Silicon)**: Open `Pinex_<version>_aarch64.dmg` and drag `Pinex.app` into `/Applications`. Because open-source builds use ad-hoc signing, run `xattr -cr /Applications/Pinex.app` on first launch if Gatekeeper warns.
+- **Windows (x64 Installer)**: Run `Pinex_<version>_x64-setup.exe` (supports one-click in-app auto-updates).
+- **Windows (x64 Portable)**: Extract `pinex-v<version>-x86_64-windows-portable.zip` (includes `portable.json`, stores data in `./pinex-data/`).
 
 ## Architecture
 

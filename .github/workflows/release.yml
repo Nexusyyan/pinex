@@ -1,0 +1,399 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (defaults to v<package.json version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "$PKG_VER" != "$TAURI_VER" ]; then
+            echo "Version mismatch: package.json=$PKG_VER vs tauri.conf.json=$TAURI_VER" >&2
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            if [ -z "$TAG" ]; then
+              TAG="v${PKG_VER}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          EXPECTED="v${PKG_VER}"
+          if [ "$TAG" != "$EXPECTED" ]; then
+            echo "Release tag $TAG does not match app version $EXPECTED" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: Verify frontend and Rust gates
+        run: |
+          pnpm typecheck
+          pnpm test
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build macOS Release bundles and signed updater archive
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          printf '{"bundle":{"createUpdaterArtifacts":true}}\n' > release-updater.conf.json
+          trap 'rm -f release-updater.conf.json' EXIT
+          pnpm tauri build --bundles app,dmg --config release-updater.conf.json
+
+      - name: Stage macOS release assets
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p release-stage
+
+          DMG_SRC=$(find target/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)
+          TAR_SRC="target/release/bundle/macos/Pinex.app.tar.gz"
+          SIG_SRC="target/release/bundle/macos/Pinex.app.tar.gz.sig"
+
+          if [ -z "$DMG_SRC" ] || [ ! -f "$DMG_SRC" ]; then
+            echo "Missing macOS DMG bundle" >&2
+            exit 1
+          fi
+          if [ ! -f "$TAR_SRC" ] || [ ! -f "$SIG_SRC" ]; then
+            echo "Missing signed macOS updater artifacts ($TAR_SRC / $SIG_SRC)" >&2
+            exit 1
+          fi
+
+          DMG_NAME="Pinex_${VER}_aarch64.dmg"
+          TAR_NAME="Pinex_${VER}_aarch64.app.tar.gz"
+          SIG_NAME="Pinex_${VER}_aarch64.app.tar.gz.sig"
+
+          cp "$DMG_SRC" "release-stage/$DMG_NAME"
+          cp "$TAR_SRC" "release-stage/$TAR_NAME"
+          cp "$SIG_SRC" "release-stage/$SIG_NAME"
+
+          node - "$TAR_NAME" "release-stage/$SIG_NAME" > release-stage/macos-updater.json <<'EOF'
+          const fs = require('node:fs');
+          const file = process.argv[2];
+          const sig = fs.readFileSync(process.argv[3], 'utf8').trim();
+          process.stdout.write(JSON.stringify({ file, signature: sig }, null, 2) + '\n');
+          EOF
+          ls -lh release-stage/
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-assets
+          path: release-stage/
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "$PKG_VER" != "$TAURI_VER" ]; then
+            echo "Version mismatch: package.json=$PKG_VER vs tauri.conf.json=$TAURI_VER" >&2
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            if [ -z "$TAG" ]; then
+              TAG="v${PKG_VER}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          EXPECTED="v${PKG_VER}"
+          if [ "$TAG" != "$EXPECTED" ]; then
+            echo "Release tag $TAG does not match app version $EXPECTED" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: Verify frontend and Rust gates
+        run: |
+          pnpm typecheck
+          pnpm test
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build Windows NSIS installer and signed updater artifact
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          printf '{"bundle":{"createUpdaterArtifacts":true}}\n' > release-updater.conf.json
+          trap 'rm -f release-updater.conf.json' EXIT
+          pnpm tauri build --bundles nsis --config release-updater.conf.json
+
+      - name: Stage Windows installer and portable archive
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p release-stage portable-stage
+
+          NSIS_SRC=$(find target/release/bundle/nsis -maxdepth 1 -name '*-setup.exe' | head -n 1)
+          SIG_SRC="${NSIS_SRC}.sig"
+          EXE_SRC="target/release/pinex.exe"
+
+          if [ -z "$NSIS_SRC" ] || [ ! -f "$NSIS_SRC" ] || [ ! -f "$SIG_SRC" ]; then
+            echo "Missing signed Windows NSIS updater artifacts" >&2
+            exit 1
+          fi
+          if [ ! -f "$EXE_SRC" ]; then
+            echo "Missing standalone Windows binary ($EXE_SRC)" >&2
+            exit 1
+          fi
+
+          NSIS_NAME="Pinex_${VER}_x64-setup.exe"
+          SIG_NAME="Pinex_${VER}_x64-setup.exe.sig"
+          PORTABLE_NAME="pinex-${TAG}-x86_64-windows-portable.zip"
+
+          cp "$NSIS_SRC" "release-stage/$NSIS_NAME"
+          cp "$SIG_SRC" "release-stage/$SIG_NAME"
+
+          cp "$EXE_SRC" "portable-stage/pinex.exe"
+          printf '{\n  "portable": true\n}\n' > "portable-stage/portable.json"
+          cp LICENSE-MIT LICENSE-APACHE README.md README.zh-CN.md "portable-stage/"
+          powershell -NoProfile -Command "Compress-Archive -Path 'portable-stage/*' -DestinationPath 'release-stage/${PORTABLE_NAME}' -Force"
+          rm -rf portable-stage
+
+          node - "$NSIS_NAME" "release-stage/$SIG_NAME" > release-stage/windows-updater.json <<'EOF'
+          const fs = require('node:fs');
+          const file = process.argv[2];
+          const sig = fs.readFileSync(process.argv[3], 'utf8').trim();
+          process.stdout.write(JSON.stringify({ file, signature: sig }, null, 2) + '\n');
+          EOF
+          ls -lh release-stage/
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-stage/
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release & Updater Manifest
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download platform release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-downloads
+
+      - name: Generate latest.json, SHA256SUMS.txt, and Release Notes
+        id: prep
+        run: |
+          set -euo pipefail
+          PKG_VER=$(node -p "require('./package.json').version")
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            if [ -z "$TAG" ]; then
+              TAG="v${PKG_VER}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
+
+          mkdir -p release-final
+          cp release-downloads/macos-release-assets/* release-final/
+          cp release-downloads/windows-release-assets/* release-final/
+
+          REPO="${{ github.repository }}"
+          PUB_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          node - "$PKG_VER" "$TAG" "$REPO" "$PUB_DATE" <<'EOF'
+          const fs = require('node:fs');
+          const [ver, tag, repo, pubDate] = process.argv.slice(2);
+          const mac = JSON.parse(fs.readFileSync('release-final/macos-updater.json', 'utf8'));
+          const win = JSON.parse(fs.readFileSync('release-final/windows-updater.json', 'utf8'));
+          const base = `https://github.com/${repo}/releases/download/${tag}`;
+
+          const macEntry = {
+            signature: mac.signature,
+            url: `${base}/${mac.file}`,
+          };
+          const winEntry = {
+            signature: win.signature,
+            url: `${base}/${win.file}`,
+          };
+
+          const manifest = {
+            version: ver,
+            notes: `Pinex ${tag}: Ultra-low-memory native macOS & Windows screenshot, annotation, pin, OCR, live scroll capture, and screen recording.`,
+            pub_date: pubDate,
+            platforms: {
+              'darwin-aarch64': macEntry,
+              'darwin-aarch64-app': macEntry,
+              'windows-x86_64': winEntry,
+              'windows-x86_64-nsis': winEntry,
+            },
+          };
+
+          fs.writeFileSync('release-final/latest.json', JSON.stringify(manifest, null, 2) + '\n');
+          EOF
+
+          rm -f release-final/macos-updater.json release-final/windows-updater.json
+
+          (
+            cd release-final
+            LC_ALL=C sha256sum * | sort -k2 > ../SHA256SUMS.txt
+          )
+          mv SHA256SUMS.txt release-final/SHA256SUMS.txt
+
+          node - "$TAG" "$PKG_VER" > release-notes.md <<'EOF'
+          const fs = require('node:fs');
+          const [tag, ver] = process.argv.slice(2);
+          const sums = fs.readFileSync('release-final/SHA256SUMS.txt', 'utf8')
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map((line) => {
+              const parts = line.trim().split(/\s+/);
+              return { hash: parts[0], file: parts[1] };
+            });
+
+          const rows = sums
+            .map(({ file, hash }) => `| \`${file}\` | \`${hash}\` |`)
+            .join('\n');
+
+          const body = [
+            `# Pinex ${tag}`,
+            '',
+            'Ultra-low-memory native screenshot, vector annotation, floating pin, offline OS OCR, live scrolling capture, and screen recording for **macOS (Apple Silicon)** and **Windows (x64)**.',
+            '',
+            '\u4e13\u4e3a **macOS (Apple Silicon)** \u4e0e **Windows (x64)** \u6253\u9020\u7684\u8d85\u4f4e\u5185\u5b58\u539f\u751f\u622a\u56fe\u3001\u77e2\u91cf\u6807\u6ce8\u3001\u60ac\u6d6e\u8d34\u56fe\u3001\u79bb\u7ebf\u539f\u751f OCR\u3001\u6eda\u52a8\u957f\u622a\u56fe\u4e0e\u5f55\u5c4f\u5de5\u5177\u3002',
+            '',
+            '## Highlights / \u7248\u672c\u4eae\u70b9',
+            '',
+            '- **Zero-WebView Idle (~13 MB RSS)**: Tray-only native daemon with ephemeral `--worker settings`, `--worker tray`, `--worker ocr`, and `--worker record` child workers.',
+            '- **PixPin-grade Native Capture & Smart Snapping**: Retina HiDPI capture, 19-icon native HUD, Visual + AX / UIA hybrid snapping, 120Hz morphing highlight, `Tab`/`Space`/wheel cycling, and Dock/Taskbar-safe layout.',
+            '- **Interactive Live Scroll Capture**: Click-through emerald border, floating control bar, and growing live preview strip on both macOS and Windows.',
+            '- **Signed In-App Auto-Update**: Built-in Ed25519-verified one-click updates (`Settings -> General -> Software Updates`) via `latest.json` on macOS & Windows.',
+            '',
+            '## Downloads & Verification / \u4e0b\u8f7d\u4e0e\u6821\u9a8c',
+            '',
+            '- **macOS (Apple Silicon)**: Download `Pinex_' + ver + '_aarch64.dmg`, drag `Pinex.app` into `/Applications`. Because open-source builds use ad-hoc signing, run `xattr -cr /Applications/Pinex.app` on first launch if macOS Gatekeeper warns.',
+            '- **Windows (x64 Installer)**: Download `Pinex_' + ver + '_x64-setup.exe` for standard install with in-app one-click auto-updates.',
+            '- **Windows (x64 Portable)**: Download `pinex-' + tag + '-x86_64-windows-portable.zip` (`portable.json` pre-included; stores all data in `./pinex-data/`).',
+            '',
+            '| File | SHA-256 |',
+            '| --- | --- |',
+            rows,
+            '',
+          ].join('\n');
+
+          process.stdout.write(body);
+          EOF
+
+          ls -lh release-final/
+          cat release-final/latest.json
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.prep.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Pinex $TAG" --notes-file release-notes.md
+            gh release upload "$TAG" release-final/* --clobber
+          else
+            gh release create "$TAG" release-final/* \
+              --title "Pinex $TAG" \
+              --notes-file release-notes.md
+          fi

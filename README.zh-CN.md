@@ -39,12 +39,21 @@
 
 ## 核心功能
 
-- **区域截图与智能吸附**：macOS 14+ `ScreenCaptureKit`（`SCScreenshotManager`）与 Windows Per-Monitor DPI 截屏，窗口/元素吸附、像素放大镜与 HEX/RGB/HSL 取色。
+- **区域截图与智能吸附**：macOS 14+ `ScreenCaptureKit`（`SCScreenshotManager`）与 Windows Per-Monitor DPI 截屏，视觉边缘 + AX / UIA 混合吸附与 120Hz 平滑过渡（支持 `Tab`/`Space`/滚轮切层级、Dock/任务栏安全避让）、像素放大镜与 HEX/RGB/HSL 取色。
 - **非破坏性矢量标注**：矩形、椭圆、箭头、直线、画笔、荧光笔、步骤序号、原生输入法文字、马赛克与高斯模糊，100 步撤销栈小于 `50 KB`。
 - **悬浮贴图（Pin）**：置顶无边框原生窗口，支持滚轮缩放、透明度调节、旋转翻转、鼠标穿透、闲置无损压缩及贴图上二次标注。
 - **系统原生离线 OCR 与二维码识别**：中英高精度文字识别与二维码解析，不携带数百 MB 离线模型。
-- **滚动长截图拼接**：降采样亮度 NCC 重叠匹配，自动屏蔽吸顶/吸底固定栏，超长页面自动磁盘条带溢出控制内存峰值。
+- **交互式滚动长截图**：macOS 与 Windows 双端原生实时取景框、悬浮控制条与右侧动态长图预览条，降采样亮度 NCC 重叠匹配并自动屏蔽吸顶/吸底固定栏，超长页面自动磁盘条带溢出控制内存峰值。
 - **硬件加速 MP4 与流式 GIF 录屏**：有界帧缓冲防雪崩，零 AGPL 依赖污染。
+- **双端签名自动更新**：内置基于 GitHub Releases 与 Ed25519 签名校验的 macOS / Windows 应用内一键自动更新（`设置 -> 常规 -> 软件更新`），并自动兼容便携模式。
+
+## 下载与安装
+
+请前往 [GitHub Releases](https://github.com/Nexusyyan/pinex/releases) 下载对应平台安装包：
+
+- **macOS (Apple Silicon)**：打开 `Pinex_<version>_aarch64.dmg` 并将 `Pinex.app` 拖入「应用程序」。开源构建采用 ad-hoc 签名，首次启动若提示无法验证开发者，执行 `xattr -cr /Applications/Pinex.app` 即可。
+- **Windows (x64 安装版)**：运行 `Pinex_<version>_x64-setup.exe`（支持应用内一键自动更新）。
+- **Windows (x64 便携版)**：解压 `pinex-v<version>-x86_64-windows-portable.zip`（内置 `portable.json`，数据独立存于 `./pinex-data/`）。
 
 ## 架构亮点
 
