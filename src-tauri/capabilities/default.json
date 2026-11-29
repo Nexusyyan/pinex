@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default desktop capabilities for the ephemeral pinex Settings window",
-  "windows": ["settings"],
+  "description": "Default desktop capabilities for ephemeral Pinex Settings and Tray Popover windows",
+  "windows": ["settings", "tray-popup"],
   "permissions": [
     "core:default",
     "core:event:default",

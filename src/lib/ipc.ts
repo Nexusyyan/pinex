@@ -4,10 +4,13 @@ import type {
   AppConfig,
   HistoryItem,
   MemorySnapshot,
+  PermissionKind,
   PermissionStatus,
   PinSummary,
   PlatformInfo,
   PlatformOs,
+  SettingsTabId,
+  TrayStatusDto,
 } from "../types/ipc";
 import { getDefaultHotkeys, resolveQueryOverrides } from "./format";
 
@@ -196,12 +199,29 @@ interface MockState {
   history: HistoryItem[];
   historyCleared: boolean;
   permissions: PermissionStatus;
+  permissionsDirty: boolean;
   platform: PlatformInfo;
   rssBytes: number;
   virtualBytes: number;
   liveBufferBytes: number;
   ocrWorkerRunning: boolean;
   recordWorkerRunning: boolean;
+}
+
+function resolveMockPermissions(): PermissionStatus {
+  if (typeof window !== "undefined") {
+    const overrides = resolveQueryOverrides(window.location.search);
+    if (overrides.guide === "permissions") {
+      return {
+        screen_recording: false,
+        accessibility: false,
+      };
+    }
+  }
+  return {
+    screen_recording: true,
+    accessibility: false,
+  };
 }
 
 function createInitialMockState(): MockState {
@@ -245,10 +265,8 @@ function createInitialMockState(): MockState {
     ],
     history: buildMockHistoryItems(os),
     historyCleared: false,
-    permissions: {
-      screen_recording: true,
-      accessibility: false,
-    },
+    permissions: resolveMockPermissions(),
+    permissionsDirty: false,
     platform: buildMockPlatformInfo(os),
     rssBytes: 14_889_780,
     virtualBytes: 428_867_584,
@@ -382,7 +400,118 @@ export async function checkPermissions(): Promise<PermissionStatus> {
   if (isTauriRuntime()) {
     return await invoke<PermissionStatus>("check_permissions");
   }
+  if (!mockState.permissionsDirty) {
+    mockState.permissions = resolveMockPermissions();
+  }
   return structuredClone(mockState.permissions);
+}
+
+export async function requestPermission(
+  kind: PermissionKind,
+): Promise<PermissionStatus> {
+  if (isTauriRuntime()) {
+    return await invoke<PermissionStatus>("request_permission", { kind });
+  }
+  if (!mockState.permissionsDirty) {
+    mockState.permissions = resolveMockPermissions();
+  }
+  if (kind === "screen_recording") {
+    mockState.permissions.screen_recording = true;
+  } else {
+    mockState.permissions.accessibility = true;
+  }
+  mockState.permissionsDirty = true;
+  return structuredClone(mockState.permissions);
+}
+
+export async function openPermissionSettings(kind: PermissionKind): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("open_permission_settings", { kind });
+  }
+}
+
+export async function revealAppInFinder(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("reveal_app_in_finder");
+  }
+}
+
+export async function relaunchApp(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("relaunch_app");
+  }
+}
+
+export async function getTrayStatus(): Promise<TrayStatusDto> {
+  if (isTauriRuntime()) {
+    return await invoke<TrayStatusDto>("get_tray_status");
+  }
+  const os = resolveMockPlatform();
+  const platform = buildMockPlatformInfo(os);
+  if (!mockState.permissionsDirty) {
+    mockState.permissions = resolveMockPermissions();
+  }
+  return {
+    memory: buildMockMemorySnapshot(),
+    permissions: structuredClone(mockState.permissions),
+    recording: mockState.recordWorkerRunning,
+    all_pins_click_through:
+      mockState.pins.length > 0 && mockState.pins.every((p) => p.click_through),
+    platform,
+  };
+}
+
+export async function triggerScrollCapture(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("trigger_scroll_capture");
+  }
+}
+
+export async function toggleRecording(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("toggle_recording");
+    return;
+  }
+  mockState.recordWorkerRunning = !mockState.recordWorkerRunning;
+}
+
+export async function toggleAllPinsClickthrough(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return await invoke<boolean>("toggle_all_pins_clickthrough");
+  }
+  const next = !(
+    mockState.pins.length > 0 && mockState.pins.every((p) => p.click_through)
+  );
+  mockState.pins = mockState.pins.map((p) => ({ ...p, click_through: next }));
+  return next;
+}
+
+export async function openSettingsSection(
+  section?: SettingsTabId,
+  guide?: "permissions",
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("open_settings_section", {
+      section: section ?? null,
+      guide: guide ?? null,
+    });
+  }
+}
+
+export async function hideTrayPopup(): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      await invoke<void>("hide_tray_popup");
+    } catch {
+      await getCurrentWindow().close();
+    }
+  }
+}
+
+export async function quitApp(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("quit_app");
+  }
 }
 
 export async function triggerCapture(): Promise<void> {

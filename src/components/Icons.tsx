@@ -273,6 +273,25 @@ export function FileImageIcon(props: IconProps) {
   );
 }
 
+export function ExternalLinkIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M11.5 4.25h4.25V8.5" />
+      <path d="M9.5 10.5 15.5 4.5" />
+      <path d="M14.5 11.25v3a1.5 1.5 0 0 1-1.5 1.5H5.75a1.5 1.5 0 0 1-1.5-1.5V7a1.5 1.5 0 0 1 1.5-1.5h3" />
+    </BaseIcon>
+  );
+}
+
+export function PowerIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M10 3.25v6" />
+      <path d="M6.25 5.65a5.75 5.75 0 1 0 7.5 0" />
+    </BaseIcon>
+  );
+}
+
 export function MinimizeGlyph() {
   return (
     <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">

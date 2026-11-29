@@ -100,7 +100,7 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
                     }
                 });
 
-            // Isolated QA / visual audit flag: opens Settings window only when PINEX_DATA_DIR is set.
+            // Isolated QA / visual audit flag: opens Settings or Custom Tray only when PINEX_DATA_DIR is set.
             if options.should_open_settings_on_boot() {
                 let section = options.settings_section.as_deref();
                 if let Err(err) = commands::open_or_focus_settings_with_audit(
@@ -110,6 +110,8 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
                 ) {
                     tracing::warn!(error = %err, "failed to open settings on isolated boot");
                 }
+            } else if options.should_open_tray_on_boot() {
+                tray::open_tray_popup_for_audit(app.handle(), options.audit_close_after_secs);
             }
 
             Ok(())
@@ -125,8 +127,19 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             commands::clear_history,
             commands::get_platform_info,
             commands::check_permissions,
+            commands::request_permission,
+            commands::open_permission_settings,
+            commands::reveal_app_in_finder,
+            commands::relaunch_app,
+            commands::get_tray_status,
             commands::trigger_capture,
             commands::trigger_pin_clipboard,
+            commands::trigger_scroll_capture,
+            commands::toggle_recording,
+            commands::toggle_all_pins_clickthrough,
+            commands::open_settings_section,
+            commands::hide_tray_popup,
+            commands::quit_app,
             commands::close_settings_window,
         ])
         .build(app_context())

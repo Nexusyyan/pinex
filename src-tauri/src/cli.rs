@@ -10,10 +10,13 @@ pub struct DesktopLaunchOptions {
     /// Requests opening the ephemeral Settings window immediately after startup.
     /// Honored ONLY when `PINEX_DATA_DIR` is set to keep production boot strictly tray-only.
     pub open_settings: bool,
+    /// Requests opening the custom ephemeral Tray Popover immediately after startup.
+    /// Honored ONLY when `PINEX_DATA_DIR` is set for isolated visual/memory QA.
+    pub open_tray: bool,
     /// Optional initial Settings tab (`general`, `hotkeys`, `memory`, etc.).
     pub settings_section: Option<String>,
     /// Optional auto-close delay in seconds for isolated QA teardown benchmarks
-    /// (honored ONLY when `should_open_settings_on_boot()` is true).
+    /// (honored ONLY when isolated under `PINEX_DATA_DIR`).
     pub audit_close_after_secs: Option<u64>,
 }
 
@@ -23,6 +26,12 @@ impl DesktopLaunchOptions {
     #[must_use]
     pub fn should_open_settings_on_boot(&self) -> bool {
         self.open_settings && is_autostart_isolated()
+    }
+
+    /// Returns `true` only when `--open-tray`/`--audit-tray` was passed alongside `PINEX_DATA_DIR`.
+    #[must_use]
+    pub fn should_open_tray_on_boot(&self) -> bool {
+        self.open_tray && is_autostart_isolated()
     }
 }
 
@@ -35,6 +44,8 @@ pub enum LaunchMode {
     RecordWorker(Vec<String>),
     /// Ephemeral Settings WebView child process (`--worker settings [--section <tab>]`).
     SettingsWorker(Vec<String>),
+    /// Ephemeral Custom Tray Popover child process (`--worker tray --x N --y N`).
+    TrayWorker(Vec<String>),
     /// Normal tray-only desktop host runtime.
     Desktop(DesktopLaunchOptions),
 }
@@ -44,6 +55,7 @@ pub enum LaunchMode {
 pub fn parse_launch_mode(args: &[String]) -> LaunchMode {
     let mut i = 1usize;
     let mut open_settings = false;
+    let mut open_tray = false;
     let mut settings_section: Option<String> = None;
     let mut audit_close_after_secs: Option<u64> = None;
 
@@ -62,6 +74,9 @@ pub fn parse_launch_mode(args: &[String]) -> LaunchMode {
                     "settings" => {
                         return LaunchMode::SettingsWorker(args[i..].to_vec());
                     }
+                    "tray" => {
+                        return LaunchMode::TrayWorker(args[i..].to_vec());
+                    }
                     _ => {}
                 }
             }
@@ -77,10 +92,15 @@ pub fn parse_launch_mode(args: &[String]) -> LaunchMode {
                 "settings" => {
                     return LaunchMode::SettingsWorker(args[i..].to_vec());
                 }
+                "tray" => {
+                    return LaunchMode::TrayWorker(args[i..].to_vec());
+                }
                 _ => {}
             }
         } else if arg == "--open-settings" || arg == "--audit-settings" {
             open_settings = true;
+        } else if arg == "--open-tray" || arg == "--audit-tray" {
+            open_tray = true;
         } else if arg == "--section" {
             if let Some(sec) = args.get(i + 1) {
                 settings_section = Some(sec.clone());
@@ -105,6 +125,7 @@ pub fn parse_launch_mode(args: &[String]) -> LaunchMode {
 
     LaunchMode::Desktop(DesktopLaunchOptions {
         open_settings,
+        open_tray,
         settings_section,
         audit_close_after_secs,
     })
@@ -174,6 +195,7 @@ mod tests {
             parse_launch_mode(&to_args(&["pinex"])),
             LaunchMode::Desktop(DesktopLaunchOptions {
                 open_settings: false,
+                open_tray: false,
                 settings_section: None,
                 audit_close_after_secs: None,
             })
@@ -188,6 +210,7 @@ mod tests {
             ])),
             LaunchMode::Desktop(DesktopLaunchOptions {
                 open_settings: true,
+                open_tray: false,
                 settings_section: Some("memory".to_string()),
                 audit_close_after_secs: None,
             })
@@ -202,9 +225,25 @@ mod tests {
             ])),
             LaunchMode::Desktop(DesktopLaunchOptions {
                 open_settings: true,
+                open_tray: false,
                 settings_section: Some("hotkeys".to_string()),
                 audit_close_after_secs: Some(2),
             })
         );
+
+        assert_eq!(
+            parse_launch_mode(&to_args(&["pinex", "--open-tray"])),
+            LaunchMode::Desktop(DesktopLaunchOptions {
+                open_settings: false,
+                open_tray: true,
+                settings_section: None,
+                audit_close_after_secs: None,
+            })
+        );
+
+        assert!(matches!(
+            parse_launch_mode(&to_args(&["pinex", "--worker", "tray", "--x", "100", "--y", "40"])),
+            LaunchMode::TrayWorker(_)
+        ));
     }
 }

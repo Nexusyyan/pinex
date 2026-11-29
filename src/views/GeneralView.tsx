@@ -1,7 +1,9 @@
+import { useEffect, useRef } from "react";
 import type { TranslationKey } from "../lib/i18n";
 import type {
   AppConfig,
   LanguagePref,
+  PermissionKind,
   PermissionStatus,
   PlatformInfo,
   PlatformOs,
@@ -15,7 +17,13 @@ import {
   StatusBadge,
   ToggleSwitch,
 } from "../components/Controls";
-import { CopyIcon, RefreshIcon, ShieldIcon } from "../components/Icons";
+import {
+  CopyIcon,
+  ExternalLinkIcon,
+  FolderShareIcon,
+  RefreshIcon,
+  ShieldIcon,
+} from "../components/Icons";
 
 interface GeneralViewProps {
   config: AppConfig;
@@ -23,9 +31,14 @@ interface GeneralViewProps {
   platformInfo: PlatformInfo | null;
   permissions: PermissionStatus | null;
   previewMode: boolean;
+  highlightPermissions?: boolean;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onUpdateConfig: (updater: (prev: AppConfig) => AppConfig) => void;
   onRefreshPermissions: () => void;
+  onRequestPermission: (kind: PermissionKind) => void;
+  onOpenPermissionSettings: (kind: PermissionKind) => void;
+  onRevealApp: () => void;
+  onRelaunchApp: () => void;
   onNotify: (message: string) => void;
 }
 
@@ -35,11 +48,28 @@ export function GeneralView({
   platformInfo,
   permissions,
   previewMode,
+  highlightPermissions = false,
   t,
   onUpdateConfig,
   onRefreshPermissions,
+  onRequestPermission,
+  onOpenPermissionSettings,
+  onRevealApp,
+  onRelaunchApp,
   onNotify,
 }: GeneralViewProps) {
+  const permSectionRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (
+      highlightPermissions &&
+      permSectionRef.current &&
+      typeof permSectionRef.current.scrollIntoView === "function"
+    ) {
+      permSectionRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [highlightPermissions]);
+
   const languageOptions: ReadonlyArray<{ value: LanguagePref; label: string }> = [
     { value: "auto", label: t("general.languageAuto") },
     { value: "en", label: t("general.languageEn") },
@@ -59,6 +89,10 @@ export function GeneralView({
     : previewMode
       ? t("app.previewBadge")
       : t("app.standardBadge");
+
+  const screenGranted = Boolean(permissions?.screen_recording);
+  const accessGranted = Boolean(permissions?.accessibility);
+  const needsAnyMacPerm = platform === "macos" && (!screenGranted || !accessGranted);
 
   const handleCopyPath = async () => {
     try {
@@ -167,8 +201,11 @@ export function GeneralView({
         </div>
       </section>
 
-      {/* OS System Permissions */}
-      <section className="setting-section">
+      {/* OS System Permissions with Interactive Guided Onboarding */}
+      <section
+        ref={permSectionRef}
+        className={`setting-section ${highlightPermissions ? "perm-section-highlight" : ""}`}
+      >
         <div className="section-heading">
           <span>{t("general.permissionsGroup")}</span>
           {platform === "macos" ? (
@@ -190,34 +227,104 @@ export function GeneralView({
                 label={t("general.screenRecordingLabel")}
                 description={t("general.screenRecordingDesc")}
                 control={
-                  <StatusBadge
-                    tone={permissions?.screen_recording ? "ok" : "danger"}
-                    label={
-                      permissions?.screen_recording
-                        ? t("general.permGranted")
-                        : t("general.permRequired")
-                    }
-                  />
+                  <div className="perm-row-actions">
+                    <StatusBadge
+                      tone={screenGranted ? "ok" : "danger"}
+                      label={
+                        screenGranted
+                          ? t("general.permGranted")
+                          : t("general.permRequired")
+                      }
+                    />
+                    {screenGranted ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => onOpenPermissionSettings("screen_recording")}
+                      >
+                        <ExternalLinkIcon size={13} />
+                        <span>{t("general.permOpenSettingsBtn")}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => onRequestPermission("screen_recording")}
+                      >
+                        <span>{t("general.permAuthorizeBtn")}</span>
+                        <ExternalLinkIcon size={13} />
+                      </button>
+                    )}
+                  </div>
                 }
               />
               <SettingRow
                 label={t("general.accessibilityLabel")}
                 description={t("general.accessibilityDesc")}
                 control={
-                  <StatusBadge
-                    tone={permissions?.accessibility ? "ok" : "warn"}
-                    label={
-                      permissions?.accessibility
-                        ? t("general.permGranted")
-                        : t("general.permOptional")
-                    }
-                  />
+                  <div className="perm-row-actions">
+                    <StatusBadge
+                      tone={accessGranted ? "ok" : "warn"}
+                      label={
+                        accessGranted
+                          ? t("general.permGranted")
+                          : t("general.permOptional")
+                      }
+                    />
+                    {accessGranted ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => onOpenPermissionSettings("accessibility")}
+                      >
+                        <ExternalLinkIcon size={13} />
+                        <span>{t("general.permOpenSettingsBtn")}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => onRequestPermission("accessibility")}
+                      >
+                        <span>{t("general.permEnableBtn")}</span>
+                        <ExternalLinkIcon size={13} />
+                      </button>
+                    )}
+                  </div>
                 }
               />
-              {(!permissions?.screen_recording || !permissions?.accessibility) ? (
-                <div className="card-footnote warn">
-                  <ShieldIcon size={14} className="card-footnote-icon" />
-                  <span>{t("general.permMacGuidance")}</span>
+
+              {needsAnyMacPerm ? (
+                <div className="perm-guide-panel">
+                  <div className="perm-guide-header">
+                    <ShieldIcon size={14} className="perm-guide-icon" />
+                    <span className="perm-guide-title">{t("general.permGuideTitle")}</span>
+                  </div>
+                  <ol className="perm-guide-steps">
+                    <li>{t("general.permGuideStep1")}</li>
+                    <li>{t("general.permGuideStep2")}</li>
+                    <li>{t("general.permGuideStep3")}</li>
+                  </ol>
+                  <div className="perm-guide-actions">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={onRevealApp}
+                    >
+                      <FolderShareIcon size={13} />
+                      <span>{t("general.permRevealApp")}</span>
+                    </button>
+                    {!screenGranted ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={onRelaunchApp}
+                      >
+                        <RefreshIcon size={13} />
+                        <span>{t("general.permRelaunchApp")}</span>
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               ) : null}
             </>

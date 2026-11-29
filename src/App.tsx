@@ -16,7 +16,11 @@ import {
   getPlatformInfo,
   isTauriRuntime,
   listActivePins,
+  openPermissionSettings,
+  relaunchApp,
   releaseIdlePinCaches,
+  requestPermission,
+  revealAppInFinder,
   saveConfig,
   triggerCapture,
   triggerPinClipboard,
@@ -25,6 +29,7 @@ import type {
   AppConfig,
   HistoryItem,
   MemorySnapshot,
+  PermissionKind,
   PermissionStatus,
   PinSummary,
   PlatformInfo,
@@ -35,6 +40,7 @@ import type {
 } from "./types/ipc";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
+import { TrayPopup } from "./components/TrayPopup";
 import { GeneralView } from "./views/GeneralView";
 import { HotkeysView } from "./views/HotkeysView";
 import { CapturePinView } from "./views/CapturePinView";
@@ -69,8 +75,23 @@ export function App() {
     [],
   );
 
+  if (queryOverrides.view === "tray") {
+    return <TrayPopup />;
+  }
+
+  return <SettingsApp queryOverrides={queryOverrides} />;
+}
+
+function SettingsApp({
+  queryOverrides,
+}: {
+  queryOverrides: ReturnType<typeof resolveQueryOverrides>;
+}) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(
     queryOverrides.tab ?? "general",
+  );
+  const [highlightPermissions, setHighlightPermissions] = useState<boolean>(
+    queryOverrides.guide === "permissions",
   );
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
@@ -273,6 +294,74 @@ export function App() {
     });
   }, [showToast, t]);
 
+  const handleRequestPermission = useCallback(
+    (kind: PermissionKind) => {
+      void requestPermission(kind)
+        .then((perms) => {
+          setPermissions(perms);
+          showToast(t("general.permOpeningSettings"));
+        })
+        .catch(() => {
+          showToast(t("general.permOpeningSettings"));
+        });
+    },
+    [showToast, t],
+  );
+
+  const handleOpenPermissionSettings = useCallback(
+    (kind: PermissionKind) => {
+      void openPermissionSettings(kind).then(() => {
+        showToast(t("general.permOpeningSettings"));
+      });
+    },
+    [showToast, t],
+  );
+
+  const handleRevealApp = useCallback(() => {
+    void revealAppInFinder().then(() => {
+      showToast(t("general.permRevealedApp"));
+    });
+  }, [showToast, t]);
+
+  const handleRelaunchApp = useCallback(() => {
+    showToast(t("general.permRelaunching"));
+    void relaunchApp();
+  }, [showToast, t]);
+
+  // Auto-refresh macOS permissions whenever the user returns from System Settings,
+  // and honor parent-dispatched `pinex:navigate` focus requests (e.g., capture-blocked guide).
+  useEffect(() => {
+    const silentRefreshPerms = () => {
+      void checkPermissions()
+        .then((perms) => setPermissions(perms))
+        .catch(() => {});
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        silentRefreshPerms();
+      }
+    };
+    const onNavigate = (event: Event) => {
+      const detail = (event as CustomEvent<{ tab?: SettingsTabId; guide?: string }>).detail;
+      if (detail?.tab) {
+        setActiveTab(detail.tab);
+      }
+      if (detail?.guide === "permissions") {
+        setHighlightPermissions(true);
+        silentRefreshPerms();
+      }
+    };
+
+    window.addEventListener("focus", silentRefreshPerms);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pinex:navigate", onNavigate);
+    return () => {
+      window.removeEventListener("focus", silentRefreshPerms);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pinex:navigate", onNavigate);
+    };
+  }, []);
+
   const handleClearHistory = useCallback(() => {
     void clearHistory().then(() => {
       setHistoryItems([]);
@@ -366,9 +455,14 @@ export function App() {
                 platformInfo={platformInfo}
                 permissions={permissions}
                 previewMode={previewMode}
+                highlightPermissions={highlightPermissions}
                 t={t}
                 onUpdateConfig={handleUpdateConfig}
                 onRefreshPermissions={handleRefreshPermissions}
+                onRequestPermission={handleRequestPermission}
+                onOpenPermissionSettings={handleOpenPermissionSettings}
+                onRevealApp={handleRevealApp}
+                onRelaunchApp={handleRelaunchApp}
                 onNotify={showToast}
               />
             ) : null}

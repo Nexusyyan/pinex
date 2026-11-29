@@ -1,11 +1,12 @@
 //! Tauri v2 IPC commands, ephemeral Settings window lifecycle, and global shortcut registration.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::thread;
 
-use pinex_capture::PermissionStatus;
+use pinex_capture::{PermissionKind, PermissionStatus};
 use pinex_core::config::{HotkeyConfig, PinDoubleClickAction};
 use pinex_core::geometry::RectI32;
 use pinex_core::history::HistoryItem;
@@ -17,11 +18,18 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::autostart;
 use crate::native_bridge;
-use crate::state::{HostAppConfig, HostState, HotkeyAction, PlatformInfoDto};
+use crate::state::{HostAppConfig, HostState, HotkeyAction, PlatformInfoDto, TrayStatusDto};
 use crate::tray;
 
 /// Window label for the ephemeral, hard-destroyed Settings WebView window.
 pub const SETTINGS_WINDOW_LABEL: &str = "settings";
+
+pub(crate) fn sanitize_settings_guide(guide: Option<&str>) -> Option<&'static str> {
+    match guide.map(str::trim) {
+        Some("permissions") => Some("permissions"),
+        _ => None,
+    }
+}
 
 pub(crate) fn sanitize_settings_section(section: Option<&str>) -> Option<&'static str> {
     match section.map(str::trim) {
@@ -145,7 +153,7 @@ pub fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
             }
         }
         HotkeyAction::TogglePinsClickThrough => {
-            toggle_all_pins_clickthrough(app);
+            toggle_all_pins_clickthrough_action(app);
         }
         HotkeyAction::ScrollCapture => {
             start_scroll_capture_background(app, None);
@@ -162,7 +170,7 @@ pub fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
 /// Closing the Settings window exits the child process completely so the OS immediately reclaims
 /// 100% of WebKit/WebView2/CoreUI/Metal memory while the tray daemon stays at ~13 MB forever.
 pub fn open_or_focus_settings(app: &AppHandle, section: Option<&str>) -> Result<(), String> {
-    open_or_focus_settings_with_audit(app, section, None)
+    open_or_focus_settings_with_guide(app, section, None, None)
 }
 
 /// Variant of [`open_or_focus_settings`] supporting `--audit-close-secs` in isolated `PINEX_DATA_DIR` QA.
@@ -171,12 +179,155 @@ pub fn open_or_focus_settings_with_audit(
     section: Option<&str>,
     audit_close_after_secs: Option<u64>,
 ) -> Result<(), String> {
+    open_or_focus_settings_with_guide(app, section, None, audit_close_after_secs)
+}
+
+/// Opens or focuses Settings with an optional contextual onboarding guide (e.g., `"permissions"`).
+pub fn open_or_focus_settings_with_guide(
+    app: &AppHandle,
+    section: Option<&str>,
+    guide: Option<&str>,
+    audit_close_after_secs: Option<u64>,
+) -> Result<(), String> {
     let state = app
         .try_state::<Arc<HostState>>()
         .ok_or_else(|| "host state unavailable".to_string())?;
     state
         .settings_supervisor
-        .open_or_focus(app, section, audit_close_after_secs)
+        .open_or_focus(app, section, guide, audit_close_after_secs)
+}
+
+/// Checks macOS Screen Recording permission before capture/scroll/record.
+/// When missing, automatically opens Settings to the guided permission setup card.
+fn ensure_screen_recording_or_guide(app: &AppHandle, state: &HostState) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if !state.check_permissions().screen_recording {
+            tray::hide_tray_popup(app);
+            let _ = open_or_focus_settings_with_guide(
+                app,
+                Some("general"),
+                Some("permissions"),
+                None,
+            );
+            return Err("screen recording permission required; opened setup guide".to_string());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, state);
+    }
+    Ok(())
+}
+
+/// Registers Pinex in macOS TCC permission settings and opens the matching System Settings pane.
+pub fn request_permission_action(
+    app: &AppHandle,
+    kind: PermissionKind,
+) -> Result<PermissionStatus, String> {
+    let status = pinex_capture::request_permission(kind)?;
+    tray::refresh_tray_status(app);
+    Ok(status)
+}
+
+/// Opens the OS System Settings privacy pane for the requested permission kind.
+pub fn open_permission_settings_action(kind: PermissionKind) -> Result<(), String> {
+    pinex_capture::open_permission_settings(kind)
+}
+
+/// Resolves the enclosing `.app` bundle on macOS, or the executable path otherwise.
+#[must_use]
+pub fn resolve_app_bundle_or_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        for ancestor in exe.ancestors() {
+            if ancestor
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+    }
+    Some(exe)
+}
+
+/// Reveals `Pinex.app` in Finder (macOS) or `pinex.exe` in Explorer (Windows).
+pub fn reveal_app_in_finder_action() -> Result<(), String> {
+    let target = resolve_app_bundle_or_exe()
+        .ok_or_else(|| "failed to resolve application bundle path".to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&target)
+            .status()
+            .map_err(|err| format!("failed to reveal app in Finder: {err}"))?;
+        if !status.success() {
+            return Err(format!("open -R exited with {status}"));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let arg = format!("/select,{}", target.display());
+        std::process::Command::new("explorer.exe")
+            .arg(arg)
+            .spawn()
+            .map_err(|err| format!("failed to reveal app in Explorer: {err}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = target;
+        Ok(())
+    }
+}
+
+/// Cleanly relaunches Pinex (required on macOS after toggling Screen Recording TCC).
+/// Becomes a safe no-op when running under isolated `PINEX_DATA_DIR` automated audits.
+pub fn relaunch_application(app: &AppHandle) -> Result<(), String> {
+    if autostart::is_autostart_isolated() {
+        tracing::info!("skipping process relaunch while PINEX_DATA_DIR isolation is active");
+        return Ok(());
+    }
+    let target = resolve_app_bundle_or_exe()
+        .ok_or_else(|| "failed to resolve application bundle path".to_string())?;
+
+    #[cfg(target_os = "macos")]
+    {
+        if target
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            std::process::Command::new("/usr/bin/open")
+                .arg("-n")
+                .arg(&target)
+                .spawn()
+                .map_err(|err| format!("failed to relaunch Pinex.app: {err}"))?;
+        } else {
+            std::process::Command::new(&target)
+                .spawn()
+                .map_err(|err| format!("failed to relaunch pinex binary: {err}"))?;
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::Command::new(&target)
+            .spawn()
+            .map_err(|err| format!("failed to relaunch pinex: {err}"))?;
+    }
+
+    let handle = app.clone();
+    thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(120));
+        quit_application(&handle);
+    });
+    Ok(())
 }
 
 /// Captures all displays and opens the native zero-WebView capture overlay.
@@ -184,6 +335,7 @@ pub fn start_capture_overlay(app: &AppHandle) -> Result<(), String> {
     let state = app
         .try_state::<Arc<HostState>>()
         .ok_or_else(|| "host state unavailable".to_string())?;
+    ensure_screen_recording_or_guide(app, &state)?;
     let cfg = state.get_config()?;
     let session = state
         .capture_backend()
@@ -207,6 +359,7 @@ pub fn capture_last_region(app: &AppHandle) -> Result<(), String> {
     let state = app
         .try_state::<Arc<HostState>>()
         .ok_or_else(|| "host state unavailable".to_string())?;
+    ensure_screen_recording_or_guide(app, &state)?;
     let Some(region) = state.last_region() else {
         return start_capture_overlay(app);
     };
@@ -280,7 +433,7 @@ pub fn pin_from_clipboard(app: &AppHandle) -> Result<(), String> {
 }
 
 /// Toggles click-through mode across all active floating pins.
-pub fn toggle_all_pins_clickthrough(app: &AppHandle) {
+pub fn toggle_all_pins_clickthrough_action(app: &AppHandle) {
     let Some(state) = app.try_state::<Arc<HostState>>() else {
         return;
     };
@@ -297,6 +450,9 @@ pub fn start_scroll_capture_background(app: &AppHandle, region: Option<RectI32>)
     let Some(state) = app.try_state::<Arc<HostState>>() else {
         return;
     };
+    if ensure_screen_recording_or_guide(app, &state).is_err() {
+        return;
+    }
     let shared = Arc::clone(state.inner());
     let app_handle = app.clone();
     let _ = thread::Builder::new()
@@ -314,11 +470,14 @@ pub fn start_scroll_capture_background(app: &AppHandle, region: Option<RectI32>)
         });
 }
 
-/// Starts or stops the isolated `--worker record` subprocess and updates the tray menu.
+/// Starts or stops the isolated `--worker record` subprocess and updates the tray icon.
 pub fn toggle_recording_action(app: &AppHandle, region: Option<RectI32>) {
     let Some(state) = app.try_state::<Arc<HostState>>() else {
         return;
     };
+    if !state.is_recording() && ensure_screen_recording_or_guide(app, &state).is_err() {
+        return;
+    }
     let shared = Arc::clone(state.inner());
     let app_handle = app.clone();
     let _ = thread::Builder::new()
@@ -437,13 +596,89 @@ pub fn check_permissions(state: State<'_, Arc<HostState>>) -> PermissionStatus {
 }
 
 #[tauri::command]
+pub async fn request_permission(
+    app: AppHandle,
+    kind: PermissionKind,
+) -> Result<PermissionStatus, String> {
+    request_permission_action(&app, kind)
+}
+
+#[tauri::command]
+pub async fn open_permission_settings(kind: PermissionKind) -> Result<(), String> {
+    open_permission_settings_action(kind)
+}
+
+#[tauri::command]
+pub async fn reveal_app_in_finder() -> Result<(), String> {
+    reveal_app_in_finder_action()
+}
+
+#[tauri::command]
+pub async fn relaunch_app(app: AppHandle) -> Result<(), String> {
+    relaunch_application(&app)
+}
+
+#[tauri::command]
+pub fn get_tray_status(state: State<'_, Arc<HostState>>) -> TrayStatusDto {
+    state.tray_status()
+}
+
+#[tauri::command]
 pub async fn trigger_capture(app: AppHandle) -> Result<(), String> {
+    tray::hide_tray_popup(&app);
     start_capture_overlay(&app)
 }
 
 #[tauri::command]
 pub async fn trigger_pin_clipboard(app: AppHandle) -> Result<(), String> {
+    tray::hide_tray_popup(&app);
     pin_from_clipboard(&app)
+}
+
+#[tauri::command]
+pub async fn trigger_scroll_capture(app: AppHandle) -> Result<(), String> {
+    tray::hide_tray_popup(&app);
+    start_scroll_capture_background(&app, None);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn toggle_recording(app: AppHandle) -> Result<(), String> {
+    tray::hide_tray_popup(&app);
+    toggle_recording_action(&app, None);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn toggle_all_pins_clickthrough(app: AppHandle) -> Result<bool, String> {
+    toggle_all_pins_clickthrough_action(&app);
+    let enabled = app
+        .try_state::<Arc<HostState>>()
+        .map(|s| s.are_all_pins_click_through())
+        .unwrap_or(false);
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub async fn open_settings_section(
+    app: AppHandle,
+    section: Option<String>,
+    guide: Option<String>,
+) -> Result<(), String> {
+    tray::hide_tray_popup(&app);
+    open_or_focus_settings_with_guide(&app, section.as_deref(), guide.as_deref(), None)
+}
+
+#[tauri::command]
+pub async fn hide_tray_popup(app: AppHandle) -> Result<(), String> {
+    tray::hide_tray_popup(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn quit_app(app: AppHandle) -> Result<(), String> {
+    quit_application(&app);
+    Ok(())
 }
 
 #[tauri::command]

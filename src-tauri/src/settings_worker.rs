@@ -14,18 +14,21 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pinex_capture::PermissionKind;
 use pinex_core::config::{LanguageSetting, ThemeSetting};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 
 use crate::autostart::{self, is_autostart_isolated};
 use crate::commands::{self, SETTINGS_WINDOW_LABEL};
 use crate::native_bridge;
-use crate::state::{HostAppConfig, HostState, PlatformInfoDto};
-use crate::tray;
+use crate::state::{HostAppConfig, HostState, PlatformInfoDto, TrayStatusDto};
+use crate::tray::{self, TRAY_POPUP_HEIGHT, TRAY_POPUP_LABEL, TRAY_POPUP_WIDTH};
 
 const RPC_PREFIX: &str = "PINEX_RPC ";
 
@@ -53,6 +56,8 @@ pub enum ParentToChild {
     Focus {
         #[serde(default)]
         section: Option<String>,
+        #[serde(default)]
+        guide: Option<String>,
     },
     Close,
 }
@@ -61,13 +66,35 @@ pub enum ParentToChild {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsWorkerArgs {
     pub section: Option<String>,
+    pub guide: Option<String>,
     pub audit_close_after_secs: Option<u64>,
 }
 
-/// Parses `--section` and `--audit-close-secs` flags forwarded to `--worker settings`.
+/// CLI options parsed for `--worker tray`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayWorkerArgs {
+    pub x: i32,
+    pub y: i32,
+    pub height: u32,
+    pub audit_close_after_secs: Option<u64>,
+}
+
+impl Default for TrayWorkerArgs {
+    fn default() -> Self {
+        Self {
+            x: 120,
+            y: 48,
+            height: TRAY_POPUP_HEIGHT as u32,
+            audit_close_after_secs: None,
+        }
+    }
+}
+
+/// Parses `--section`, `--guide`, and `--audit-close-secs` flags forwarded to `--worker settings`.
 #[must_use]
 pub fn parse_settings_worker_args(args: &[String]) -> SettingsWorkerArgs {
     let mut section = None;
+    let mut guide = None;
     let mut audit_close_after_secs = None;
     let mut i = 0usize;
     while i < args.len() {
@@ -79,6 +106,13 @@ pub fn parse_settings_worker_args(args: &[String]) -> SettingsWorkerArgs {
             }
         } else if let Some(val) = arg.strip_prefix("--section=") {
             section = Some(val.to_string());
+        } else if arg == "--guide" {
+            if let Some(val) = args.get(i + 1) {
+                guide = Some(val.clone());
+                i += 1;
+            }
+        } else if let Some(val) = arg.strip_prefix("--guide=") {
+            guide = Some(val.to_string());
         } else if arg == "--audit-close-secs" {
             if let Some(raw) = args.get(i + 1)
                 && let Ok(secs) = raw.parse::<u64>()
@@ -95,6 +129,72 @@ pub fn parse_settings_worker_args(args: &[String]) -> SettingsWorkerArgs {
     }
     SettingsWorkerArgs {
         section,
+        guide,
+        audit_close_after_secs,
+    }
+}
+
+/// Parses `--x`, `--y`, `--height`, and `--audit-close-secs` flags forwarded to `--worker tray`.
+#[must_use]
+pub fn parse_tray_worker_args(args: &[String]) -> TrayWorkerArgs {
+    let mut x = 120_i32;
+    let mut y = 48_i32;
+    let mut height = TRAY_POPUP_HEIGHT as u32;
+    let mut audit_close_after_secs = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--x" {
+            if let Some(raw) = args.get(i + 1)
+                && let Ok(v) = raw.parse::<i32>()
+            {
+                x = v;
+                i += 1;
+            }
+        } else if let Some(raw) = arg.strip_prefix("--x=")
+            && let Ok(v) = raw.parse::<i32>()
+        {
+            x = v;
+        } else if arg == "--y" {
+            if let Some(raw) = args.get(i + 1)
+                && let Ok(v) = raw.parse::<i32>()
+            {
+                y = v;
+                i += 1;
+            }
+        } else if let Some(raw) = arg.strip_prefix("--y=")
+            && let Ok(v) = raw.parse::<i32>()
+        {
+            y = v;
+        } else if arg == "--height" {
+            if let Some(raw) = args.get(i + 1)
+                && let Ok(v) = raw.parse::<u32>()
+            {
+                height = v.clamp(360, 620);
+                i += 1;
+            }
+        } else if let Some(raw) = arg.strip_prefix("--height=")
+            && let Ok(v) = raw.parse::<u32>()
+        {
+            height = v.clamp(360, 620);
+        } else if arg == "--audit-close-secs" {
+            if let Some(raw) = args.get(i + 1)
+                && let Ok(secs) = raw.parse::<u64>()
+            {
+                audit_close_after_secs = Some(secs.clamp(1, 60));
+                i += 1;
+            }
+        } else if let Some(raw) = arg.strip_prefix("--audit-close-secs=")
+            && let Ok(secs) = raw.parse::<u64>()
+        {
+            audit_close_after_secs = Some(secs.clamp(1, 60));
+        }
+        i += 1;
+    }
+    TrayWorkerArgs {
+        x,
+        y,
+        height,
         audit_close_after_secs,
     }
 }
@@ -198,6 +298,7 @@ impl SettingsSupervisor {
         &self,
         app: &AppHandle,
         section: Option<&str>,
+        guide: Option<&str>,
         audit_close_after_secs: Option<u64>,
     ) -> Result<(), String> {
         let mut guard = self
@@ -210,6 +311,7 @@ impl SettingsSupervisor {
                 && existing
                     .send(&ParentToChild::Focus {
                         section: section.map(ToString::to_string),
+                        guide: guide.map(ToString::to_string),
                     })
                     .is_ok()
             {
@@ -226,6 +328,10 @@ impl SettingsSupervisor {
         if let Some(sec) = commands::sanitize_settings_section(section) {
             args.push(OsString::from("--section"));
             args.push(OsString::from(sec));
+        }
+        if let Some(g) = commands::sanitize_settings_guide(guide) {
+            args.push(OsString::from("--guide"));
+            args.push(OsString::from(g));
         }
         if let Some(close_secs) = audit_close_after_secs
             && is_autostart_isolated()
@@ -333,6 +439,198 @@ impl Drop for SettingsSupervisor {
     }
 }
 
+/// Parent-side supervisor managing the single ephemeral `--worker tray` popover child process.
+///
+/// Tracks `last_closed_at` with a 280 ms debounce so clicking the macOS menu bar icon while the
+/// popover is open cleanly closes it instead of blur-closing and immediately reopening.
+#[derive(Default)]
+pub struct TraySupervisor {
+    next_id: AtomicU64,
+    active: Arc<Mutex<Option<ActiveSettingsChild>>>,
+    last_closed_at: Arc<Mutex<Option<Instant>>>,
+}
+
+impl TraySupervisor {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            active: Arc::new(Mutex::new(None)),
+            last_closed_at: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Toggles the custom tray popover: closes if currently open (or just closed by blur),
+    /// otherwise spawns a fresh `--worker tray` anchored at `(x, y)` with logical `height`.
+    pub fn toggle(
+        &self,
+        app: &AppHandle,
+        x: i32,
+        y: i32,
+        height: u32,
+        audit_close_after_secs: Option<u64>,
+    ) -> Result<(), String> {
+        {
+            let mut guard = self
+                .active
+                .lock()
+                .map_err(|_| "tray supervisor lock poisoned".to_string())?;
+            if let Some(existing) = guard.take() {
+                let was_alive = existing.is_alive();
+                existing.terminate();
+                if let Ok(mut ts) = self.last_closed_at.lock() {
+                    *ts = Some(Instant::now());
+                }
+                if was_alive {
+                    return Ok(());
+                }
+            }
+        }
+
+        if let Ok(ts) = self.last_closed_at.lock()
+            && let Some(closed_at) = *ts
+            && closed_at.elapsed() < Duration::from_millis(280)
+        {
+            return Ok(());
+        }
+
+        self.open(app, x, y, height, audit_close_after_secs)
+    }
+
+    /// Opens (or replaces) the ephemeral `--worker tray` popover at `(x, y)` with logical `height`.
+    pub fn open(
+        &self,
+        app: &AppHandle,
+        x: i32,
+        y: i32,
+        height: u32,
+        audit_close_after_secs: Option<u64>,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| "tray supervisor lock poisoned".to_string())?;
+        if let Some(existing) = guard.take() {
+            existing.terminate();
+        }
+
+        let exe = std::env::current_exe()
+            .map_err(|err| format!("failed to resolve current executable: {err}"))?;
+        let mut args: Vec<OsString> = vec![
+            OsString::from("--worker"),
+            OsString::from("tray"),
+            OsString::from("--x"),
+            OsString::from(x.to_string()),
+            OsString::from("--y"),
+            OsString::from(y.to_string()),
+            OsString::from("--height"),
+            OsString::from(height.to_string()),
+        ];
+        if let Some(close_secs) = audit_close_after_secs
+            && is_autostart_isolated()
+        {
+            args.push(OsString::from("--audit-close-secs"));
+            args.push(OsString::from(close_secs.to_string()));
+        }
+
+        let mut cmd = Command::new(exe);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("failed to spawn ephemeral tray worker: {err}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "failed to attach tray worker stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to attach tray worker stdout".to_string())?;
+
+        let instance_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let child_arc = Arc::new(Mutex::new(child));
+        let stdin_arc = Arc::new(Mutex::new(BufWriter::new(stdin)));
+
+        *guard = Some(ActiveSettingsChild {
+            id: instance_id,
+            child: Arc::clone(&child_arc),
+            stdin: Arc::clone(&stdin_arc),
+        });
+        drop(guard);
+
+        let active_slot = Arc::clone(&self.active);
+        let closed_slot = Arc::clone(&self.last_closed_at);
+        let app_handle = app.clone();
+        let _ = thread::Builder::new()
+            .name("pinex-tray-rpc".to_string())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let Some(req) = decode_rpc_line::<RpcRequest>(&line) else {
+                                continue;
+                            };
+                            let response = handle_parent_rpc(&app_handle, req);
+                            if let Ok(mut out) = stdin_arc.lock()
+                                && write_rpc_line(&mut *out, &response).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(mut child_guard) = child_arc.lock() {
+                    let _ = child_guard.wait();
+                }
+                if let Ok(mut slot) = active_slot.lock()
+                    && slot.as_ref().is_some_and(|c| c.id == instance_id)
+                {
+                    *slot = None;
+                }
+                if let Ok(mut ts) = closed_slot.lock() {
+                    *ts = Some(Instant::now());
+                }
+                tray::refresh_tray_status(&app_handle);
+            });
+
+        Ok(())
+    }
+
+    /// Gracefully closes and reaps any running ephemeral tray popover worker process.
+    pub fn shutdown(&self) {
+        if let Ok(mut guard) = self.active.lock()
+            && let Some(active) = guard.take()
+        {
+            active.terminate();
+            if let Ok(mut ts) = self.last_closed_at.lock() {
+                *ts = Some(Instant::now());
+            }
+        }
+    }
+}
+
+impl Drop for TraySupervisor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
     let Some(state_ref) = app.try_state::<Arc<HostState>>() else {
         return ParentToChild::Response {
@@ -396,8 +694,67 @@ fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
         "check_permissions" => {
             serde_json::to_value(state.check_permissions()).map_err(|e| e.to_string())
         }
-        "trigger_capture" => commands::start_capture_overlay(app).map(|()| Value::Null),
-        "trigger_pin_clipboard" => commands::pin_from_clipboard(app).map(|()| Value::Null),
+        "request_permission" => serde_json::from_value::<PermissionKind>(req.params)
+            .map_err(|e| format!("invalid permission kind: {e}"))
+            .and_then(|kind| commands::request_permission_action(app, kind))
+            .and_then(|status| serde_json::to_value(status).map_err(|e| e.to_string())),
+        "open_permission_settings" => serde_json::from_value::<PermissionKind>(req.params)
+            .map_err(|e| format!("invalid permission kind: {e}"))
+            .and_then(commands::open_permission_settings_action)
+            .map(|()| Value::Null),
+        "reveal_app_in_finder" => commands::reveal_app_in_finder_action().map(|()| Value::Null),
+        "relaunch_app" => commands::relaunch_application(app).map(|()| Value::Null),
+        "get_tray_status" => serde_json::to_value(state.tray_status()).map_err(|e| e.to_string()),
+        "trigger_capture" => {
+            tray::hide_tray_popup(app);
+            commands::start_capture_overlay(app).map(|()| Value::Null)
+        }
+        "trigger_pin_clipboard" => {
+            tray::hide_tray_popup(app);
+            commands::pin_from_clipboard(app).map(|()| Value::Null)
+        }
+        "trigger_scroll_capture" => {
+            tray::hide_tray_popup(app);
+            commands::start_scroll_capture_background(app, None);
+            Ok(Value::Null)
+        }
+        "toggle_recording" => {
+            tray::hide_tray_popup(app);
+            commands::toggle_recording_action(app, None);
+            Ok(Value::Null)
+        }
+        "toggle_all_pins_clickthrough" => {
+            commands::toggle_all_pins_clickthrough_action(app);
+            Ok(json!(state.are_all_pins_click_through()))
+        }
+        "open_settings_section" => {
+            let section = req
+                .params
+                .get("section")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let guide = req
+                .params
+                .get("guide")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            tray::hide_tray_popup(app);
+            commands::open_or_focus_settings_with_guide(
+                app,
+                section.as_deref(),
+                guide.as_deref(),
+                None,
+            )
+            .map(|()| Value::Null)
+        }
+        "quit_app" => {
+            let handle = app.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(60));
+                commands::quit_application(&handle);
+            });
+            Ok(Value::Null)
+        }
         other => Err(format!("unknown host RPC method '{other}'")),
     };
 
@@ -670,12 +1027,27 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
                                         };
                                         rx_rpc.complete(id, outcome);
                                     }
-                                    ParentToChild::Focus { .. } => {
+                                    ParentToChild::Focus { section, guide } => {
                                         let handle_focus = rx_app.clone();
                                         let _ = rx_app.run_on_main_thread(move || {
                                             if let Some(win) = handle_focus
                                                 .get_webview_window(SETTINGS_WINDOW_LABEL)
                                             {
+                                                if let Some(sec) =
+                                                    commands::sanitize_settings_section(
+                                                        section.as_deref(),
+                                                    )
+                                                {
+                                                    let guide_str =
+                                                        commands::sanitize_settings_guide(
+                                                            guide.as_deref(),
+                                                        )
+                                                        .unwrap_or("");
+                                                    let script = format!(
+                                                        "window.dispatchEvent(new CustomEvent('pinex:navigate', {{ detail: {{ tab: '{sec}', guide: '{guide_str}' }} }}));"
+                                                    );
+                                                    let _ = win.eval(&script);
+                                                }
                                                 let _ = win.unminimize();
                                                 let _ = win.show();
                                                 let _ = win.set_focus();
@@ -712,11 +1084,18 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
                 "windows"
             };
 
-            let mut url = String::from("index.html");
+            let mut query_parts: Vec<String> = Vec::new();
             if let Some(tab) = commands::sanitize_settings_section(args.section.as_deref()) {
-                url.push_str("?tab=");
-                url.push_str(tab);
+                query_parts.push(format!("tab={tab}"));
             }
+            if let Some(guide) = commands::sanitize_settings_guide(args.guide.as_deref()) {
+                query_parts.push(format!("guide={guide}"));
+            }
+            let url = if query_parts.is_empty() {
+                String::from("index.html")
+            } else {
+                format!("index.html?{}", query_parts.join("&"))
+            };
 
             let init_script = format!(
                 "(function(){{\
@@ -805,12 +1184,211 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
             clear_history,
             get_platform_info,
             check_permissions,
+            request_permission,
+            open_permission_settings,
+            reveal_app_in_finder,
+            relaunch_app,
+            get_tray_status,
             trigger_capture,
             trigger_pin_clipboard,
+            trigger_scroll_capture,
+            toggle_recording,
+            toggle_all_pins_clickthrough,
+            open_settings_section,
+            hide_tray_popup,
+            quit_app,
             close_settings_window,
         ])
         .build(crate::app_context())
         .expect("error while building ephemeral pinex settings worker");
+
+    app.run(|_, _| {});
+    0
+}
+
+/// Runs the ephemeral Custom Tray Popover WebView child process (`--worker tray`).
+///
+/// Renders `index.html?view=tray` anchored cleanly under the macOS menu bar or above the Windows
+/// taskbar, stays hidden from the Dock (`ActivationPolicy::Accessory`), and exits with code 0
+/// on blur (after a 260 ms focus-bounce grace window), Esc, or any action trigger so idle RAM
+/// stays strictly 0.0 MB.
+pub fn run_tray_worker(args: TrayWorkerArgs) -> i32 {
+    let rpc = Arc::new(ChildRpcClient::new());
+    let rpc_for_setup = Arc::clone(&rpc);
+
+    let app = tauri::Builder::default()
+        .manage(Arc::clone(&rpc))
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
+
+            let rx_rpc = Arc::clone(&rpc_for_setup);
+            let rx_app = app.handle().clone();
+            let _ = thread::Builder::new()
+                .name("pinex-tray-parent-rx".to_string())
+                .spawn(move || {
+                    let stdin = std::io::stdin();
+                    let mut reader = BufReader::new(stdin.lock());
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => {
+                                rx_app.exit(0);
+                                break;
+                            }
+                            Ok(_) => {
+                                if let Some(msg) = decode_rpc_line::<ParentToChild>(&line) {
+                                    match msg {
+                                        ParentToChild::Response {
+                                            id,
+                                            ok,
+                                            result,
+                                            error,
+                                        } => {
+                                            let res = if ok {
+                                                Ok(result)
+                                            } else {
+                                                Err(error.unwrap_or_else(|| {
+                                                    "host RPC failed".to_string()
+                                                }))
+                                            };
+                                            rx_rpc.complete(id, res);
+                                        }
+                                        ParentToChild::Focus { .. } => {}
+                                        ParentToChild::Close => {
+                                            rx_app.exit(0);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+
+            let initial_cfg = rpc_for_setup
+                .call::<HostAppConfig>("get_config", Value::Null)
+                .unwrap_or_default();
+
+            let theme_param = match initial_cfg.core.theme {
+                ThemeSetting::System => "system",
+                ThemeSetting::Light => "light",
+                ThemeSetting::Dark => "dark",
+            };
+            let locale_param = match initial_cfg.core.language {
+                LanguageSetting::Auto => "auto",
+                LanguageSetting::En => "en",
+                LanguageSetting::ZhCn => "zh-CN",
+            };
+            let platform_param = if cfg!(target_os = "macos") {
+                "macos"
+            } else {
+                "windows"
+            };
+
+            let init_script = format!(
+                "(function(){{\
+                    var mode = '{theme_param}';\
+                    var resolved = mode === 'system'\
+                      ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')\
+                      : mode;\
+                    var apply = function(){{\
+                      var root = document.documentElement;\
+                      if (!root) return;\
+                      root.setAttribute('data-theme', resolved);\
+                      root.setAttribute('data-platform', '{platform_param}');\
+                      root.setAttribute('data-view', 'tray');\
+                      root.classList.toggle('dark', resolved === 'dark');\
+                      if ('{locale_param}' !== 'auto') {{ root.lang = '{locale_param}'; }}\
+                    }};\
+                    apply();\
+                    document.addEventListener('DOMContentLoaded', apply, {{ once: true }});\
+                }})();"
+            );
+
+            let window = WebviewWindowBuilder::new(
+                app,
+                TRAY_POPUP_LABEL,
+                WebviewUrl::App("index.html?view=tray".into()),
+            )
+            .title("Pinex Tray")
+            .inner_size(TRAY_POPUP_WIDTH, f64::from(args.height))
+            .resizable(false)
+            .decorations(false)
+            .transparent(true)
+            .shadow(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible(false)
+            .incognito(true)
+            .initialization_script(&init_script)
+            .build()
+            .map_err(|err| format!("failed to build ephemeral tray popover window: {err}"))?;
+
+            let _ = window.set_position(PhysicalPosition::new(args.x, args.y));
+            let _ = window.show();
+            let _ = window.set_focus();
+
+            let opened_at = Instant::now();
+            let isolated_audit = is_autostart_isolated();
+            let exit_handle = app.handle().clone();
+            window.on_window_event(move |event| match event {
+                WindowEvent::Focused(false) => {
+                    if !isolated_audit && opened_at.elapsed() >= Duration::from_millis(260) {
+                        exit_handle.exit(0);
+                    }
+                }
+                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+                    exit_handle.exit(0);
+                }
+                _ => {}
+            });
+
+            if let Some(close_secs) = args.audit_close_after_secs
+                && isolated_audit
+            {
+                let close_handle = app.handle().clone();
+                let _ = thread::Builder::new()
+                    .name("pinex-tray-audit-close".to_string())
+                    .spawn(move || {
+                        thread::sleep(Duration::from_secs(close_secs));
+                        close_handle.exit(0);
+                    });
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            get_memory_stats,
+            list_active_pins,
+            close_all_pins,
+            release_idle_pin_caches,
+            get_history_items,
+            clear_history,
+            get_platform_info,
+            check_permissions,
+            request_permission,
+            open_permission_settings,
+            reveal_app_in_finder,
+            relaunch_app,
+            get_tray_status,
+            trigger_capture,
+            trigger_pin_clipboard,
+            trigger_scroll_capture,
+            toggle_recording,
+            toggle_all_pins_clickthrough,
+            open_settings_section,
+            hide_tray_popup,
+            quit_app,
+            close_settings_window,
+        ])
+        .build(crate::app_context())
+        .expect("error while building ephemeral pinex tray worker");
 
     app.run(|_, _| {});
     0
@@ -883,6 +1461,62 @@ async fn check_permissions(
 }
 
 #[tauri::command]
+async fn request_permission(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    kind: PermissionKind,
+) -> Result<pinex_capture::PermissionStatus, String> {
+    let client = Arc::clone(rpc.inner());
+    let params = serde_json::to_value(kind).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || client.call("request_permission", params))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn open_permission_settings(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    kind: PermissionKind,
+) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let params = serde_json::to_value(kind).map_err(|e| e.to_string())?;
+    let _: Value = tauri::async_runtime::spawn_blocking(move || {
+        client.call("open_permission_settings", params)
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
+}
+
+#[tauri::command]
+async fn reveal_app_in_finder(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let _: Value = tauri::async_runtime::spawn_blocking(move || {
+        client.call("reveal_app_in_finder", Value::Null)
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
+}
+
+#[tauri::command]
+async fn relaunch_app(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let _: Value =
+        tauri::async_runtime::spawn_blocking(move || client.call("relaunch_app", Value::Null))
+            .await
+            .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_tray_status(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<TrayStatusDto, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("get_tray_status", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
 async fn trigger_capture(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
     worker_trigger_capture(rpc).await
 }
@@ -890,6 +1524,73 @@ async fn trigger_capture(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), Stri
 #[tauri::command]
 async fn trigger_pin_clipboard(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
     worker_trigger_pin_clipboard(rpc).await
+}
+
+#[tauri::command]
+async fn trigger_scroll_capture(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let _: Value = tauri::async_runtime::spawn_blocking(move || {
+        client.call("trigger_scroll_capture", Value::Null)
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_recording(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let _: Value =
+        tauri::async_runtime::spawn_blocking(move || client.call("toggle_recording", Value::Null))
+            .await
+            .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_all_pins_clickthrough(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<bool, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        client.call("toggle_all_pins_clickthrough", Value::Null)
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn open_settings_section(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    section: Option<String>,
+    guide: Option<String>,
+) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let params = json!({ "section": section, "guide": guide });
+    let _: Value = tauri::async_runtime::spawn_blocking(move || {
+        client.call("open_settings_section", params)
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
+}
+
+#[tauri::command]
+async fn hide_tray_popup(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(TRAY_POPUP_LABEL) {
+        let _ = window.close();
+    }
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle, rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let _: Value =
+        tauri::async_runtime::spawn_blocking(move || client.call("quit_app", Value::Null))
+            .await
+            .map_err(|e| format!("rpc join error: {e}"))??;
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]

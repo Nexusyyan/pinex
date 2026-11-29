@@ -46,6 +46,14 @@ pub struct PermissionStatus {
     pub accessibility: bool,
 }
 
+/// Specific OS privacy permission that can be requested or opened in System Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionKind {
+    ScreenRecording,
+    Accessibility,
+}
+
 /// A z-ordered desktop window or accessibility UI sub-element candidate for snapping.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapCandidate {
@@ -383,6 +391,33 @@ pub fn check_permissions() -> PermissionStatus {
             screen_recording: true,
             accessibility: true,
         }
+    }
+}
+
+/// Registers the app with the OS permission prompt where supported and opens the corresponding
+/// System Settings Privacy pane.
+pub fn request_permission(kind: PermissionKind) -> Result<PermissionStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_permission(kind)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = kind;
+        Ok(check_permissions())
+    }
+}
+
+/// Opens the OS System Settings privacy pane for the given permission.
+pub fn open_permission_settings(kind: PermissionKind) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::open_permission_settings(kind)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = kind;
+        Ok(())
     }
 }
 

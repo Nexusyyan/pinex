@@ -143,9 +143,21 @@ export interface PermissionStatus {
   accessibility: boolean;
 }
 
+export type PermissionKind = "screen_recording" | "accessibility";
+
+export interface TrayStatusDto {
+  memory: MemorySnapshot;
+  permissions: PermissionStatus;
+  recording: boolean;
+  all_pins_click_through: boolean;
+  platform: PlatformInfo;
+}
+
 export interface QueryPreviewOverrides {
   theme?: ResolvedTheme;
   locale?: ResolvedLocale;
   platform?: PlatformOs;
   tab?: SettingsTabId;
+  view?: "settings" | "tray";
+  guide?: "permissions";
 }

@@ -412,6 +412,16 @@ export function resolveQueryOverrides(search: string): QueryPreviewOverrides {
     overrides.tab = tab;
   }
 
+  const view = params.get("view");
+  if (view === "tray" || view === "settings") {
+    overrides.view = view;
+  }
+
+  const guide = params.get("guide");
+  if (guide === "permissions") {
+    overrides.guide = "permissions";
+  }
+
   return overrides;
 }
 

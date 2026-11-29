@@ -84,6 +84,16 @@ pub struct PlatformInfoDto {
     pub data_dir: String,
 }
 
+/// Aggregated live status snapshot consumed by the ephemeral Custom Tray Popover.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrayStatusDto {
+    pub memory: MemorySnapshot,
+    pub permissions: PermissionStatus,
+    pub recording: bool,
+    pub all_pins_click_through: bool,
+    pub platform: PlatformInfoDto,
+}
+
 /// Loads `HostAppConfig` from `data_dir/config.json`, falling back to sanitized defaults if absent.
 pub fn load_host_config_from(data_dir: &Path) -> Result<HostAppConfig, String> {
     let path = config_path_in(data_dir);
@@ -162,6 +172,7 @@ pub struct HostState {
     pub memory_tracker: Arc<MemoryTracker>,
     pub pin_manager: Mutex<PinManager>,
     pub settings_supervisor: crate::settings_worker::SettingsSupervisor,
+    pub tray_supervisor: crate::settings_worker::TraySupervisor,
     ocr_supervisor: Mutex<OcrSupervisor>,
     record_supervisor: RecordSupervisor,
     capture_backend: Box<dyn CaptureBackend>,
@@ -189,6 +200,7 @@ impl HostState {
             memory_tracker: Arc::new(MemoryTracker::new()),
             pin_manager: Mutex::new(PinManager::new()),
             settings_supervisor: crate::settings_worker::SettingsSupervisor::new(),
+            tray_supervisor: crate::settings_worker::TraySupervisor::new(),
             ocr_supervisor: Mutex::new(OcrSupervisor::new(ocr_ttl)),
             record_supervisor: RecordSupervisor::new(),
             capture_backend,
@@ -636,6 +648,30 @@ impl HostState {
         }
     }
 
+    /// Returns whether all active pins are currently in click-through mode.
+    #[must_use]
+    pub fn are_all_pins_click_through(&self) -> bool {
+        self.pin_manager
+            .lock()
+            .map(|pins| {
+                let list = pins.summaries();
+                !list.is_empty() && list.iter().all(|p| p.click_through)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Aggregates live status consumed by the custom tray popover.
+    #[must_use]
+    pub fn tray_status(&self) -> TrayStatusDto {
+        TrayStatusDto {
+            memory: self.memory_snapshot(),
+            permissions: self.check_permissions(),
+            recording: self.is_recording(),
+            all_pins_click_through: self.are_all_pins_click_through(),
+            platform: self.platform_info(),
+        }
+    }
+
     /// Marks the app as explicitly quitting so `RunEvent::ExitRequested` permits termination.
     pub fn mark_quitting(&self) {
         self.quitting.store(true, Ordering::SeqCst);
@@ -650,6 +686,7 @@ impl HostState {
     /// Tears down all ephemeral workers and releases pin buffers before process exit.
     pub fn shutdown(&self) {
         self.mark_quitting();
+        self.tray_supervisor.shutdown();
         self.settings_supervisor.shutdown();
         if let Ok(sup) = self.ocr_supervisor.lock() {
             sup.shutdown();

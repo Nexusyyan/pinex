@@ -45,6 +45,8 @@ const AX_MAX_ELEMENTS_PER_APP: usize = 48;
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    static kAXTrustedCheckOptionPrompt: *const c_void;
     fn AXUIElementCreateApplication(pid: libc::pid_t) -> *const c_void;
     fn AXUIElementCopyAttributeValue(
         element: *const c_void,
@@ -54,8 +56,22 @@ unsafe extern "C" {
     fn AXValueGetValue(value: *const c_void, value_type: u32, value_ptr: *mut c_void) -> bool;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: *const c_void;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *const c_void;
     fn CFRelease(cf: *const c_void);
     fn CFGetTypeID(cf: *const c_void) -> usize;
     fn CFArrayGetTypeID() -> usize;
@@ -98,6 +114,64 @@ pub fn check_permissions() -> PermissionStatus {
         screen_recording,
         accessibility,
     }
+}
+
+/// Deep-link URL in macOS System Settings for the specified TCC privacy pane.
+#[must_use]
+pub fn permission_settings_url(kind: crate::PermissionKind) -> &'static str {
+    match kind {
+        crate::PermissionKind::ScreenRecording => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        crate::PermissionKind::Accessibility => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
+    }
+}
+
+/// Opens the exact macOS System Settings Privacy pane using `/usr/bin/open`.
+pub fn open_permission_settings(kind: crate::PermissionKind) -> Result<(), String> {
+    let url = permission_settings_url(kind);
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .status()
+        .map_err(|err| format!("failed to launch System Settings: {err}"))?;
+    if !status.success() {
+        return Err(format!("open System Settings exited with {status}"));
+    }
+    Ok(())
+}
+
+/// Registers Pinex in the macOS TCC permission list via native OS APIs and opens the matching
+/// System Settings pane so the user can toggle access in one click.
+pub fn request_permission(kind: crate::PermissionKind) -> Result<PermissionStatus, String> {
+    match kind {
+        crate::PermissionKind::ScreenRecording => {
+            // SAFETY: Calling Apple's public CoreGraphics C API registers this app bundle in
+            // System Settings -> Privacy & Security -> Screen & System Audio Recording.
+            let _ = unsafe { CGRequestScreenCaptureAccess() };
+        }
+        crate::PermissionKind::Accessibility => {
+            // SAFETY: Passes a valid 1-entry CFDictionary `{ kAXTrustedCheckOptionPrompt: true }`
+            // to register this bundle in Accessibility settings, then releases the dictionary.
+            unsafe {
+                let keys = [kAXTrustedCheckOptionPrompt];
+                let values = [kCFBooleanTrue];
+                let dict = CFDictionaryCreate(
+                    ptr::null(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    1,
+                    ptr::null(),
+                    ptr::null(),
+                );
+                let _guard = OwnedCfRef::new(dict);
+                let _ = AXIsProcessTrustedWithOptions(dict);
+            }
+        }
+    }
+    let _ = open_permission_settings(kind);
+    Ok(check_permissions())
 }
 
 /// Native macOS ScreenCaptureKit + CoreGraphics capture backend.

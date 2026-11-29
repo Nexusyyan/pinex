@@ -127,4 +127,111 @@ describe("App Settings & Memory Diagnostics smoke tests", () => {
     await user.click(screen.getByRole("button", { name: "Output & Palex" }));
     expect(screen.getByText("Handoff Active")).toBeInTheDocument();
   });
+
+  it("renders Custom Tray Popover with macOS permission alert and interactive pin controls", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(
+      {},
+      "",
+      "/?view=tray&theme=dark&locale=zh-CN&platform=macos&guide=permissions",
+    );
+    render(<App />);
+
+    expect(
+      await screen.findByRole("dialog", { name: zhCN["app.name"] }),
+    ).toBeInTheDocument();
+    expect(document.documentElement.getAttribute("data-view")).toBe("tray");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+
+    // Permission callout banner is shown when macOS Screen Recording is missing.
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.getByText(zhCN["tray.permBannerTitle"])).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: zhCN["tray.permBannerAction"] }),
+    ).toBeInTheDocument();
+
+    // 2x2 quick action tiles render with localized labels.
+    expect(
+      screen.getByRole("button", { name: new RegExp(zhCN["tray.actionCapture"]) }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: new RegExp(zhCN["tray.actionPin"]) }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: new RegExp(zhCN["tray.actionScroll"]) }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: new RegExp(zhCN["tray.actionRecordStart"]) }),
+    ).toBeInTheDocument();
+
+    // Active pins click-through toggle and clear action update state.
+    const clickThroughBtn = screen.getByRole("button", {
+      name: zhCN["tray.clickThrough"],
+    });
+    expect(clickThroughBtn).toHaveAttribute("aria-pressed", "false");
+    await user.click(clickThroughBtn);
+    await waitFor(() => {
+      expect(clickThroughBtn).toHaveAttribute("aria-pressed", "true");
+    });
+
+    await user.click(screen.getByRole("button", { name: zhCN["tray.clearPins"] }));
+    await waitFor(() => {
+      expect(screen.getByText(zhCN["tray.pinsZero"])).toBeInTheDocument();
+    });
+  });
+
+  it("renders Custom Tray Popover cleanly on Windows without macOS TCC banner", async () => {
+    window.history.replaceState(
+      {},
+      "",
+      "/?view=tray&theme=light&locale=en&platform=windows",
+    );
+    render(<App />);
+
+    expect(await screen.findByRole("dialog", { name: "Pinex" })).toBeInTheDocument();
+    expect(await screen.findByText("Ready")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Capture Region/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Quit Pinex" })).toBeInTheDocument();
+  });
+
+  it("provides interactive macOS permission onboarding guide in General settings", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(
+      {},
+      "",
+      "/?tab=general&theme=light&locale=zh-CN&platform=macos&guide=permissions",
+    );
+    render(<App />);
+
+    expect(
+      await screen.findByText(zhCN["general.permGuideTitle"]),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: zhCN["general.permRevealApp"] }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: zhCN["general.permRelaunchApp"] }),
+    ).toBeInTheDocument();
+
+    // Authorizing Screen Recording updates badge and hides Relaunch button.
+    await user.click(
+      screen.getByRole("button", { name: zhCN["general.permAuthorizeBtn"] }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: zhCN["general.permRelaunchApp"] }),
+      ).not.toBeInTheDocument();
+    });
+
+    // Enabling Accessibility hides the 3-step onboarding panel once both are granted.
+    await user.click(
+      screen.getByRole("button", { name: zhCN["general.permEnableBtn"] }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByText(zhCN["general.permGuideTitle"]),
+      ).not.toBeInTheDocument();
+    });
+  });
 });

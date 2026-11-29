@@ -81,11 +81,26 @@ function buildMasterLogoSvg({
 `;
 }
 
-function buildTraySvg(color = "#000000", size = 44) {
+function buildTraySvg(color = "#000000", size = 44, badge = "none") {
+  const badgeColor =
+    badge === "active"
+      ? color === "#ffffff"
+        ? "#34d399"
+        : "#10b981"
+      : badge === "warn"
+        ? color === "#ffffff"
+          ? "#fbbf24"
+          : "#f59e0b"
+        : null;
+  const badgeMarkup = badgeColor
+    ? `
+  <circle cx="19.2" cy="18.8" r="4.0" fill="${color === "#ffffff" ? "#141416" : "#ffffff"}" fill-opacity="0.92" />
+  <circle cx="19.2" cy="18.8" r="2.8" fill="${badgeColor}" />`
+    : "";
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none">
   <path d="M 13.4 19.8 H 6.4 Q 4.2 19.8 4.2 17.6 V 10.6 Q 4.2 8.6 6.2 8.6 H 8.4" stroke="${color}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
   <rect x="8.6" y="4.2" width="11.2" height="11.2" rx="2.6" stroke="${color}" stroke-width="2.1" />
-  <circle cx="14.2" cy="9.8" r="2.2" fill="${color}" />
+  <circle cx="14.2" cy="9.8" r="2.2" fill="${color}" />${badgeMarkup}
 </svg>
 `;
 }
@@ -499,10 +514,14 @@ async function main() {
     { id: "ico-64", width: 64, height: 64, svg: winTileSvg, wantRgba: true },
     { id: "ico-128", width: 128, height: 128, svg: winTileSvg },
     { id: "ico-256", width: 256, height: 256, svg: winTileSvg },
-    // Monochrome tray templates
-    { id: "tray-template", width: 44, height: 44, svg: buildTraySvg("#000000", 44) },
-    { id: "tray-light", width: 44, height: 44, svg: buildTraySvg("#1a1a1a", 44) },
-    { id: "tray-dark", width: 44, height: 44, svg: buildTraySvg("#ffffff", 44) },
+    // Dynamic status tray icons (macOS template + light/dark taskbar x idle/active/warn)
+    { id: "tray-template", width: 44, height: 44, svg: buildTraySvg("#000000", 44, "none") },
+    { id: "tray-light", width: 44, height: 44, svg: buildTraySvg("#1a1a1a", 44, "none") },
+    { id: "tray-light-active", width: 44, height: 44, svg: buildTraySvg("#1a1a1a", 44, "active") },
+    { id: "tray-light-warn", width: 44, height: 44, svg: buildTraySvg("#1a1a1a", 44, "warn") },
+    { id: "tray-dark", width: 44, height: 44, svg: buildTraySvg("#ffffff", 44, "none") },
+    { id: "tray-dark-active", width: 44, height: 44, svg: buildTraySvg("#ffffff", 44, "active") },
+    { id: "tray-dark-warn", width: 44, height: 44, svg: buildTraySvg("#ffffff", 44, "warn") },
     // GitHub Social Preview raster PNG (1280x640)
     { id: "social-preview", width: 1280, height: 640, svg: socialSvg },
   ];
@@ -516,7 +535,11 @@ async function main() {
   writeBin("src-tauri/icons/128x128@2x.png", rendered.get("mac-256").png);
   writeBin("src-tauri/icons/tray-template.png", rendered.get("tray-template").png);
   writeBin("src-tauri/icons/tray-light.png", rendered.get("tray-light").png);
+  writeBin("src-tauri/icons/tray-light-active.png", rendered.get("tray-light-active").png);
+  writeBin("src-tauri/icons/tray-light-warn.png", rendered.get("tray-light-warn").png);
   writeBin("src-tauri/icons/tray-dark.png", rendered.get("tray-dark").png);
+  writeBin("src-tauri/icons/tray-dark-active.png", rendered.get("tray-dark-active").png);
+  writeBin("src-tauri/icons/tray-dark-warn.png", rendered.get("tray-dark-warn").png);
   writeBin("assets/social-preview.png", rendered.get("social-preview").png);
 
   const icoBuf = buildIcoBuffer([
@@ -572,7 +595,7 @@ async function main() {
   }
 
   console.log(
-    `Generated Pinex assets successfully: logo.svg, favicon.svg, 5 PNG sizes, icon.ico (${icoBuf.length} B), icon.icns (${icnsSize} B), 3 tray PNGs, social-preview.svg/.png.`,
+    `Generated Pinex assets successfully: logo.svg, favicon.svg, 5 PNG sizes, icon.ico (${icoBuf.length} B), icon.icns (${icnsSize} B), 7 tray PNGs, social-preview.svg/.png.`,
   );
 }
 
