@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
 
-use prtsc_capture::CaptureSession;
-use prtsc_core::geometry::RectI32;
-use prtsc_core::image_buf::RgbaBuffer;
-use prtsc_native_ui::{
+use pinex_capture::CaptureSession;
+use pinex_core::geometry::RectI32;
+use pinex_core::image_buf::RgbaBuffer;
+use pinex_native_ui::{
     CaptureCommitAction, NativeUiCallback, NativeUiEvent, PinContextAction, PinId, UiLocale,
     UiTheme,
 };
@@ -22,17 +22,17 @@ use std::cell::RefCell;
 
 #[cfg(target_os = "macos")]
 thread_local! {
-    static MAC_OVERLAY: RefCell<Option<prtsc_native_ui::macos::PrtscOverlayPanel>> =
+    static MAC_OVERLAY: RefCell<Option<pinex_native_ui::macos::PinexOverlayPanel>> =
         const { RefCell::new(None) };
-    static MAC_PINS: RefCell<HashMap<PinId, prtsc_native_ui::macos::PrtscPinPanel>> =
+    static MAC_PINS: RefCell<HashMap<PinId, pinex_native_ui::macos::PinexPinPanel>> =
         RefCell::new(HashMap::new());
 }
 
 #[cfg(target_os = "windows")]
 thread_local! {
-    static WIN_OVERLAY: RefCell<Option<prtsc_native_ui::windows::OverlayHwnd>> =
+    static WIN_OVERLAY: RefCell<Option<pinex_native_ui::windows::OverlayHwnd>> =
         const { RefCell::new(None) };
-    static WIN_PINS: RefCell<HashMap<PinId, prtsc_native_ui::windows::PinHwnd>> =
+    static WIN_PINS: RefCell<HashMap<PinId, pinex_native_ui::windows::PinHwnd>> =
         RefCell::new(HashMap::new());
 }
 
@@ -71,7 +71,7 @@ pub fn open_capture_overlay(
                     if let Some(existing) = slot.borrow_mut().take() {
                         existing.close();
                     }
-                    match prtsc_native_ui::macos::PrtscOverlayPanel::open(
+                    match pinex_native_ui::macos::PinexOverlayPanel::open(
                         mtm,
                         session,
                         window_snap,
@@ -100,7 +100,7 @@ pub fn open_capture_overlay(
                     if let Some(mut existing) = slot.borrow_mut().take() {
                         existing.close();
                     }
-                    match prtsc_native_ui::windows::OverlayHwnd::open(
+                    match pinex_native_ui::windows::OverlayHwnd::open(
                         session,
                         window_snap,
                         element_snap,
@@ -175,7 +175,7 @@ pub fn open_pin_window(
                 return;
             };
             MAC_PINS.with(|map| {
-                match prtsc_native_ui::macos::PrtscPinPanel::create(
+                match pinex_native_ui::macos::PinexPinPanel::create(
                     mtm,
                     pin_id,
                     bounds,
@@ -202,7 +202,7 @@ pub fn open_pin_window(
         let _ = double_click_closes;
         app.run_on_main_thread(move || {
             WIN_PINS.with(|map| {
-                match prtsc_native_ui::windows::PinHwnd::create(
+                match pinex_native_ui::windows::PinHwnd::create(
                     pin_id,
                     bounds,
                     &image,
@@ -496,7 +496,7 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
 
 fn spawn_ocr_job(app: AppHandle, state: Arc<HostState>, image: RgbaBuffer) {
     let _ = thread::Builder::new()
-        .name("prtsc-ocr-dispatch".to_string())
+        .name("pinex-ocr-dispatch".to_string())
         .spawn(move || {
             match state.run_ocr(&image) {
                 Ok(resp) => {

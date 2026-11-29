@@ -1,5 +1,5 @@
 [package]
-name = "prtsc-tools"
+name = "pinex"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Ultra-low-memory cross-platform screenshot, vector annotation, floating pin, OCR, scroll-capture, and screen-recording tool"
 
 [lib]
-name = "prtsc_tools_lib"
+name = "pinex_lib"
 crate-type = ["rlib"]
 
 [features]
@@ -19,13 +19,13 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "~2.7", features = [] }
 
 [dependencies]
-prtsc-canvas = { path = "../crates/prtsc-canvas" }
-prtsc-capture = { path = "../crates/prtsc-capture" }
-prtsc-core = { path = "../crates/prtsc-core" }
-prtsc-native-ui = { path = "../crates/prtsc-native-ui" }
-prtsc-ocr = { path = "../crates/prtsc-ocr" }
-prtsc-record = { path = "../crates/prtsc-record" }
-prtsc-scroll = { path = "../crates/prtsc-scroll" }
+pinex-canvas = { path = "../crates/pinex-canvas" }
+pinex-capture = { path = "../crates/pinex-capture" }
+pinex-core = { path = "../crates/pinex-core" }
+pinex-native-ui = { path = "../crates/pinex-native-ui" }
+pinex-ocr = { path = "../crates/pinex-ocr" }
+pinex-record = { path = "../crates/pinex-record" }
+pinex-scroll = { path = "../crates/pinex-scroll" }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "~2.12", features = ["macos-private-api", "protocol-asset", "tray-icon", "image-png"] }

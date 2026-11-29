@@ -50,8 +50,8 @@ function buildMockPlatformInfo(os: PlatformOs): PlatformInfo {
     app_version: "0.1.0",
     portable_mode: false,
     data_dir: isMac
-      ? "~/Library/Application Support/io.github.nexusyyan.prtsc-tools"
-      : "C:\\Users\\demo\\AppData\\Roaming\\prtsc-tools",
+      ? "~/Library/Application Support/io.github.nexusyyan.pinex"
+      : "C:\\Users\\demo\\AppData\\Roaming\\pinex",
   };
 }
 
@@ -66,11 +66,11 @@ function buildMockHistoryItems(os: PlatformOs): HistoryItem[] {
       format: "webp",
       file_size_bytes: 482_304,
       thumbnail_path: isMac
-        ? "~/Library/Application Support/io.github.nexusyyan.prtsc-tools/history/hist-01.webp"
-        : "C:\\Users\\demo\\AppData\\Roaming\\prtsc-tools\\history\\hist-01.webp",
+        ? "~/Library/Application Support/io.github.nexusyyan.pinex/history/hist-01.webp"
+        : "C:\\Users\\demo\\AppData\\Roaming\\pinex\\history\\hist-01.webp",
       saved_path: isMac
-        ? "~/Pictures/prtsc-tools/prtsc_20261128_194800.png"
-        : "C:\\Users\\demo\\Pictures\\prtsc-tools\\prtsc_20261128_194800.png",
+        ? "~/Pictures/pinex/pinex_20261128_194800.png"
+        : "C:\\Users\\demo\\Pictures\\pinex\\pinex_20261128_194800.png",
       label: "capture",
     },
     {
@@ -81,11 +81,11 @@ function buildMockHistoryItems(os: PlatformOs): HistoryItem[] {
       format: "webp",
       file_size_bytes: 1_248_910,
       thumbnail_path: isMac
-        ? "~/Library/Application Support/io.github.nexusyyan.prtsc-tools/history/hist-02.webp"
-        : "C:\\Users\\demo\\AppData\\Roaming\\prtsc-tools\\history\\hist-02.webp",
+        ? "~/Library/Application Support/io.github.nexusyyan.pinex/history/hist-02.webp"
+        : "C:\\Users\\demo\\AppData\\Roaming\\pinex\\history\\hist-02.webp",
       saved_path: isMac
-        ? "~/Pictures/prtsc-tools/prtsc_20261128_192412.png"
-        : "C:\\Users\\demo\\Pictures\\prtsc-tools\\prtsc_20261128_192412.png",
+        ? "~/Pictures/pinex/pinex_20261128_192412.png"
+        : "C:\\Users\\demo\\Pictures\\pinex\\pinex_20261128_192412.png",
       label: "scroll",
     },
   ];
@@ -112,7 +112,7 @@ export function createDefaultConfig(platform: PlatformOs = "macos"): AppConfig {
     },
     output: {
       save_dir: null,
-      filename_template: "prtsc_{yyyy}{MM}{dd}_{HH}{mm}{ss}",
+      filename_template: "pinex_{yyyy}{MM}{dd}_{HH}{mm}{ss}",
       format: "png",
       jpeg_quality: 90,
       palex_compatible_clipboard: true,

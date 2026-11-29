@@ -214,7 +214,7 @@ export function MemoryView({
         </div>
       </section>
 
-      {/* PixPin vs prtsc-tools Architectural Budget Breakdown */}
+      {/* PixPin vs Pinex Architectural Budget Breakdown */}
       <section className="setting-section">
         <h2 className="section-heading">{t("memory.budgetTitle")}</h2>
         <div className="setting-card">
@@ -233,13 +233,13 @@ export function MemoryView({
 
             <div className="budget-bar-row">
               <div className="budget-bar-head">
-                <span>{t("memory.budgetColPrtsc")}</span>
+                <span>{t("memory.budgetColPinex")}</span>
                 <span className="tabular budget-highlight">
-                  {t("memory.budgetRowIdlePrtsc")}
+                  {t("memory.budgetRowIdlePinex")}
                 </span>
               </div>
               <div className="budget-track" aria-hidden="true">
-                <div className="budget-fill prtsc" />
+                <div className="budget-fill pinex" />
               </div>
             </div>
           </div>
@@ -253,7 +253,7 @@ export function MemoryView({
                 <tr>
                   <th scope="col">{t("memory.budgetColDimension")}</th>
                   <th scope="col">{t("memory.budgetColPixpin")}</th>
-                  <th scope="col">{t("memory.budgetColPrtsc")}</th>
+                  <th scope="col">{t("memory.budgetColPinex")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -261,21 +261,21 @@ export function MemoryView({
                   <th scope="row">{t("memory.budgetRowIdle")}</th>
                   <td className="tabular">{t("memory.budgetRowIdlePixpin")}</td>
                   <td className="tabular budget-highlight">
-                    {t("memory.budgetRowIdlePrtsc")}
+                    {t("memory.budgetRowIdlePinex")}
                   </td>
                 </tr>
                 <tr>
                   <th scope="row">{t("memory.budgetRowPost")}</th>
                   <td>{t("memory.budgetRowPostPixpin")}</td>
                   <td className="budget-highlight">
-                    {t("memory.budgetRowPostPrtsc")}
+                    {t("memory.budgetRowPostPinex")}
                   </td>
                 </tr>
                 <tr>
                   <th scope="row">{t("memory.budgetRowOcr")}</th>
                   <td>{t("memory.budgetRowOcrPixpin")}</td>
                   <td className="budget-highlight">
-                    {t("memory.budgetRowOcrPrtsc")}
+                    {t("memory.budgetRowOcrPinex")}
                   </td>
                 </tr>
                 <tr>
@@ -284,7 +284,7 @@ export function MemoryView({
                     {t("memory.budgetRowBundlePixpin")}
                   </td>
                   <td className="tabular budget-highlight">
-                    {t("memory.budgetRowBundlePrtsc")}
+                    {t("memory.budgetRowBundlePinex")}
                   </td>
                 </tr>
               </tbody>

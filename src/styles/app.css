@@ -1,5 +1,5 @@
 /* ============================================================================
-   prtsc-tools Settings & Memory Diagnostics UI
+   pinex Settings & Memory Diagnostics UI
    Pinned Style Preset: 02-fluent-win11 (Windows 11 Fluent / WinUI 3)
    All radii stay strictly within WinUI 3 ladder (3/4/6/8px, 10px switch, 12px pill).
    ============================================================================ */
@@ -1322,7 +1322,7 @@ button:disabled {
   width: 88%;
 }
 
-.budget-fill.prtsc {
+.budget-fill.pinex {
   background: var(--ui-ok);
   width: 7%;
 }

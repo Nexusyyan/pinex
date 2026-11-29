@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use prtsc_core::config::{LanguageSetting, ThemeSetting};
+use pinex_core::config::{LanguageSetting, ThemeSetting};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(target_os = "macos")]
@@ -27,7 +27,7 @@ use crate::native_bridge;
 use crate::state::{HostAppConfig, HostState, PlatformInfoDto};
 use crate::tray;
 
-const RPC_PREFIX: &str = "PRTSC_RPC ";
+const RPC_PREFIX: &str = "PINEX_RPC ";
 
 /// Request sent from the ephemeral `--worker settings` child to the main tray daemon over stdout.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,7 +278,7 @@ impl SettingsSupervisor {
         let active_slot = Arc::clone(&self.active);
         let app_handle = app.clone();
         let _ = thread::Builder::new()
-            .name("prtsc-settings-rpc".to_string())
+            .name("pinex-settings-rpc".to_string())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
@@ -503,7 +503,7 @@ async fn worker_save_config(
 #[tauri::command]
 async fn worker_get_memory_stats(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<prtsc_core::memory::MemorySnapshot, String> {
+) -> Result<pinex_core::memory::MemorySnapshot, String> {
     let client = Arc::clone(rpc.inner());
     tauri::async_runtime::spawn_blocking(move || client.call("get_memory_stats", Value::Null))
         .await
@@ -513,7 +513,7 @@ async fn worker_get_memory_stats(
 #[tauri::command]
 async fn worker_list_active_pins(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<Vec<prtsc_native_ui::PinSummary>, String> {
+) -> Result<Vec<pinex_native_ui::PinSummary>, String> {
     let client = Arc::clone(rpc.inner());
     tauri::async_runtime::spawn_blocking(move || client.call("list_active_pins", Value::Null))
         .await
@@ -531,7 +531,7 @@ async fn worker_close_all_pins(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<us
 #[tauri::command]
 async fn worker_release_idle_pin_caches(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<prtsc_core::memory::MemorySnapshot, String> {
+) -> Result<pinex_core::memory::MemorySnapshot, String> {
     let client = Arc::clone(rpc.inner());
     tauri::async_runtime::spawn_blocking(move || {
         client.call("release_idle_pin_caches", Value::Null)
@@ -543,7 +543,7 @@ async fn worker_release_idle_pin_caches(
 #[tauri::command]
 async fn worker_get_history_items(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<Vec<prtsc_core::history::HistoryItem>, String> {
+) -> Result<Vec<pinex_core::history::HistoryItem>, String> {
     let client = Arc::clone(rpc.inner());
     tauri::async_runtime::spawn_blocking(move || client.call("get_history_items", Value::Null))
         .await
@@ -573,7 +573,7 @@ async fn worker_get_platform_info(
 #[tauri::command]
 async fn worker_check_permissions(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<prtsc_capture::PermissionStatus, String> {
+) -> Result<pinex_capture::PermissionStatus, String> {
     let client = Arc::clone(rpc.inner());
     tauri::async_runtime::spawn_blocking(move || client.call("check_permissions", Value::Null))
         .await
@@ -628,7 +628,7 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
 
-            if let Ok(res) = prtsc_core::config::resolve_data_dir_info() {
+            if let Ok(res) = pinex_core::config::resolve_data_dir_info() {
                 let _ = app
                     .asset_protocol_scope()
                     .allow_directory(&res.path, true);
@@ -638,7 +638,7 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
             let rx_rpc = Arc::clone(&rpc_for_setup);
             let rx_app = app.handle().clone();
             let _ = thread::Builder::new()
-                .name("prtsc-settings-parent-rx".to_string())
+                .name("pinex-settings-parent-rx".to_string())
                 .spawn(move || {
                     let stdin = std::io::stdin();
                     let mut reader = BufReader::new(stdin.lock());
@@ -742,7 +742,7 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
                 SETTINGS_WINDOW_LABEL,
                 WebviewUrl::App(url.into()),
             )
-            .title("prtsc-tools Settings")
+            .title("Pinex Settings")
             .inner_size(980.0, 680.0)
             .min_inner_size(720.0, 560.0)
             .resizable(true)
@@ -780,7 +780,7 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
             {
                 let close_handle = app.handle().clone();
                 let _ = thread::Builder::new()
-                    .name("prtsc-settings-audit-close".to_string())
+                    .name("pinex-settings-audit-close".to_string())
                     .spawn(move || {
                         thread::sleep(Duration::from_secs(close_secs));
                         if let Some(win) =
@@ -810,7 +810,7 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
             close_settings_window,
         ])
         .build(crate::app_context())
-        .expect("error while building ephemeral prtsc-tools settings worker");
+        .expect("error while building ephemeral pinex settings worker");
 
     app.run(|_, _| {});
     0
@@ -833,14 +833,14 @@ async fn save_config(
 #[tauri::command]
 async fn get_memory_stats(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<prtsc_core::memory::MemorySnapshot, String> {
+) -> Result<pinex_core::memory::MemorySnapshot, String> {
     worker_get_memory_stats(rpc).await
 }
 
 #[tauri::command]
 async fn list_active_pins(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<Vec<prtsc_native_ui::PinSummary>, String> {
+) -> Result<Vec<pinex_native_ui::PinSummary>, String> {
     worker_list_active_pins(rpc).await
 }
 
@@ -852,14 +852,14 @@ async fn close_all_pins(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<usize, St
 #[tauri::command]
 async fn release_idle_pin_caches(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<prtsc_core::memory::MemorySnapshot, String> {
+) -> Result<pinex_core::memory::MemorySnapshot, String> {
     worker_release_idle_pin_caches(rpc).await
 }
 
 #[tauri::command]
 async fn get_history_items(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<Vec<prtsc_core::history::HistoryItem>, String> {
+) -> Result<Vec<pinex_core::history::HistoryItem>, String> {
     worker_get_history_items(rpc).await
 }
 
@@ -878,7 +878,7 @@ async fn get_platform_info(
 #[tauri::command]
 async fn check_permissions(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<prtsc_capture::PermissionStatus, String> {
+) -> Result<pinex_capture::PermissionStatus, String> {
     worker_check_permissions(rpc).await
 }
 

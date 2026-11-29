@@ -9,25 +9,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use prtsc_capture::{CaptureBackend, PermissionStatus};
-use prtsc_core::clipboard::{
+use pinex_capture::{CaptureBackend, PermissionStatus};
+use pinex_core::clipboard::{
     read_clipboard_image, write_clipboard_image_rgba, write_clipboard_text,
 };
-use prtsc_core::config::{
+use pinex_core::config::{
     AppConfig, DataDirResolution, ImageFormat, LanguageSetting, RecordFormat as CoreRecordFormat,
     ThemeSetting, config_path_in, format_filename,
 };
-use prtsc_core::geometry::RectI32;
-use prtsc_core::history::{HistoryItem, HistoryStore};
-use prtsc_core::image_buf::RgbaBuffer;
-use prtsc_core::memory::{MemorySnapshot, MemoryTracker};
-use prtsc_native_ui::{PinManager, PinSummary, UiLocale, UiTheme};
-use prtsc_ocr::{OcrRequest, OcrResponse, OcrSupervisor};
-use prtsc_record::{
+use pinex_core::geometry::RectI32;
+use pinex_core::history::{HistoryItem, HistoryStore};
+use pinex_core::image_buf::RgbaBuffer;
+use pinex_core::memory::{MemorySnapshot, MemoryTracker};
+use pinex_native_ui::{PinManager, PinSummary, UiLocale, UiTheme};
+use pinex_ocr::{OcrRequest, OcrResponse, OcrSupervisor};
+use pinex_record::{
     RecordConfig as WorkerRecordConfig, RecordFormat as WorkerRecordFormat, RecordRegion,
     RecordSupervisor, RecordWorkerSummary,
 };
-use prtsc_scroll::{
+use pinex_scroll::{
     ScrollCaptureLoop, ScrollCaptureMode, ScrollDirection, ScrollLoopConfig, ScrollStepAction,
     ScrollWheelTrigger, send_scroll_wheel,
 };
@@ -44,8 +44,8 @@ pub struct ScrollSettings {
 
 /// Complete serializable desktop host configuration aligning 1:1 with the Settings frontend.
 ///
-/// Flattens [`prtsc_core::config::AppConfig`] so `config.json` remains 100% readable by both
-/// `prtsc-core` and the Settings UI.
+/// Flattens [`pinex_core::config::AppConfig`] so `config.json` remains 100% readable by both
+/// `pinex-core` and the Settings UI.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostAppConfig {
@@ -714,7 +714,7 @@ fn unique_output_path(dir: &Path, filename: &str) -> PathBuf {
     let stem = Path::new(filename)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("prtsc");
+        .unwrap_or("pinex");
     let ext = Path::new(filename)
         .extension()
         .and_then(|s| s.to_str())
@@ -731,23 +731,23 @@ fn unique_output_path(dir: &Path, filename: &str) -> PathBuf {
 fn default_pictures_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures").join("prtsc-tools"))
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures").join("pinex"))
     }
     #[cfg(target_os = "windows")]
     {
         std::env::var_os("USERPROFILE")
-            .map(|h| PathBuf::from(h).join("Pictures").join("prtsc-tools"))
+            .map(|h| PathBuf::from(h).join("Pictures").join("pinex"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures").join("prtsc-tools"))
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures").join("pinex"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prtsc_capture::mock::MockCaptureBackend;
+    use pinex_capture::mock::MockCaptureBackend;
 
     #[test]
     fn host_config_roundtrips_with_scroll_and_core_fields() {
@@ -763,8 +763,8 @@ mod tests {
         let reloaded = load_host_config_from(dir.path()).expect("reload host config");
         assert_eq!(reloaded, saved);
 
-        // Verify prtsc-core can also load the exact same file cleanly.
-        let core_only = prtsc_core::config::load_config_from(dir.path()).expect("core load");
+        // Verify pinex-core can also load the exact same file cleanly.
+        let core_only = pinex_core::config::load_config_from(dir.path()).expect("core load");
         assert_eq!(core_only, saved.core);
     }
 

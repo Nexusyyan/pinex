@@ -1,4 +1,4 @@
-//! prtsc-tools Tauri v2 desktop host wiring zero-WebView tray, native capture overlays,
+//! pinex Tauri v2 desktop host wiring zero-WebView tray, native capture overlays,
 //! floating pins, ephemeral OCR/Record workers, and the hard-destroyed Settings WebView.
 
 pub mod autostart;
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use prtsc_core::config::resolve_data_dir_info;
+use pinex_core::config::resolve_data_dir_info;
 use tauri::{Manager, RunEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
@@ -25,13 +25,13 @@ pub(crate) fn app_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
 
-/// Boots the prtsc-tools desktop host with default tray-only options.
+/// Boots the pinex desktop host with default tray-only options.
 pub fn run() {
     run_with_options(DesktopLaunchOptions::default());
 }
 
-/// Boots the prtsc-tools desktop host with explicit CLI options (always tray-only unless
-/// `--open-settings` / `--audit-settings` is passed alongside `PRTSC_DATA_DIR`).
+/// Boots the pinex desktop host with explicit CLI options (always tray-only unless
+/// `--open-settings` / `--audit-settings` is passed alongside `PINEX_DATA_DIR`).
 pub fn run_with_options(options: DesktopLaunchOptions) {
     let app = tauri::Builder::default()
         .plugin(
@@ -58,23 +58,23 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             fs::create_dir_all(&resolution.path)?;
 
             // Allow asset protocol reads under the active data directory (including Portable Mode
-            // and isolated PRTSC_DATA_DIR sessions) for opt-in history thumbnails.
+            // and isolated PINEX_DATA_DIR sessions) for opt-in history thumbnails.
             let _ = app
                 .asset_protocol_scope()
                 .allow_directory(&resolution.path, true);
 
-            let config_file = prtsc_core::config::config_path_in(&resolution.path);
+            let config_file = pinex_core::config::config_path_in(&resolution.path);
             let config = load_host_config_from(&resolution.path).unwrap_or_default();
             if !config_file.exists() {
                 let _ = save_host_config_to(&resolution.path, &config);
             }
 
-            // Reconcile OS Launch-at-Login (strictly no-op when PRTSC_DATA_DIR is set).
+            // Reconcile OS Launch-at-Login (strictly no-op when PINEX_DATA_DIR is set).
             if let Err(err) = autostart::sync_launch_at_login(config.core.launch_at_login) {
                 tracing::warn!(error = %err, "failed to reconcile launch_at_login on startup");
             }
 
-            let capture_backend = prtsc_capture::default_backend();
+            let capture_backend = pinex_capture::default_backend();
             let host_state = Arc::new(HostState::new(resolution, config.clone(), capture_backend));
 
             // Register configured global shortcuts gracefully without panicking on conflicts.
@@ -87,7 +87,7 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             let sweep_state = Arc::clone(&host_state);
             let sweep_handle = app.handle().clone();
             let _ = thread::Builder::new()
-                .name("prtsc-idle-pin-sweep".to_string())
+                .name("pinex-idle-pin-sweep".to_string())
                 .spawn(move || {
                     while !sweep_state.is_quitting() {
                         thread::sleep(Duration::from_secs(15));
@@ -100,7 +100,7 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
                     }
                 });
 
-            // Isolated QA / visual audit flag: opens Settings window only when PRTSC_DATA_DIR is set.
+            // Isolated QA / visual audit flag: opens Settings window only when PINEX_DATA_DIR is set.
             if options.should_open_settings_on_boot() {
                 let section = options.settings_section.as_deref();
                 if let Err(err) = commands::open_or_focus_settings_with_audit(
@@ -130,7 +130,7 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             commands::close_settings_window,
         ])
         .build(app_context())
-        .expect("error while building prtsc-tools desktop host");
+        .expect("error while building pinex desktop host");
 
     app.run(|app_handle, event| match event {
         RunEvent::ExitRequested { api, .. } => {

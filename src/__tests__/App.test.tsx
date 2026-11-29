@@ -66,7 +66,7 @@ describe("App Settings & Memory Diagnostics smoke tests", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "General" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Minimize window" })).toBeInTheDocument();
     expect(
-      screen.getByText("C:\\Users\\demo\\AppData\\Roaming\\prtsc-tools"),
+      screen.getByText("C:\\Users\\demo\\AppData\\Roaming\\pinex"),
     ).toBeInTheDocument();
 
     const launchSwitch = screen.getByRole("switch", { name: "Launch at Login" });

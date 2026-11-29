@@ -15,7 +15,7 @@ use crate::commands;
 use crate::state::HostState;
 
 /// Stable Tauri tray icon identifier.
-pub const TRAY_ID: &str = "prtsc-tools-tray";
+pub const TRAY_ID: &str = "pinex-tray";
 
 pub const MENU_ID_CAPTURE_REGION: &str = "tray_capture_region";
 pub const MENU_ID_PIN_CLIPBOARD: &str = "tray_pin_clipboard";
@@ -227,7 +227,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, MENU_ID_QUIT, "Quit prtsc-tools", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, MENU_ID_QUIT, "Quit Pinex", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -252,7 +252,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("prtsc-tools")
+        .tooltip("Pinex")
         .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app_handle, event| {
             let id = event.id().as_ref();
@@ -340,9 +340,9 @@ pub fn refresh_tray_status(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let rss_mb = (snap.rss_bytes as f64) / (1024.0 * 1024.0);
         let tip = if recording {
-            format!("prtsc-tools - Recording ({rss_mb:.1} MB)")
+            format!("Pinex - Recording ({rss_mb:.1} MB)")
         } else {
-            format!("prtsc-tools ({rss_mb:.1} MB)")
+            format!("Pinex ({rss_mb:.1} MB)")
         };
         let _ = tray.set_tooltip(Some(tip));
     }

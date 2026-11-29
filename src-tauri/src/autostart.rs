@@ -1,6 +1,6 @@
 //! OS-native Launch-at-Login synchronization for macOS and Windows.
 //!
-//! Strictly becomes a clean no-op whenever `PRTSC_DATA_DIR` is set (non-empty) so
+//! Strictly becomes a clean no-op whenever `PINEX_DATA_DIR` is set (non-empty) so
 //! automated tests and visual audits never touch real user login items or registry entries.
 
 #[cfg(any(target_os = "macos", test))]
@@ -10,25 +10,25 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 /// Environment variable that isolates test and audit runs from mutating real OS login items.
-pub const ISOLATION_DATA_DIR_ENV: &str = "PRTSC_DATA_DIR";
+pub const ISOLATION_DATA_DIR_ENV: &str = "PINEX_DATA_DIR";
 
 /// macOS LaunchAgent label written into `~/Library/LaunchAgents`.
-pub const LAUNCH_AGENT_LABEL: &str = "io.github.nexusyyan.prtsc-tools";
+pub const LAUNCH_AGENT_LABEL: &str = "io.github.nexusyyan.pinex";
 
 /// macOS LaunchAgent plist filename.
-pub const LAUNCH_AGENT_FILENAME: &str = "io.github.nexusyyan.prtsc-tools.plist";
+pub const LAUNCH_AGENT_FILENAME: &str = "io.github.nexusyyan.pinex.plist";
 
 /// Windows Current User Run registry subkey.
 pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
-/// Windows Run registry value name for prtsc-tools.
-pub const WINDOWS_RUN_VALUE_NAME: &str = "PrtScTools";
+/// Windows Run registry value name for Pinex.
+pub const WINDOWS_RUN_VALUE_NAME: &str = "Pinex";
 
 fn is_isolated_env_value(value: Option<&str>) -> bool {
     value.is_some_and(|raw| !raw.trim().is_empty())
 }
 
-/// Returns `true` when `PRTSC_DATA_DIR` is set to a non-empty value, disabling host autostart writes.
+/// Returns `true` when `PINEX_DATA_DIR` is set to a non-empty value, disabling host autostart writes.
 pub fn is_autostart_isolated() -> bool {
     let value = std::env::var(ISOLATION_DATA_DIR_ENV).ok();
     is_isolated_env_value(value.as_deref())
@@ -272,7 +272,7 @@ fn sync_windows_run_key(enabled: bool) -> Result<(), String> {
 
 /// Synchronizes OS Launch-at-Login registration with `enabled`.
 ///
-/// Strictly returns `Ok(())` without side effects whenever `PRTSC_DATA_DIR` is set.
+/// Strictly returns `Ok(())` without side effects whenever `PINEX_DATA_DIR` is set.
 pub fn sync_launch_at_login(enabled: bool) -> Result<(), String> {
     if is_autostart_isolated() {
         return Ok(());
@@ -335,21 +335,21 @@ mod tests {
 
     #[test]
     fn renders_macos_launch_agent_plist_with_xml_escaping() {
-        let exe = PathBuf::from(r#"/Applications/PrtSc & Tools <v1>/MacOS/"prtsc's""#);
+        let exe = PathBuf::from(r#"/Applications/Pinex & Tools <v1>/MacOS/"pinex's""#);
         let plist = render_macos_launch_agent_plist(&exe);
 
         assert!(plist.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
         assert!(
             plist.contains(
-                "<key>Label</key>\n    <string>io.github.nexusyyan.prtsc-tools</string>"
+                "<key>Label</key>\n    <string>io.github.nexusyyan.pinex</string>"
             )
         );
         assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
         assert!(plist.contains("<key>KeepAlive</key>\n    <false/>"));
         assert!(plist.contains(
-            "<string>/Applications/PrtSc &amp; Tools &lt;v1&gt;/MacOS/&quot;prtsc&apos;s&quot;</string>"
+            "<string>/Applications/Pinex &amp; Tools &lt;v1&gt;/MacOS/&quot;pinex&apos;s&quot;</string>"
         ));
-        assert!(!plist.contains("PrtSc & Tools"));
+        assert!(!plist.contains("Pinex & Tools"));
         assert!(!plist.contains("<v1>"));
     }
 
@@ -361,13 +361,13 @@ mod tests {
             .join("Library")
             .join("LaunchAgents")
             .join(LAUNCH_AGENT_FILENAME);
-        let exe_v1 = PathBuf::from("/Applications/prtsc-tools.app/Contents/MacOS/prtsc-tools");
-        let exe_v2 = PathBuf::from("/Users/test/Applications/prtsc-tools.app/Contents/MacOS/prtsc-tools");
+        let exe_v1 = PathBuf::from("/Applications/pinex.app/Contents/MacOS/pinex");
+        let exe_v2 = PathBuf::from("/Users/test/Applications/pinex.app/Contents/MacOS/pinex");
 
         sync_macos_launch_agent_at(&plist_path, &exe_v1, true).expect("install plist");
         assert!(plist_path.exists());
         let content_v1 = fs::read_to_string(&plist_path).expect("read plist v1");
-        assert!(content_v1.contains("/Applications/prtsc-tools.app/Contents/MacOS/prtsc-tools"));
+        assert!(content_v1.contains("/Applications/pinex.app/Contents/MacOS/pinex"));
 
         let parent_entries: Vec<_> = fs::read_dir(plist_path.parent().expect("parent"))
             .expect("read_dir")
@@ -378,9 +378,9 @@ mod tests {
         sync_macos_launch_agent_at(&plist_path, &exe_v2, true).expect("update plist");
         let content_v2 = fs::read_to_string(&plist_path).expect("read plist v2");
         assert!(
-            content_v2.contains("/Users/test/Applications/prtsc-tools.app/Contents/MacOS/prtsc-tools")
+            content_v2.contains("/Users/test/Applications/pinex.app/Contents/MacOS/pinex")
         );
-        assert!(!content_v2.contains("\n        <string>/Applications/prtsc-tools.app"));
+        assert!(!content_v2.contains("\n        <string>/Applications/pinex.app"));
 
         sync_macos_launch_agent_at(&plist_path, &exe_v2, false).expect("remove plist");
         assert!(!plist_path.exists());
@@ -389,25 +389,25 @@ mod tests {
 
     #[test]
     fn formats_windows_run_command_with_safe_quotes() {
-        let normal = Path::new(r"C:\Program Files\prtsc-tools\prtsc-tools.exe");
+        let normal = Path::new(r"C:\Program Files\pinex\pinex.exe");
         assert_eq!(
             format_windows_run_command(normal),
-            r#""C:\Program Files\prtsc-tools\prtsc-tools.exe""#
+            r#""C:\Program Files\pinex\pinex.exe""#
         );
 
-        let embedded_quote = Path::new(r#"C:\Users\demo\prtsc "Beta"\prtsc-tools.exe"#);
+        let embedded_quote = Path::new(r#"C:\Users\demo\pinex "Beta"\pinex.exe"#);
         assert_eq!(
             format_windows_run_command(embedded_quote),
-            r#""C:\Users\demo\prtsc Beta\prtsc-tools.exe""#
+            r#""C:\Users\demo\pinex Beta\pinex.exe""#
         );
     }
 
     #[test]
-    fn prtsc_data_dir_env_isolates_autostart_sync() {
+    fn pinex_data_dir_env_isolates_autostart_sync() {
         assert!(!is_isolated_env_value(None));
         assert!(!is_isolated_env_value(Some("")));
         assert!(!is_isolated_env_value(Some("   ")));
-        assert!(is_isolated_env_value(Some("/tmp/prtsc-test-data")));
+        assert!(is_isolated_env_value(Some("/tmp/pinex-test-data")));
 
         let _lock = ENV_LOCK.lock().expect("env lock");
         let dir = tempfile::tempdir().expect("tempdir");

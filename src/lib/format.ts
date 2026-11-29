@@ -312,7 +312,7 @@ export function renderFilenameTemplate(
   format: OutputFormat,
   date: Date = new Date(),
 ): string {
-  const safeTemplate = template.trim() || "prtsc_{yyyy}{MM}{dd}_{HH}{mm}{ss}";
+  const safeTemplate = template.trim() || "pinex_{yyyy}{MM}{dd}_{HH}{mm}{ss}";
   const year = String(date.getFullYear());
   const month = pad2(date.getMonth() + 1);
   const day = pad2(date.getDate());

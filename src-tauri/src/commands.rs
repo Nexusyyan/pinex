@@ -5,13 +5,13 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::thread;
 
-use prtsc_capture::PermissionStatus;
-use prtsc_core::config::{HotkeyConfig, PinDoubleClickAction};
-use prtsc_core::geometry::RectI32;
-use prtsc_core::history::HistoryItem;
-use prtsc_core::image_buf::RgbaBuffer;
-use prtsc_core::memory::MemorySnapshot;
-use prtsc_native_ui::PinSummary;
+use pinex_capture::PermissionStatus;
+use pinex_core::config::{HotkeyConfig, PinDoubleClickAction};
+use pinex_core::geometry::RectI32;
+use pinex_core::history::HistoryItem;
+use pinex_core::image_buf::RgbaBuffer;
+use pinex_core::memory::MemorySnapshot;
+use pinex_native_ui::PinSummary;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
@@ -165,7 +165,7 @@ pub fn open_or_focus_settings(app: &AppHandle, section: Option<&str>) -> Result<
     open_or_focus_settings_with_audit(app, section, None)
 }
 
-/// Variant of [`open_or_focus_settings`] supporting `--audit-close-secs` in isolated `PRTSC_DATA_DIR` QA.
+/// Variant of [`open_or_focus_settings`] supporting `--audit-close-secs` in isolated `PINEX_DATA_DIR` QA.
 pub fn open_or_focus_settings_with_audit(
     app: &AppHandle,
     section: Option<&str>,
@@ -300,7 +300,7 @@ pub fn start_scroll_capture_background(app: &AppHandle, region: Option<RectI32>)
     let shared = Arc::clone(state.inner());
     let app_handle = app.clone();
     let _ = thread::Builder::new()
-        .name("prtsc-scroll-capture".to_string())
+        .name("pinex-scroll-capture".to_string())
         .spawn(move || {
             match shared.run_scroll_capture(region) {
                 Ok(path) => {
@@ -322,7 +322,7 @@ pub fn toggle_recording_action(app: &AppHandle, region: Option<RectI32>) {
     let shared = Arc::clone(state.inner());
     let app_handle = app.clone();
     let _ = thread::Builder::new()
-        .name("prtsc-record-toggle".to_string())
+        .name("pinex-record-toggle".to_string())
         .spawn(move || {
             match shared.toggle_recording(region) {
                 Ok(Some(summary)) => {

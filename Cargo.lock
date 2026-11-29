@@ -2809,6 +2809,150 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
+name = "pinex"
+version = "0.1.0"
+dependencies = [
+ "objc2",
+ "pinex-canvas",
+ "pinex-capture",
+ "pinex-core",
+ "pinex-native-ui",
+ "pinex-ocr",
+ "pinex-record",
+ "pinex-scroll",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-global-shortcut",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "pinex-canvas"
+version = "0.1.0"
+dependencies = [
+ "cosmic-text",
+ "pinex-core",
+ "serde",
+ "thiserror 2.0.21",
+ "tiny-skia",
+]
+
+[[package]]
+name = "pinex-capture"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "libc",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-screen-capture-kit",
+ "pinex-canvas",
+ "pinex-core",
+ "serde",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "pinex-core"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "pinex-native-ui"
+version = "0.1.0"
+dependencies = [
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-quartz-core",
+ "pinex-canvas",
+ "pinex-capture",
+ "pinex-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "pinex-ocr"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-vision",
+ "qrcode",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "pinex-record"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "dispatch2",
+ "gif",
+ "objc2",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation",
+ "objc2-screen-capture-kit",
+ "pinex-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows",
+]
+
+[[package]]
+name = "pinex-scroll"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "objc2-core-graphics",
+ "pinex-core",
+ "png 0.17.16",
+ "serde",
+ "thiserror 2.0.21",
+ "uuid",
+ "windows",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2949,150 +3093,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "prtsc-canvas"
-version = "0.1.0"
-dependencies = [
- "cosmic-text",
- "prtsc-core",
- "serde",
- "thiserror 2.0.21",
- "tiny-skia",
-]
-
-[[package]]
-name = "prtsc-capture"
-version = "0.1.0"
-dependencies = [
- "block2",
- "libc",
- "objc2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation",
- "objc2-screen-capture-kit",
- "prtsc-canvas",
- "prtsc-core",
- "serde",
- "thiserror 2.0.21",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "prtsc-core"
-version = "0.1.0"
-dependencies = [
- "image",
- "libc",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "uuid",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "prtsc-native-ui"
-version = "0.1.0"
-dependencies = [
- "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation",
- "objc2-quartz-core",
- "prtsc-canvas",
- "prtsc-capture",
- "prtsc-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "prtsc-ocr"
-version = "0.1.0"
-dependencies = [
- "image",
- "objc2",
- "objc2-core-foundation",
- "objc2-foundation",
- "objc2-vision",
- "qrcode",
- "rqrr",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "prtsc-record"
-version = "0.1.0"
-dependencies = [
- "block2",
- "dispatch2",
- "gif",
- "objc2",
- "objc2-av-foundation",
- "objc2-core-foundation",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation",
- "objc2-screen-capture-kit",
- "prtsc-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "windows",
-]
-
-[[package]]
-name = "prtsc-scroll"
-version = "0.1.0"
-dependencies = [
- "image",
- "objc2-core-graphics",
- "png 0.17.16",
- "prtsc-core",
- "serde",
- "thiserror 2.0.21",
- "uuid",
- "windows",
-]
-
-[[package]]
-name = "prtsc-tools"
-version = "0.1.0"
-dependencies = [
- "objc2",
- "prtsc-canvas",
- "prtsc-capture",
- "prtsc-core",
- "prtsc-native-ui",
- "prtsc-ocr",
- "prtsc-record",
- "prtsc-scroll",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-global-shortcut",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
- "windows-sys 0.59.0",
 ]
 
 [[package]]

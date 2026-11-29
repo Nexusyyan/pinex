@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>prtsc-tools requires Screen Recording permission to capture screen regions, scrolling views, and screen recordings.</string>
+    <string>Pinex requires Screen Recording permission to capture screen regions, scrolling views, and screen recordings.</string>
 </dict>
 </plist>

@@ -23,7 +23,7 @@ function BaseIcon({ size = 16, children, ...props }: IconProps) {
   );
 }
 
-/* Temporary geometric monochrome brand logo (currentColor, clean at 16px-28px) */
+/* Official Pinex monochrome brand mark: offset floating glass panes + sculpted pin stud */
 export function BrandLogo({ size = 16, ...props }: IconProps) {
   return (
     <svg
@@ -31,19 +31,26 @@ export function BrandLogo({ size = 16, ...props }: IconProps) {
       height={size}
       viewBox="0 0 24 24"
       fill="none"
-      stroke="currentColor"
-      strokeWidth={1.8}
-      strokeLinecap="round"
-      strokeLinejoin="round"
       aria-hidden="true"
       {...props}
     >
-      <path d="M4 8.5V5.5A1.5 1.5 0 0 1 5.5 4H8.5" />
-      <path d="M15.5 4H18.5A1.5 1.5 0 0 1 20 5.5V8.5" />
-      <path d="M20 15.5V18.5A1.5 1.5 0 0 1 18.5 20H15.5" />
-      <path d="M8.5 20H5.5A1.5 1.5 0 0 1 4 18.5V15.5" />
-      <rect x="8" y="8" width="8" height="8" rx="1.5" />
-      <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
+      <path
+        d="M13.4 19.8H6.4Q4.2 19.8 4.2 17.6V10.6Q4.2 8.6 6.2 8.6H8.4"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <rect
+        x="8.6"
+        y="4.2"
+        width="11.2"
+        height="11.2"
+        rx="2.6"
+        stroke="currentColor"
+        strokeWidth={2}
+      />
+      <circle cx="14.2" cy="9.8" r="2.2" fill="currentColor" />
     </svg>
   );
 }

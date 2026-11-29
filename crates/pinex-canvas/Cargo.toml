@@ -1,0 +1,15 @@
+[package]
+name = "pinex-canvas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Non-destructive vector annotation document, tiny-skia renderer, lazy cosmic-text typography, and magnifier sampler for pinex"
+
+[dependencies]
+cosmic-text = "0.12"
+pinex-core = { path = "../pinex-core" }
+serde.workspace = true
+thiserror.workspace = true
+tiny-skia = "0.11"

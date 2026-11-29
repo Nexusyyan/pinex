@@ -1,6 +1,6 @@
 //! Pre-GUI CLI argument parser for ephemeral worker short-circuiting and isolated QA launches.
 
-use prtsc_ocr::worker::parse_ocr_worker_idle_ttl;
+use pinex_ocr::worker::parse_ocr_worker_idle_ttl;
 
 use crate::autostart::is_autostart_isolated;
 
@@ -8,7 +8,7 @@ use crate::autostart::is_autostart_isolated;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DesktopLaunchOptions {
     /// Requests opening the ephemeral Settings window immediately after startup.
-    /// Honored ONLY when `PRTSC_DATA_DIR` is set to keep production boot strictly tray-only.
+    /// Honored ONLY when `PINEX_DATA_DIR` is set to keep production boot strictly tray-only.
     pub open_settings: bool,
     /// Optional initial Settings tab (`general`, `hotkeys`, `memory`, etc.).
     pub settings_section: Option<String>,
@@ -19,7 +19,7 @@ pub struct DesktopLaunchOptions {
 
 impl DesktopLaunchOptions {
     /// Returns `true` only when both `--open-settings`/`--audit-settings` was passed AND
-    /// `PRTSC_DATA_DIR` is set (preventing accidental WebView launch in normal desktop sessions).
+    /// `PINEX_DATA_DIR` is set (preventing accidental WebView launch in normal desktop sessions).
     #[must_use]
     pub fn should_open_settings_on_boot(&self) -> bool {
         self.open_settings && is_autostart_isolated()
@@ -121,15 +121,15 @@ mod tests {
     #[test]
     fn short_circuits_ocr_worker_with_custom_and_default_ttl() {
         assert_eq!(
-            parse_launch_mode(&to_args(&["prtsc-tools", "--worker", "ocr"])),
+            parse_launch_mode(&to_args(&["pinex", "--worker", "ocr"])),
             LaunchMode::OcrWorker {
-                idle_ttl_secs: prtsc_ocr::worker::DEFAULT_IDLE_TTL_SECS
+                idle_ttl_secs: pinex_ocr::worker::DEFAULT_IDLE_TTL_SECS
             }
         );
 
         assert_eq!(
             parse_launch_mode(&to_args(&[
-                "prtsc-tools",
+                "pinex",
                 "--worker",
                 "ocr",
                 "--idle-ttl",
@@ -139,7 +139,7 @@ mod tests {
         );
 
         assert_eq!(
-            parse_launch_mode(&to_args(&["prtsc-tools", "--worker=ocr", "--idle-ttl=9"])),
+            parse_launch_mode(&to_args(&["pinex", "--worker=ocr", "--idle-ttl=9"])),
             LaunchMode::OcrWorker { idle_ttl_secs: 9 }
         );
     }
@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn short_circuits_record_worker_preserving_all_flags() {
         let mode = parse_launch_mode(&to_args(&[
-            "prtsc-tools",
+            "pinex",
             "--worker",
             "record",
             "--format",
@@ -159,9 +159,9 @@ mod tests {
         ]));
         match mode {
             LaunchMode::RecordWorker(forwarded) => {
-                let parsed = prtsc_record::worker::parse_record_worker_args(&forwarded)
+                let parsed = pinex_record::worker::parse_record_worker_args(&forwarded)
                     .expect("record worker args parse cleanly");
-                assert_eq!(parsed.config.format, prtsc_record::RecordFormat::Gif);
+                assert_eq!(parsed.config.format, pinex_record::RecordFormat::Gif);
                 assert_eq!(parsed.synthetic_frames, Some(4));
             }
             other => panic!("expected RecordWorker, got {other:?}"),
@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn parses_desktop_audit_settings_flags() {
         assert_eq!(
-            parse_launch_mode(&to_args(&["prtsc-tools"])),
+            parse_launch_mode(&to_args(&["pinex"])),
             LaunchMode::Desktop(DesktopLaunchOptions {
                 open_settings: false,
                 settings_section: None,
@@ -181,7 +181,7 @@ mod tests {
 
         assert_eq!(
             parse_launch_mode(&to_args(&[
-                "prtsc-tools",
+                "pinex",
                 "--open-settings",
                 "--section",
                 "memory"
@@ -195,7 +195,7 @@ mod tests {
 
         assert_eq!(
             parse_launch_mode(&to_args(&[
-                "prtsc-tools",
+                "pinex",
                 "--audit-settings",
                 "--section=hotkeys",
                 "--audit-close-secs=2"

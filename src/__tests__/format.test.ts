@@ -111,11 +111,11 @@ describe("filename template rendering", () => {
   it("expands date placeholders and appends the proper extension", () => {
     const fixedDate = new Date(2026, 10, 28, 9, 5, 4);
     expect(
-      renderFilenameTemplate("prtsc_{yyyy}{MM}{dd}_{HH}{mm}{ss}", "png", fixedDate),
-    ).toBe("prtsc_20261128_090504.png");
+      renderFilenameTemplate("pinex_{yyyy}{MM}{dd}_{HH}{mm}{ss}", "png", fixedDate),
+    ).toBe("pinex_20261128_090504.png");
     expect(
-      renderFilenameTemplate("prtsc_{YYYY}{MM}{DD}_{HH}{mm}{ss}", "png", fixedDate),
-    ).toBe("prtsc_20261128_090504.png");
+      renderFilenameTemplate("pinex_{YYYY}{MM}{DD}_{HH}{mm}{ss}", "png", fixedDate),
+    ).toBe("pinex_20261128_090504.png");
     expect(renderFilenameTemplate("shot_{YYYY}-{MM}", "jpeg", fixedDate)).toBe(
       "shot_2026-11.jpg",
     );

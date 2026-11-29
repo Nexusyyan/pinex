@@ -1,0 +1,78 @@
+<p align="center">
+  <img src="assets/social-preview.png" alt="Pinex -- 超低内存跨平台截图、标注、贴图、OCR 与录屏工具" width="840" />
+</p>
+
+<h1 align="center">Pinex</h1>
+
+<p align="center">
+  <strong>专为 macOS 与 Windows 打造的超低内存截图、矢量标注、悬浮贴图、离线原生 OCR、滚动长截图与录屏工具。</strong>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="#为什么选择-pinex">核心优势</a> ·
+  <a href="#架构亮点">架构亮点</a> ·
+  <a href="#本地开发与构建">本地开发</a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/平台-macOS%20%7C%20Windows-1e293b?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/空载内存-13%20MB-10b981?style=flat-square" alt="Idle Footprint" />
+  <img src="https://img.shields.io/badge/常驻%20WebView-0-0067c0?style=flat-square" alt="Zero Resident WebViews" />
+  <img src="https://img.shields.io/badge/开源协议-MIT%20OR%20Apache--2.0-64748b?style=flat-square" alt="License" />
+</p>
+
+---
+
+## 为什么选择 Pinex
+
+常见全能截图贴图工具在长时间挂机、贴图或触发 OCR 后内存经常飙升至 **500 MB – 1.5 GB+**。**Pinex** 从第一天起便用 Rust + 原生系统窗口 + 隔离短生命周期子进程根治内存膨胀：
+
+- **空载仅 ~13 MB 物理内存**（macOS `footprint(1)` 实测，**0 个常驻 WebView**、**0 个后台常驻子进程**）。
+- **macOS Release `.app` 仅 ~7.5 MB**（相比内置 Qt + 离线 AI 模型的传统截图工具小 30 倍以上）。
+- **零 WebView 原生截图遮罩与悬浮贴图**：macOS 直连 AppKit `NSPanel`/`CALayer`/`NSVisualEffectView`，Windows 直连 Win32 `HWND`/DWM；共用纯 Rust `tiny-skia` + 懒加载 `cosmic-text` 矢量标注引擎。
+- **设置页、OCR 与录屏关闭即 0.0 MB 残留**：
+  - 设置窗口运行于独立短生命周期 `--worker settings` 子进程（stdin/stdout JSON-RPC 通信），关闭窗口即退出进程，操作系统 100% 回收 WebView 内存。
+  - 离线 OCR 与二维码识别运行于 `--worker ocr`（调用系统原生 Apple Vision / Windows Media OCR + `rqrr`，零内置 AI 模型），空闲 15 秒自动退出。
+  - 录屏运行于 `--worker record`（3 帧有界环形缓冲、硬件 H.264 MP4 + 宽松协议流式 GIF），停止即退出。
+- **与 Palex 等剪贴板工具无缝协作**：写入标准系统图片格式（无隐藏/临时屏蔽标记），本地磁盘历史默认关闭以实现零额外开销。
+
+## 核心功能
+
+- **区域截图与智能吸附**：macOS 14+ `ScreenCaptureKit`（`SCScreenshotManager`）与 Windows Per-Monitor DPI 截屏，窗口/元素吸附、像素放大镜与 HEX/RGB/HSL 取色。
+- **非破坏性矢量标注**：矩形、椭圆、箭头、直线、画笔、荧光笔、步骤序号、原生输入法文字、马赛克与高斯模糊，100 步撤销栈小于 `50 KB`。
+- **悬浮贴图（Pin）**：置顶无边框原生窗口，支持滚轮缩放、透明度调节、旋转翻转、鼠标穿透、闲置无损压缩及贴图上二次标注。
+- **系统原生离线 OCR 与二维码识别**：中英高精度文字识别与二维码解析，不携带数百 MB 离线模型。
+- **滚动长截图拼接**：降采样亮度 NCC 重叠匹配，自动屏蔽吸顶/吸底固定栏，超长页面自动磁盘条带溢出控制内存峰值。
+- **硬件加速 MP4 与流式 GIF 录屏**：有界帧缓冲防雪崩，零 AGPL 依赖污染。
+
+## 架构亮点
+
+- `crates/pinex-core/`：几何运算、带 `Drop` 字节统计的 `RgbaBuffer`、配置与便携模式（`portable.json` → `pinex-data/`）、Palex 友好剪贴板、真实系统物理内存采样。
+- `crates/pinex-canvas/`：矢量标注文档、`tiny-skia` 渲染、懒加载 `cosmic-text` 排版引擎、像素放大镜。
+- `crates/pinex-capture/`：双平台截屏与窗口吸附抽象、4K 合成 Mock 与 50 轮 4K 内存回归压测。
+- `crates/pinex-native-ui/`：纯 Rust 跨平台状态机 + macOS/Windows 原生零 WebView 窗口壳。
+- `crates/pinex-ocr/`、`crates/pinex-scroll/`、`crates/pinex-record/`：隔离 OCR/QR、长截图拼接与硬件/GIF 录屏模块。
+- `src-tauri/` & `src/`：零常驻 WebView 托盘宿主、独立 `--worker settings` 子进程、中英双语且适配 OS 原生风格的设置与内存诊断界面。
+
+## 本地开发与构建
+
+```bash
+# 安装前端依赖
+pnpm install --frozen-lockfile
+
+# 从主几何脚本重新生成全套品牌图标与 Social Preview
+node scripts/generate-pinex-assets.mjs
+
+# 执行全量静态与单元/集成测试门禁
+pnpm typecheck && pnpm test && pnpm build
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 构建正式 Release 包
+pnpm tauri build
+```
+
+## 开源协议
+
+本项目采用 [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) 双协议开源。

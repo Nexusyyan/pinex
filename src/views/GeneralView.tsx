@@ -43,7 +43,7 @@ export function GeneralView({
     { value: "dark", label: t("general.themeDark") },
   ];
 
-  const dataDir = platformInfo?.data_dir ?? "./prtsc-tools-data";
+  const dataDir = platformInfo?.data_dir ?? "./pinex-data";
 
   const handleCopyPath = async () => {
     try {

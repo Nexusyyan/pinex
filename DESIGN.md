@@ -1,6 +1,6 @@
 ---
-name: "prtsc-tools"
-description: "Ultra-lightweight cross-platform screenshot, annotation, pin, OCR, scrolling capture, and screen recording utility"
+name: "Pinex"
+description: "Ultra-low-memory cross-platform screenshot, vector annotation, floating pin, native OCR, scrolling capture, and screen recording utility"
 preset: "02-fluent-win11"
 pinned: true
 accent_override: null
@@ -29,7 +29,20 @@ spacing:
   unit: "4px"
 ---
 
-# Design System: prtsc-tools
+# Design System: Pinex
+
+## Brand Identity & Logo
+
+- **Official Brand Name**: **Pinex** (CLI/crate/repo slug: `pinex`, bundle ID: `io.github.nexusyyan.pinex`)
+- **Visual Metaphor**: **Offset Floating Glass Panes x 45-deg Sculpted Emerald Pushpin** on the **Light Ceramic Tile** (`#ffffff` -> `#f1f7f4` with subtle `#10b981` radial wash, `#e2e8f0`/`#94a3b8` recessed capture frame, elevated obsidian `#1e293b` -> `#0f172a` floating glass pane, and sculpted 45-degree emerald geometric pushpin `#34d399` -> `#10b981` -> `#059669`).
+- **Master Vector**: `src-tauri/icons/logo.svg` (`1024x1024` macOS squircle framing)
+- **Reproducible Generator**: `scripts/generate-pinex-assets.mjs`
+- **Synced Surfaces**:
+  - Desktop icons: `src-tauri/icons/{icon.icns, icon.ico, icon.png, 32x32.png, 64x64.png, 128x128.png, 128x128@2x.png}`
+  - Monochrome menu bar / tray templates: `src-tauri/icons/tray-{template,light,dark}.png` (`44x44`)
+  - Web favicon: `public/favicon.svg`
+  - In-app brand component: `src/components/BrandLogo.tsx` (supports `variant="mono"` and `variant="tile"`)
+  - GitHub Social Preview: `assets/social-preview.svg` and `assets/social-preview.png` (`1280x640`)
 
 ## Overview
 
@@ -63,7 +76,7 @@ No accent override is applied (`accent_override: null`).
   - Uses native `TitleBarStyle::Overlay` with `hidden_title(true)` so macOS draws authentic red/yellow/green traffic lights cleanly.
   - Reserves a traffic-light safe inset (`padding-left: 78px`) on the left side of the `48px` titlebar; NEVER renders duplicate Windows minimize/maximize/close caption buttons or redundant app title text over the traffic lights.
   - Applies subtle translucent sidebar/titlebar vibrancy finish while keeping the `02-fluent-win11` semantic surface ramp, `4px`/`8px` geometry, and accent contrast contract intact.
-  - Native capture overlays and pinned windows (`prtsc-native-ui`) use zero-WebView `NSPanel` with `NSVisualEffectView` (`hudWindow` material) on macOS and Win32/DWM Acrylic styling on Windows, both honoring the `#0067c0` / `#60cdff` active highlight and `4px`/`8px` corner geometry.
+  - Native capture overlays and pinned windows (`pinex-native-ui`) use zero-WebView `NSPanel` with `NSVisualEffectView` (`hudWindow` material) on macOS and Win32/DWM Acrylic styling on Windows, both honoring the `#0067c0` / `#60cdff` active highlight and `4px`/`8px` corner geometry.
 
 ## Elevation & Depth
 

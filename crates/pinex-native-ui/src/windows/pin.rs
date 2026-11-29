@@ -1,0 +1,458 @@
+//! Native Win32 zero-WebView floating pinned image window (`PinHwnd`).
+//!
+//! Uses `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED`, toggles
+//! `WS_EX_TRANSPARENT` for click-through mode, applies `SetLayeredWindowAttributes`
+//! opacity and DWM rounded corners, and presents a native `TrackPopupMenuEx` menu.
+
+#![cfg(target_os = "windows")]
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::ptr;
+use std::sync::OnceLock;
+
+use pinex_core::geometry::RectI32;
+use pinex_core::image_buf::RgbaBuffer;
+use tracing::debug;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, InvalidateRect,
+    PAINTSTRUCT, StretchDIBits, SRCCOPY,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowLongW, HTCAPTION,
+    IDC_ARROW, LWA_ALPHA, LoadCursorW, MF_SEPARATOR, MF_STRING, RegisterClassExW, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::events::{NativeUiCallback, NativeUiEvent, PinContextAction};
+use crate::pin_manager::PinId;
+use crate::toolbar::{UiLocale, hud_labels};
+
+const PIN_CLASS_NAME: PCWSTR = w!("PinexToolsPinHwnd");
+static PIN_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+
+const CMD_COPY: u32 = 1001;
+const CMD_SAVE: u32 = 1002;
+const CMD_ANNOTATE: u32 = 1003;
+const CMD_OCR: u32 = 1004;
+const CMD_OPACITY_100: u32 = 1005;
+const CMD_OPACITY_70: u32 = 1006;
+const CMD_CLICK_THROUGH: u32 = 1007;
+const CMD_ROTATE_CW: u32 = 1008;
+const CMD_FLIP_H: u32 = 1009;
+const CMD_FLIP_V: u32 = 1010;
+const CMD_COLLAPSE: u32 = 1011;
+const CMD_CLOSE: u32 = 1012;
+const CMD_CLOSE_ALL: u32 = 1013;
+
+struct PinWindowState {
+    pin_id: PinId,
+    bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+    opacity: f32,
+    click_through: bool,
+    locale: UiLocale,
+    callback: Option<NativeUiCallback>,
+}
+
+/// Native Win32 floating pinned image HWND (zero WebView).
+pub struct PinHwnd {
+    pin_id: PinId,
+    hwnd: HWND,
+    state_ptr: *mut PinWindowState,
+}
+
+impl PinHwnd {
+    /// Creates a floating layered Win32 pin window displaying `image` at `bounds`.
+    pub fn create(
+        pin_id: PinId,
+        bounds: RectI32,
+        image: &RgbaBuffer,
+        opacity: f32,
+        locale: UiLocale,
+        callback: Option<NativeUiCallback>,
+    ) -> Result<Self, String> {
+        ensure_pin_class_registered()?;
+
+        let mut bgra = image.pixels().to_vec();
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+
+        let state = Box::new(PinWindowState {
+            pin_id,
+            bgra,
+            width: image.width(),
+            height: image.height(),
+            opacity: opacity.clamp(0.15, 1.0),
+            click_through: false,
+            locale,
+            callback,
+        });
+        let state_ptr = Box::into_raw(state);
+
+        let hinstance = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                PIN_CLASS_NAME,
+                w!("pinex pin"),
+                WS_POPUP,
+                bounds.x,
+                bounds.y,
+                bounds.width.max(32),
+                bounds.height.max(32),
+                None,
+                None,
+                Some(hinstance.into()),
+                Some(state_ptr.cast::<c_void>()),
+            )
+        };
+
+        let hwnd = match hwnd {
+            Ok(h) => h,
+            Err(err) => {
+                unsafe {
+                    drop(Box::from_raw(state_ptr));
+                }
+                return Err(format!("CreateWindowExW(PinHwnd) failed: {err}"));
+            }
+        };
+
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            let alpha = (opacity.clamp(0.15, 1.0) * 255.0).round() as u8;
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const _).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        debug!(pin_id, ?hwnd, "created Win32 PinHwnd");
+        Ok(Self {
+            pin_id,
+            hwnd,
+            state_ptr,
+        })
+    }
+
+    pub fn pin_id(&self) -> PinId {
+        self.pin_id
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Updates window opacity via `SetLayeredWindowAttributes`.
+    pub fn set_opacity(&mut self, opacity: f32) {
+        let clamped = opacity.clamp(0.15, 1.0);
+        if !self.state_ptr.is_null() {
+            unsafe {
+                (*self.state_ptr).opacity = clamped;
+            }
+        }
+        if !self.hwnd.is_invalid() {
+            let alpha = (clamped * 255.0).round() as u8;
+            unsafe {
+                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            }
+        }
+    }
+
+    /// Toggles `WS_EX_TRANSPARENT` click-through mode cleanly.
+    pub fn set_click_through(&mut self, enabled: bool) {
+        if !self.state_ptr.is_null() {
+            unsafe {
+                (*self.state_ptr).click_through = enabled;
+            }
+        }
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let current = WINDOW_EX_STYLE(GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32);
+                let next = if enabled {
+                    current | WS_EX_TRANSPARENT
+                } else {
+                    WINDOW_EX_STYLE(current.0 & !WS_EX_TRANSPARENT.0)
+                };
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, next.0 as i32);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    /// Updates displayed image bytes and requests a repaint.
+    pub fn update_image(&mut self, bounds: RectI32, image: &RgbaBuffer) {
+        if !self.state_ptr.is_null() {
+            let state = unsafe { &mut *self.state_ptr };
+            let mut bgra = image.pixels().to_vec();
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            state.bgra = bgra;
+            state.width = image.width();
+            state.height = image.height();
+        }
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    bounds.x,
+                    bounds.y,
+                    bounds.width.max(32),
+                    bounds.height.max(32),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    /// Destroys the Win32 pin window and releases its pixel backing immediately.
+    pub fn close(&mut self) {
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = HWND(ptr::null_mut());
+        }
+        if !self.state_ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.state_ptr));
+            }
+            self.state_ptr = ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for PinHwnd {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn ensure_pin_class_registered() -> Result<(), String> {
+    if PIN_CLASS_REGISTERED.get().copied().unwrap_or(false) {
+        return Ok(());
+    }
+    let hinstance = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(pin_wnd_proc),
+        hInstance: hinstance.into(),
+        hCursor: cursor,
+        lpszClassName: PIN_CLASS_NAME,
+        ..Default::default()
+    };
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom == 0 {
+        return Err("RegisterClassExW(PinexToolsPinHwnd) failed".to_string());
+    }
+    let _ = PIN_CLASS_REGISTERED.set(true);
+    Ok(())
+}
+
+unsafe extern "system" fn pin_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PinWindowState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { &mut *ptr };
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => LRESULT(HTCAPTION as isize),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !state.bgra.is_empty() && state.width > 0 && state.height > 0 {
+                let mut bmi = BITMAPINFO::default();
+                bmi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: state.width as i32,
+                    biHeight: -(state.height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                };
+                let dst_w = (ps.rcPaint.right - ps.rcPaint.left).max(1);
+                let dst_h = (ps.rcPaint.bottom - ps.rcPaint.top).max(1);
+                unsafe {
+                    let _ = StretchDIBits(
+                        hdc,
+                        0,
+                        0,
+                        dst_w,
+                        dst_h,
+                        0,
+                        0,
+                        state.width as i32,
+                        state.height as i32,
+                        Some(state.bgra.as_ptr().cast::<c_void>()),
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
+            }
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let wheel_delta = ((wparam.0 >> 16) as u16 as i16) as f32 / 120.0;
+            let shift_down = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
+            if shift_down {
+                state.opacity = (state.opacity + wheel_delta * 0.05).clamp(0.15, 1.0);
+                let alpha = (state.opacity * 255.0).round() as u8;
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                }
+                if let Some(cb) = &state.callback {
+                    cb(NativeUiEvent::PinActionRequested {
+                        pin_id: state.pin_id,
+                        action: PinContextAction::SetOpacity(state.opacity),
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            if let Some(cb) = &state.callback {
+                cb(NativeUiEvent::PinActionRequested {
+                    pin_id: state.pin_id,
+                    action: PinContextAction::ToggleCollapse,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            show_pin_context_menu(hwnd, state);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            state.bgra.clear();
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn show_pin_context_menu(hwnd: HWND, state: &PinWindowState) {
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    let labels = hud_labels(state.locale);
+
+    let items: &[(u32, Option<&str>)] = &[
+        (CMD_COPY, Some(&labels.pin_copy)),
+        (CMD_SAVE, Some(&labels.pin_save)),
+        (CMD_ANNOTATE, Some(&labels.pin_annotate)),
+        (CMD_OCR, Some(&labels.pin_ocr)),
+        (0, None),
+        (CMD_OPACITY_100, Some("100%")),
+        (CMD_OPACITY_70, Some("70%")),
+        (CMD_CLICK_THROUGH, Some(&labels.pin_click_through)),
+        (0, None),
+        (CMD_ROTATE_CW, Some(&labels.pin_rotate_cw)),
+        (CMD_FLIP_H, Some(&labels.pin_flip_h)),
+        (CMD_FLIP_V, Some(&labels.pin_flip_v)),
+        (CMD_COLLAPSE, Some(&labels.pin_collapse)),
+        (0, None),
+        (CMD_CLOSE, Some(&labels.pin_close)),
+        (CMD_CLOSE_ALL, Some(&labels.pin_close_all)),
+    ];
+
+    for &(cmd, label) in items {
+        unsafe {
+            match label {
+                Some(text) => {
+                    let wide = HSTRING::from(text);
+                    let _ = AppendMenuW(menu, MF_STRING, cmd as usize, &wide);
+                }
+                None => {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+            }
+        }
+    }
+
+    let mut pt = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    let selected = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        )
+    };
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+
+    let action = match selected.0 as u32 {
+        CMD_COPY => Some(PinContextAction::Copy),
+        CMD_SAVE => Some(PinContextAction::Save),
+        CMD_ANNOTATE => Some(PinContextAction::ToggleAnnotate),
+        CMD_OCR => Some(PinContextAction::Ocr),
+        CMD_OPACITY_100 => Some(PinContextAction::SetOpacity(1.0)),
+        CMD_OPACITY_70 => Some(PinContextAction::SetOpacity(0.7)),
+        CMD_CLICK_THROUGH => Some(PinContextAction::ToggleClickThrough),
+        CMD_ROTATE_CW => Some(PinContextAction::RotateCw),
+        CMD_FLIP_H => Some(PinContextAction::FlipHorizontal),
+        CMD_FLIP_V => Some(PinContextAction::FlipVertical),
+        CMD_COLLAPSE => Some(PinContextAction::ToggleCollapse),
+        CMD_CLOSE => Some(PinContextAction::Close),
+        CMD_CLOSE_ALL => Some(PinContextAction::CloseAll),
+        _ => None,
+    };
+
+    if let (Some(action), Some(cb)) = (action, &state.callback) {
+        cb(NativeUiEvent::PinActionRequested {
+            pin_id: state.pin_id,
+            action,
+        });
+    }
+}

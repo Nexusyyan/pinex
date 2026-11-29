@@ -1,21 +1,22 @@
-# prtsc-tools -- Repository Agent Guide
+# Pinex -- Repository Agent Guide
 
-Ultra-lightweight cross-platform screenshot, annotation, pin, OCR, scrolling capture, and screen recording desktop utility built with Rust, native OS windows, and an ephemeral Tauri v2 Settings WebView.
+Ultra-low-memory cross-platform screenshot, vector annotation, floating pin, native OCR, scrolling capture, and screen recording desktop utility built with Rust, native OS windows, and an isolated ephemeral Tauri v2 Settings worker (`--worker settings`).
 
 ## Stack & Layout
 
-- **Stack**: Rust (edition 2024) + Native OS UI (AppKit/CoreGraphics on macOS, Win32/DWM on Windows) + Tauri v2 (ephemeral Settings host) + React + TypeScript + `pnpm` (single root Cargo Workspace)
+- **Stack**: Rust (edition 2024) + Native OS UI (AppKit/CoreGraphics on macOS, Win32/DWM on Windows) + Tauri v2 (tray-only host + ephemeral `--worker settings`) + React + TypeScript + `pnpm` (single root Cargo Workspace)
 - **Key paths**:
-  - `crates/prtsc-core/` -- Geometry, RGBA image buffers with Drop accounting, config/portable data dir, Palex-safe clipboard, OS RSS memory sampler, opt-in disk history ring
-  - `crates/prtsc-canvas/` -- Non-destructive vector annotation document, tiny-skia renderer (mosaic/Gaussian blur/shapes), lazy-loaded cosmic-text font engine, magnifier loupe sampler
-  - `crates/prtsc-capture/` -- ScreenCaptureKit (macOS) / WGC+GDI (Windows) capture, window/element snapping, deterministic mock backend, 4K memory-regression tests
-  - `crates/prtsc-native-ui/` -- Zero-WebView capture overlay, floating HUD toolbar, and pinned image window controllers + native macOS/Windows implementations
-  - `crates/prtsc-ocr/` -- Ephemeral stdio OCR and QR worker process (Apple Vision / WinRT OCR) with idle TTL self-exit
-  - `crates/prtsc-scroll/` -- Downsampled luminance NCC scrolling screenshot stitcher with disk spillover
-  - `crates/prtsc-record/` -- Ephemeral bounded-ring screen recorder (hardware MP4 / permissive streaming GIF)
-  - `src-tauri/` -- Tauri v2 tray-only host, worker short-circuit entrypoint, global shortcuts, and Settings IPC bridge
-  - `src/` -- React + TypeScript Settings & Memory Diagnostics UI (`src/locales/{en,zh-CN}.json`)
-  - `DESIGN.md` -- Canonical UI design system specification (pinned to `02-fluent-win11` with macOS native chrome adaptation)
+  - `crates/pinex-core/` -- Geometry, RGBA image buffers with Drop accounting, config/portable data dir, Palex-safe clipboard, OS physical footprint sampler (`TASK_VM_INFO.phys_footprint` / `GetProcessMemoryInfo`), opt-in disk history ring
+  - `crates/pinex-canvas/` -- Non-destructive vector annotation document, tiny-skia renderer (mosaic/Gaussian blur/shapes), lazy-loaded cosmic-text font engine, magnifier loupe sampler
+  - `crates/pinex-capture/` -- ScreenCaptureKit (macOS) / WGC+GDI (Windows) capture, window/element snapping, deterministic mock backend, 4K memory-regression tests
+  - `crates/pinex-native-ui/` -- Zero-WebView capture overlay, floating HUD toolbar, and pinned image window controllers + native macOS/Windows implementations
+  - `crates/pinex-ocr/` -- Ephemeral stdio OCR and QR worker process (Apple Vision / WinRT OCR) with 15s idle TTL self-exit
+  - `crates/pinex-scroll/` -- Downsampled luminance NCC scrolling screenshot stitcher with disk spillover
+  - `crates/pinex-record/` -- Ephemeral bounded-ring screen recorder (hardware MP4 / permissive streaming GIF)
+  - `src-tauri/` -- Tauri v2 tray-only host, worker short-circuit entrypoint (`--worker ocr|record|settings`), global shortcuts, and Settings JSON-RPC bridge
+  - `src/` -- React + TypeScript Settings & Memory Diagnostics UI (`src/locales/{en,zh-CN}.json`, `src/components/BrandLogo.tsx`)
+  - `scripts/generate-pinex-assets.mjs` -- Reproducible brand SVG/PNG/ICO/ICNS/Social Preview generator
+  - `DESIGN.md` -- Canonical UI design system and Pinex brand specification (pinned to `02-fluent-win11` with macOS native chrome adaptation)
   - `.github/workflows/ci.yml` -- Cross-platform CI checks
 
 ## Verification Commands
@@ -46,4 +47,4 @@ pnpm tauri build
 - **Ephemeral media workers & lazy font init**: OCR and screen recording MUST execute in short-lived child workers (`--worker ocr` / `--worker record`) that self-exit to return 100% of framework RAM to the OS. Keep `cosmic-text::FontSystem` lazily initialized behind `OnceLock` so idle startup allocates 0 MB for fonts.
 - **Explicit RGBA buffer Drop accounting & Palex-safe clipboard**: Track live `RgbaBuffer` allocations via atomic byte counters and release capture buffers immediately on drop. Write standard OS clipboard image formats (`public.png` on macOS, `CF_DIBV5` / `PNG` on Windows) without concealed, transient, or monitor-exclusion markers so clipboard managers like Palex work seamlessly.
 - **Permissive licenses only**: Dual-licensed `MIT OR Apache-2.0`; never add GPL/AGPL/LGPL dependencies.
-- **Test isolation**: Never mutate user LaunchAgents, registry run keys, or real user config directories when `PRTSC_DATA_DIR` is set.
+- **Test isolation**: Never mutate user LaunchAgents, registry run keys, or real user config directories when `PINEX_DATA_DIR` is set.
