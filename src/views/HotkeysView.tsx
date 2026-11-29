@@ -1,14 +1,24 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   detectHotkeyConflicts,
-  formatHotkeyTokens,
+  formatHotkeyKeycaps,
   getDefaultHotkeys,
   normalizeAccelerator,
   recordHotkeyFromKeyEvent,
 } from "../lib/format";
 import type { TranslationKey } from "../lib/i18n";
 import type { AppConfig, HotkeyActionKey, PlatformOs } from "../types/ipc";
-import { AlertIcon, RefreshIcon } from "../components/Icons";
+import { PaneHeader } from "../components/Controls";
+import {
+  AlertIcon,
+  ClickThroughIcon,
+  CropPinIcon,
+  PinIcon,
+  RefreshIcon,
+  RepeatIcon,
+  ScrollCaptureIcon,
+  VideoRecordIcon,
+} from "../components/Icons";
 
 interface HotkeysViewProps {
   config: AppConfig;
@@ -22,6 +32,7 @@ interface HotkeyRowDef {
   key: HotkeyActionKey;
   labelKey: TranslationKey;
   descKey: TranslationKey;
+  icon: ReactNode;
 }
 
 const HOTKEY_ROWS: ReadonlyArray<HotkeyRowDef> = [
@@ -29,31 +40,37 @@ const HOTKEY_ROWS: ReadonlyArray<HotkeyRowDef> = [
     key: "capture_region",
     labelKey: "hotkeys.captureRegion",
     descKey: "hotkeys.captureRegionDesc",
+    icon: <CropPinIcon size={15} />,
   },
   {
     key: "capture_last_region",
     labelKey: "hotkeys.captureLastRegion",
     descKey: "hotkeys.captureLastRegionDesc",
+    icon: <RepeatIcon size={15} />,
   },
   {
     key: "pin_clipboard",
     labelKey: "hotkeys.pinClipboard",
     descKey: "hotkeys.pinClipboardDesc",
+    icon: <PinIcon size={15} />,
   },
   {
     key: "toggle_pins_clickthrough",
     labelKey: "hotkeys.toggleClickthrough",
     descKey: "hotkeys.toggleClickthroughDesc",
+    icon: <ClickThroughIcon size={15} />,
   },
   {
     key: "scroll_capture",
     labelKey: "hotkeys.scrollCapture",
     descKey: "hotkeys.scrollCaptureDesc",
+    icon: <ScrollCaptureIcon size={15} />,
   },
   {
     key: "record_screen",
     labelKey: "hotkeys.recordScreen",
     descKey: "hotkeys.recordScreenDesc",
+    icon: <VideoRecordIcon size={15} />,
   },
 ];
 
@@ -137,29 +154,22 @@ export function HotkeysView({
 
   return (
     <div className="pane-container">
-      <div className="pane-header">
-        <div>
-          <h1 id="main-content-heading" tabIndex={-1} className="pane-title">
-            {t("hotkeys.title")}
-          </h1>
-          <p className="pane-desc">{t("hotkeys.desc")}</p>
-        </div>
-        <div className="pane-header-actions">
-          <button type="button" className="btn" onClick={handleResetAll}>
-            <RefreshIcon size={14} />
+      <PaneHeader
+        title={t("hotkeys.title")}
+        description={t("hotkeys.desc")}
+        hideTitle={platform === "macos"}
+        actions={
+          <button type="button" className="btn btn-sm" onClick={handleResetAll}>
+            <RefreshIcon size={13} />
             <span>{t("hotkeys.resetAll")}</span>
           </button>
-        </div>
-      </div>
+        }
+      />
 
       {hasConflicts ? (
-        <div className="info-banner danger" role="alert">
-          <div className="info-banner-body">
-            <span className="info-banner-icon">
-              <AlertIcon size={16} />
-            </span>
-            <div className="info-banner-title">{t("hotkeys.conflictBanner")}</div>
-          </div>
+        <div className="inline-alert danger" role="alert">
+          <AlertIcon size={15} className="inline-alert-icon" />
+          <span>{t("hotkeys.conflictBanner")}</span>
         </div>
       ) : null}
 
@@ -167,7 +177,7 @@ export function HotkeysView({
         {HOTKEY_ROWS.map((row) => {
           const isRecording = recordingKey === row.key;
           const accel = config.hotkeys[row.key];
-          const tokens = formatHotkeyTokens(accel, platform);
+          const keycaps = formatHotkeyKeycaps(accel, platform);
           const isConflicting = Boolean(conflicts[row.key]);
           const isDefault =
             normalizeAccelerator(accel) ===
@@ -176,12 +186,20 @@ export function HotkeysView({
 
           return (
             <div key={row.key} className="setting-row">
-              <div className="setting-row-text">
-                <div className="setting-row-label">{actionLabel}</div>
-                <div className="setting-row-desc">
-                  {isConflicting ? t("hotkeys.conflictHint") : t(row.descKey)}
+              <div className="setting-row-lead">
+                <span className="setting-row-icon" aria-hidden="true">
+                  {row.icon}
+                </span>
+                <div className="setting-row-text">
+                  <div className="setting-row-label">{actionLabel}</div>
+                  <div
+                    className={`setting-row-desc${isConflicting ? " text-danger" : ""}`}
+                  >
+                    {isConflicting ? t("hotkeys.conflictHint") : t(row.descKey)}
+                  </div>
                 </div>
               </div>
+
               <div className="setting-row-control">
                 <button
                   type="button"
@@ -195,22 +213,28 @@ export function HotkeysView({
                   }
                 >
                   {isRecording ? (
-                    <span>{t("hotkeys.recordingPrompt")}</span>
-                  ) : tokens.length > 0 ? (
+                    <span className="hotkey-recording-state">
+                      <span className="recording-pulse-dot" aria-hidden="true" />
+                      <span>{t("hotkeys.recordingHint")}</span>
+                    </span>
+                  ) : keycaps.length > 0 ? (
                     <span className="hotkey-caps">
-                      {tokens.map((tok, index) => (
-                        <kbd key={`${tok}-${index}`} className="kbd-cap">
-                          {tok}
+                      {keycaps.map((cap, index) => (
+                        <kbd
+                          key={`${cap}-${index}`}
+                          className={`kbd-cap${platform === "macos" ? " mac-glyph" : ""}`}
+                        >
+                          {cap}
                         </kbd>
                       ))}
                     </span>
                   ) : (
-                    <span>{t("hotkeys.unassigned")}</span>
+                    <span className="hotkey-empty">{t("hotkeys.unassigned")}</span>
                   )}
                 </button>
                 <button
                   type="button"
-                  className="btn btn-sm btn-ghost"
+                  className="btn btn-sm btn-ghost hotkey-reset-btn"
                   disabled={isDefault}
                   aria-label={`${t("hotkeys.resetSingle")} ${actionLabel}`}
                   onClick={() => handleResetSingle(row.key)}

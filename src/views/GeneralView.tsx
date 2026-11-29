@@ -7,14 +7,22 @@ import type {
   PlatformOs,
   ThemePref,
 } from "../types/ipc";
-import { SegmentedControl, SettingRow, StatusBadge, ToggleSwitch } from "../components/Controls";
-import { CopyIcon, InfoIcon, RefreshIcon, ShieldIcon } from "../components/Icons";
+import { BrandLogo } from "../components/BrandLogo";
+import {
+  PaneHeader,
+  SegmentedControl,
+  SettingRow,
+  StatusBadge,
+  ToggleSwitch,
+} from "../components/Controls";
+import { CopyIcon, RefreshIcon, ShieldIcon } from "../components/Icons";
 
 interface GeneralViewProps {
   config: AppConfig;
   platform: PlatformOs;
   platformInfo: PlatformInfo | null;
   permissions: PermissionStatus | null;
+  previewMode: boolean;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onUpdateConfig: (updater: (prev: AppConfig) => AppConfig) => void;
   onRefreshPermissions: () => void;
@@ -26,6 +34,7 @@ export function GeneralView({
   platform,
   platformInfo,
   permissions,
+  previewMode,
   t,
   onUpdateConfig,
   onRefreshPermissions,
@@ -44,6 +53,12 @@ export function GeneralView({
   ];
 
   const dataDir = platformInfo?.data_dir ?? "./pinex-data";
+  const versionText = `v${platformInfo?.app_version ?? "0.1.0"}`;
+  const modeBadgeLabel = platformInfo?.portable_mode
+    ? t("app.portableBadge")
+    : previewMode
+      ? t("app.previewBadge")
+      : t("app.standardBadge");
 
   const handleCopyPath = async () => {
     try {
@@ -56,29 +71,33 @@ export function GeneralView({
 
   return (
     <div className="pane-container">
-      <div className="pane-header">
-        <div>
-          <h1 id="main-content-heading" tabIndex={-1} className="pane-title">
-            {t("general.title")}
-          </h1>
-          <p className="pane-desc">{t("general.desc")}</p>
-        </div>
-        {platformInfo ? (
-          <div className="pane-header-actions">
-            <StatusBadge
-              tone={platformInfo.portable_mode ? "ok" : "neutral"}
-              label={
-                platformInfo.portable_mode
-                  ? t("app.portableBadge")
-                  : t("app.standardBadge")
-              }
-            />
-          </div>
-        ) : null}
-      </div>
+      <PaneHeader
+        title={t("general.title")}
+        description={platform === "macos" ? undefined : t("general.desc")}
+        hideTitle={platform === "macos"}
+      />
 
+      {/* Quiet Brand Identity Anchor */}
+      <section className="brand-hero-card">
+        <div className="brand-hero-lead">
+          <BrandLogo size={42} variant="tile" className="brand-hero-logo" />
+          <div className="brand-hero-meta">
+            <div className="brand-hero-title-row">
+              <span className="brand-hero-name">{t("app.name")}</span>
+              <span className="brand-hero-ver mono tabular">{versionText}</span>
+            </div>
+            <p className="brand-hero-tagline">{t("general.tagline")}</p>
+          </div>
+        </div>
+        <StatusBadge
+          tone={platformInfo?.portable_mode ? "ok" : "neutral"}
+          label={modeBadgeLabel}
+        />
+      </section>
+
+      {/* Appearance & Startup */}
       <section className="setting-section">
-        <h2 className="section-heading">{t("general.appearanceGroup")}</h2>
+        <h2 className="section-heading">{t("general.preferencesGroup")}</h2>
         <div className="setting-card">
           <SettingRow
             label={t("general.languageLabel")}
@@ -108,12 +127,6 @@ export function GeneralView({
               />
             }
           />
-        </div>
-      </section>
-
-      <section className="setting-section">
-        <h2 className="section-heading">{t("general.startupGroup")}</h2>
-        <div className="setting-card">
           <SettingRow
             label={t("general.launchAtLoginLabel")}
             description={t("general.launchAtLoginDesc")}
@@ -127,21 +140,18 @@ export function GeneralView({
               />
             }
           />
+        </div>
+      </section>
+
+      {/* Storage & Data Directory */}
+      <section className="setting-section">
+        <h2 className="section-heading">{t("general.storageGroup")}</h2>
+        <div className="setting-card">
           <SettingRow
-            label={t("general.storageModeLabel")}
+            label={t("general.dataDirLabel")}
             description={t("general.storageModeDesc")}
-            control={
-              <StatusBadge
-                tone={platformInfo?.portable_mode ? "ok" : "neutral"}
-                label={
-                  platformInfo?.portable_mode
-                    ? t("app.portableBadge")
-                    : t("app.standardBadge")
-                }
-              />
-            }
-          />
-          <SettingRow label={t("general.dataDirLabel")} vertical>
+            vertical
+          >
             <div className="path-box">
               <code className="path-code">{dataDir}</code>
               <button
@@ -157,24 +167,25 @@ export function GeneralView({
         </div>
       </section>
 
+      {/* OS System Permissions */}
       <section className="setting-section">
         <div className="section-heading">
           <span>{t("general.permissionsGroup")}</span>
           {platform === "macos" ? (
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn btn-sm btn-ghost"
               onClick={onRefreshPermissions}
             >
-              <RefreshIcon size={14} />
+              <RefreshIcon size={13} />
               <span>{t("general.permissionsRefresh")}</span>
             </button>
           ) : null}
         </div>
 
-        {platform === "macos" ? (
-          <>
-            <div className="setting-card">
+        <div className="setting-card">
+          {platform === "macos" ? (
+            <>
               <SettingRow
                 label={t("general.screenRecordingLabel")}
                 description={t("general.screenRecordingDesc")}
@@ -203,34 +214,21 @@ export function GeneralView({
                   />
                 }
               />
-            </div>
-
-            {(!permissions?.screen_recording || !permissions?.accessibility) ? (
-              <div className="info-banner warn">
-                <div className="info-banner-body">
-                  <span className="info-banner-icon">
-                    <ShieldIcon size={16} />
-                  </span>
-                  <div className="info-banner-desc">
-                    {t("general.permMacGuidance")}
-                  </div>
+              {(!permissions?.screen_recording || !permissions?.accessibility) ? (
+                <div className="card-footnote warn">
+                  <ShieldIcon size={14} className="card-footnote-icon" />
+                  <span>{t("general.permMacGuidance")}</span>
                 </div>
-              </div>
-            ) : null}
-          </>
-        ) : (
-          <div className="info-banner">
-            <div className="info-banner-body">
-              <span className="info-banner-icon">
-                <InfoIcon size={16} />
-              </span>
-              <div>
-                <div className="info-banner-title">{t("general.permWinTitle")}</div>
-                <div className="info-banner-desc">{t("general.permWinDesc")}</div>
-              </div>
-            </div>
-          </div>
-        )}
+              ) : null}
+            </>
+          ) : (
+            <SettingRow
+              label={t("general.permWinTitle")}
+              description={t("general.permWinDesc")}
+              control={<StatusBadge tone="ok" label={t("general.permGranted")} />}
+            />
+          )}
+        </div>
       </section>
     </div>
   );

@@ -106,4 +106,25 @@ describe("App Settings & Memory Diagnostics smoke tests", () => {
       ).toBeInTheDocument();
     });
   });
+
+  it("renders Live Pin Preview in Capture & Pin and Palex Handoff in Output & Palex", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, "", "/?theme=dark&locale=en&platform=macos&tab=capture-pin");
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Capture & Pin" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Live Pin Preview")).toBeInTheDocument();
+    expect(screen.getByText(/Opacity 100% \| Shadow On/i)).toBeInTheDocument();
+
+    const shadowSwitch = screen.getByRole("switch", {
+      name: "Native Window Drop Shadow",
+    });
+    await user.click(shadowSwitch);
+    expect(screen.getByText(/Opacity 100% \| Shadow Off/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Output & Palex" }));
+    expect(screen.getByText("Handoff Active")).toBeInTheDocument();
+  });
 });

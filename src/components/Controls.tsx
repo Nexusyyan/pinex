@@ -119,7 +119,7 @@ export function FluentSlider({
         style={style}
         onChange={(e) => onChange(Number(e.target.value))}
       />
-      <span className="slider-value tabular">{valueText}</span>
+      <span className="slider-value-pill tabular">{valueText}</span>
     </div>
   );
 }
@@ -127,6 +127,7 @@ export function FluentSlider({
 interface SettingRowProps {
   label: string;
   description?: string;
+  icon?: ReactNode;
   control?: ReactNode;
   htmlFor?: string;
   vertical?: boolean;
@@ -136,6 +137,7 @@ interface SettingRowProps {
 export function SettingRow({
   label,
   description,
+  icon,
   control,
   htmlFor,
   vertical = false,
@@ -143,18 +145,79 @@ export function SettingRow({
 }: SettingRowProps) {
   return (
     <div className={`setting-row${vertical ? " vertical" : ""}`}>
-      <div className="setting-row-text">
-        {htmlFor ? (
-          <label htmlFor={htmlFor} className="setting-row-label">
-            {label}
-          </label>
-        ) : (
-          <div className="setting-row-label">{label}</div>
-        )}
-        {description ? <div className="setting-row-desc">{description}</div> : null}
+      <div className="setting-row-lead">
+        {icon ? (
+          <span className="setting-row-icon" aria-hidden="true">
+            {icon}
+          </span>
+        ) : null}
+        <div className="setting-row-text">
+          {htmlFor ? (
+            <label htmlFor={htmlFor} className="setting-row-label">
+              {label}
+            </label>
+          ) : (
+            <div className="setting-row-label">{label}</div>
+          )}
+          {description ? <div className="setting-row-desc">{description}</div> : null}
+        </div>
       </div>
       {control ? <div className="setting-row-control">{control}</div> : null}
       {children}
+    </div>
+  );
+}
+
+interface SpecStripProps {
+  items: ReadonlyArray<string>;
+}
+
+export function SpecStrip({ items }: SpecStripProps) {
+  return (
+    <div className="spec-strip">
+      {items.map((item) => (
+        <span key={item} className="spec-chip mono tabular">
+          {item}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+interface PaneHeaderProps {
+  title: string;
+  description?: string;
+  actions?: ReactNode;
+  hideTitle?: boolean;
+}
+
+export function PaneHeader({
+  title,
+  description,
+  actions,
+  hideTitle = false,
+}: PaneHeaderProps) {
+  if (hideTitle) {
+    if (!description && !actions) {
+      return null;
+    }
+    return (
+      <div className="pane-subbar">
+        {description ? <p className="pane-subbar-desc">{description}</p> : <span />}
+        {actions ? <div className="pane-header-actions">{actions}</div> : null}
+      </div>
+    );
+  }
+
+  return (
+    <div className="pane-header">
+      <div className="pane-header-text">
+        <h1 id="main-content-heading" tabIndex={-1} className="pane-title">
+          {title}
+        </h1>
+        {description ? <p className="pane-desc">{description}</p> : null}
+      </div>
+      {actions ? <div className="pane-header-actions">{actions}</div> : null}
     </div>
   );
 }

@@ -216,6 +216,63 @@ export function CopyIcon(props: IconProps) {
   );
 }
 
+export function CheckIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M4.5 10.5 8.25 14.25 15.75 6.25" />
+    </BaseIcon>
+  );
+}
+
+export function ArrowRightIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M4.25 10h11.5" />
+      <path d="M11.5 6 15.75 10l-4.25 4" />
+    </BaseIcon>
+  );
+}
+
+export function RepeatIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M14.5 4.25 17 6.75l-2.5 2.5" />
+      <path d="M3.5 10V8.25A1.5 1.5 0 0 1 5 6.75h12" />
+      <path d="M5.5 15.75 3 13.25l2.5-2.5" />
+      <path d="M16.5 10v1.75a1.5 1.5 0 0 1-1.5 1.5H3" />
+    </BaseIcon>
+  );
+}
+
+export function ClickThroughIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M4.5 4.5 10 15.5l1.75-4 4-1.75L4.5 4.5z" />
+      <path d="M12.5 12.5 16 16" />
+    </BaseIcon>
+  );
+}
+
+export function ScrollCaptureIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="4.5" y="3" width="11" height="14" rx="2" />
+      <path d="M10 6.5v7" />
+      <path d="M7.75 11.25 10 13.5l2.25-2.25" />
+    </BaseIcon>
+  );
+}
+
+export function FileImageIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M5.25 3.25h6.25l3.25 3.25v10.25a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1V4.25a1 1 0 0 1 1-1z" />
+      <path d="M11.25 3.5V6.75h3.25" />
+      <path d="M6.75 14l2.25-2.5 1.75 1.75 1.25-1.25 1.5 2" />
+    </BaseIcon>
+  );
+}
+
 export function MinimizeGlyph() {
   return (
     <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">

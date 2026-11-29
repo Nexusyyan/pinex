@@ -1,6 +1,13 @@
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
+import { bytesToMbNumber, formatMegabytes } from "../lib/format";
 import type { TranslationKey } from "../lib/i18n";
-import type { PlatformInfo, SettingsTabId } from "../types/ipc";
+import { startSettingsWindowDrag } from "../lib/ipc";
+import type {
+  MemorySnapshot,
+  PlatformInfo,
+  PlatformOs,
+  SettingsTabId,
+} from "../types/ipc";
 import {
   ActivityMemoryIcon,
   CropPinIcon,
@@ -31,20 +38,42 @@ interface SidebarProps {
   activeTab: SettingsTabId;
   onSelectTab: (tab: SettingsTabId) => void;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
+  platform: PlatformOs;
   platformInfo: PlatformInfo | null;
-  previewMode: boolean;
+  memory: MemorySnapshot | null;
 }
 
 export function Sidebar({
   activeTab,
   onSelectTab,
   t,
+  platform,
   platformInfo,
-  previewMode,
+  memory,
 }: SidebarProps) {
+  const rssBytes = memory?.rss_bytes ?? 0;
+  const rssMb = bytesToMbNumber(rssBytes);
+  const rssText = memory ? formatMegabytes(rssBytes) : "-- MB";
+  const versionText = `v${platformInfo?.app_version ?? "0.1.0"}`;
+
+  const handleDragMouseDown = (event: MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0) {
+      return;
+    }
+    void startSettingsWindowDrag();
+  };
+
   return (
     <aside className="app-sidebar">
-      <nav aria-label={t("nav.landmark")}>
+      {platform === "macos" ? (
+        <div
+          className="sidebar-traffic-inset"
+          data-tauri-drag-region=""
+          onMouseDown={handleDragMouseDown}
+        />
+      ) : null}
+
+      <nav className="sidebar-nav" aria-label={t("nav.landmark")}>
         <ul className="nav-list">
           {NAV_ITEMS.map((item) => {
             const label = t(item.labelKey);
@@ -69,23 +98,22 @@ export function Sidebar({
       </nav>
 
       <div className="sidebar-footer">
-        <div className="sidebar-mem-card">
-          <div className="sidebar-mem-row">
-            <span className="sidebar-mem-label">{t("nav.footerLabel")}</span>
-            <span className="sidebar-mem-val tabular">{t("nav.footerTarget")}</span>
-          </div>
-          <div className="sidebar-mem-sub">{t("nav.footerWebview")}</div>
-        </div>
-        <div className="sidebar-meta-row tabular">
-          <span>v{platformInfo?.app_version ?? "0.1.0"}</span>
-          <span>
-            {platformInfo?.portable_mode
-              ? t("app.portableBadge")
-              : previewMode
-                ? t("app.previewBadge")
-                : t("app.standardBadge")}
+        <button
+          type="button"
+          className="sidebar-status-btn tabular"
+          onClick={() => onSelectTab("memory")}
+          title={t("titlebar.rssLabel", { mb: rssText })}
+        >
+          <span
+            className={`sidebar-status-dot${rssMb >= 35 ? " warn" : ""}`}
+            aria-hidden="true"
+          />
+          <span className="sidebar-status-rss">{rssText}</span>
+          <span className="sidebar-status-sep" aria-hidden="true">
+            {"\u00b7"}
           </span>
-        </div>
+          <span className="sidebar-status-ver">{versionText}</span>
+        </button>
       </div>
     </aside>
   );

@@ -9,19 +9,27 @@ import type {
   AppConfig,
   HistoryItem,
   OutputFormat,
+  PlatformOs,
   ResolvedLocale,
 } from "../types/ipc";
 import {
   ConfirmDialog,
   FluentSlider,
+  PaneHeader,
   SegmentedControl,
   SettingRow,
   ToggleSwitch,
 } from "../components/Controls";
-import { InfoIcon, TrashIcon } from "../components/Icons";
+import {
+  ArrowRightIcon,
+  FileImageIcon,
+  InfoIcon,
+  TrashIcon,
+} from "../components/Icons";
 
 interface OutputPalexViewProps {
   config: AppConfig;
+  platform: PlatformOs;
   locale: ResolvedLocale;
   historyItems: HistoryItem[];
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
@@ -34,6 +42,7 @@ const PREVIEW_DATE = new Date(2026, 10, 28, 19, 53, 12);
 
 export function OutputPalexView({
   config,
+  platform,
   locale,
   historyItems,
   t,
@@ -70,16 +79,15 @@ export function OutputPalexView({
     }));
   };
 
+  const palexEnabled = config.output.palex_compatible_clipboard;
+
   return (
     <div className="pane-container">
-      <div className="pane-header">
-        <div>
-          <h1 id="main-content-heading" tabIndex={-1} className="pane-title">
-            {t("outputPalex.title")}
-          </h1>
-          <p className="pane-desc">{t("outputPalex.desc")}</p>
-        </div>
-      </div>
+      <PaneHeader
+        title={t("outputPalex.title")}
+        description={t("outputPalex.desc")}
+        hideTitle={platform === "macos"}
+      />
 
       <section className="setting-section">
         <h2 className="section-heading">{t("outputPalex.fileGroup")}</h2>
@@ -115,34 +123,41 @@ export function OutputPalexView({
             htmlFor={templateId}
             vertical
           >
-            <input
-              id={templateId}
-              type="text"
-              className="fluent-input mono"
-              value={config.output.filename_template}
-              onChange={(e) => {
-                const filename_template = e.target.value;
-                onUpdateConfig((prev) => ({
-                  ...prev,
-                  output: { ...prev.output, filename_template },
-                }));
-              }}
-            />
-            <div className="chip-group">
-              {TEMPLATE_TOKENS.map((token) => (
-                <button
-                  key={token}
-                  type="button"
-                  className="chip-btn mono"
-                  onClick={() => appendToken(token)}
-                >
-                  + {token}
-                </button>
-              ))}
-            </div>
-            <div className="preview-strip">
-              <span>{t("outputPalex.previewLabel")}:</span>
-              <code>{filenamePreview}</code>
+            <div className="template-editor-stack">
+              <input
+                id={templateId}
+                type="text"
+                className="fluent-input mono"
+                value={config.output.filename_template}
+                onChange={(e) => {
+                  const filename_template = e.target.value;
+                  onUpdateConfig((prev) => ({
+                    ...prev,
+                    output: { ...prev.output, filename_template },
+                  }));
+                }}
+              />
+              <div className="template-meta-row">
+                <div className="chip-group">
+                  {TEMPLATE_TOKENS.map((token) => (
+                    <button
+                      key={token}
+                      type="button"
+                      className="chip-btn mono compact"
+                      onClick={() => appendToken(token)}
+                    >
+                      +{token}
+                    </button>
+                  ))}
+                </div>
+                <div className="filename-preview-pill">
+                  <FileImageIcon size={13} className="filename-preview-icon" />
+                  <span className="filename-preview-label">
+                    {t("outputPalex.previewLabel")}
+                  </span>
+                  <code className="mono">{filenamePreview}</code>
+                </div>
+              </div>
             </div>
           </SettingRow>
 
@@ -197,7 +212,7 @@ export function OutputPalexView({
             description={t("outputPalex.palexDesc")}
             control={
               <ToggleSwitch
-                checked={config.output.palex_compatible_clipboard}
+                checked={palexEnabled}
                 ariaLabel={t("outputPalex.palexLabel")}
                 onChange={(palex_compatible_clipboard) =>
                   onUpdateConfig((prev) => ({
@@ -208,13 +223,30 @@ export function OutputPalexView({
               />
             }
           />
-        </div>
-        <div className="info-banner">
-          <div className="info-banner-body">
-            <span className="info-banner-icon">
-              <InfoIcon size={16} />
+
+          <div className={`palex-handoff-row${palexEnabled ? " active" : ""}`}>
+            <div className="palex-handoff-chain">
+              <span className="palex-node">{t("outputPalex.palexFlowPinex")}</span>
+              <ArrowRightIcon size={13} className="palex-arrow" />
+              <span className="palex-node">{t("outputPalex.palexFlowClipboard")}</span>
+              <ArrowRightIcon size={13} className="palex-arrow" />
+              <span className="palex-node accent">
+                {t("outputPalex.palexFlowPalex")}
+              </span>
+            </div>
+            <span className={`palex-handoff-status${palexEnabled ? " active" : ""}`}>
+              <span className="palex-status-dot" aria-hidden="true" />
+              <span>
+                {palexEnabled
+                  ? t("outputPalex.palexFlowActive")
+                  : t("outputPalex.palexFlowPaused")}
+              </span>
             </span>
-            <div className="info-banner-desc">{t("outputPalex.palexNote")}</div>
+          </div>
+
+          <div className="card-footnote">
+            <InfoIcon size={14} className="card-footnote-icon" />
+            <span>{t("outputPalex.palexNote")}</span>
           </div>
         </div>
       </section>
@@ -239,7 +271,12 @@ export function OutputPalexView({
             }
           />
 
-          {config.history.enabled ? (
+          {!config.history.enabled ? (
+            <div className="card-footnote">
+              <InfoIcon size={14} className="card-footnote-icon" />
+              <span>{t("outputPalex.historyOffBanner")}</span>
+            </div>
+          ) : (
             <>
               <SettingRow
                 label={t("outputPalex.historyMaxItems")}
@@ -279,72 +316,63 @@ export function OutputPalexView({
                   />
                 }
               />
-            </>
-          ) : null}
-        </div>
 
-        {!config.history.enabled ? (
-          <div className="info-banner">
-            <div className="info-banner-body">
-              <span className="info-banner-icon">
-                <InfoIcon size={16} />
-              </span>
-              <div className="info-banner-desc">
-                {t("outputPalex.historyOffBanner")}
+              <div className="pins-strip-header history-strip-border">
+                <span className="pins-strip-title">
+                  {t("outputPalex.historyListTitle", {
+                    count: historyItems.length,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={historyItems.length === 0}
+                  onClick={() => setConfirmOpen(true)}
+                >
+                  <TrashIcon size={13} />
+                  <span>{t("outputPalex.historyClearBtn")}</span>
+                </button>
               </div>
-            </div>
-          </div>
-        ) : (
-          <div className="setting-card">
-            <div className="setting-row">
-              <div className="setting-row-label">
-                {t("outputPalex.historyListTitle", {
-                  count: historyItems.length,
-                })}
-              </div>
-              <button
-                type="button"
-                className="btn btn-sm btn-danger"
-                disabled={historyItems.length === 0}
-                onClick={() => setConfirmOpen(true)}
-              >
-                <TrashIcon size={14} />
-                <span>{t("outputPalex.historyClearBtn")}</span>
-              </button>
-            </div>
 
-            {historyItems.length === 0 ? (
-              <div className="empty-state">{t("outputPalex.historyEmpty")}</div>
-            ) : (
-              <div className="data-table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">{t("memory.colId")}</th>
-                      <th scope="col">{t("memory.colResolution")}</th>
-                      <th scope="col">{t("outputPalex.formatLabel")}</th>
-                      <th scope="col">{t("memory.colMemory")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {historyItems.map((item) => (
-                      <tr key={item.id}>
-                        <td className="mono">
-                          {formatTimestampShort(item.created_at_ms, locale)}
-                        </td>
-                        <td className="tabular">
-                          {item.width} x {item.height}
-                        </td>
-                        <td className="mono">{item.format.toUpperCase()}</td>
-                        <td className="tabular">{formatBytes(item.file_size_bytes)}</td>
+              {historyItems.length === 0 ? (
+                <div className="card-footnote">
+                  <span>{t("outputPalex.historyEmpty")}</span>
+                </div>
+              ) : (
+                <div className="data-table-wrap">
+                  <table className="data-table compact">
+                    <thead>
+                      <tr>
+                        <th scope="col">{t("memory.colId")}</th>
+                        <th scope="col">{t("memory.colResolution")}</th>
+                        <th scope="col">{t("outputPalex.formatLabel")}</th>
+                        <th scope="col" className="col-num">
+                          {t("memory.colMemory")}
+                        </th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
+                    </thead>
+                    <tbody>
+                      {historyItems.map((item) => (
+                        <tr key={item.id}>
+                          <td className="mono">
+                            {formatTimestampShort(item.created_at_ms, locale)}
+                          </td>
+                          <td className="tabular">
+                            {item.width} x {item.height}
+                          </td>
+                          <td className="mono">{item.format.toUpperCase()}</td>
+                          <td className="tabular col-num">
+                            {formatBytes(item.file_size_bytes)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </div>
       </section>
 
       <ConfirmDialog

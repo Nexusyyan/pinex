@@ -128,6 +128,57 @@ export function formatHotkeyTokens(
   });
 }
 
+export function formatHotkeyKeycaps(
+  accelerator: string,
+  platform: PlatformOs,
+): string[] {
+  const normalized = normalizeAccelerator(accelerator);
+  if (!normalized) {
+    return [];
+  }
+
+  if (platform !== "macos") {
+    return formatHotkeyTokens(normalized, platform);
+  }
+
+  return normalized.split("+").map((token) => {
+    switch (token) {
+      case "CommandOrControl":
+        return "\u2318";
+      case "Control":
+        return "\u2303";
+      case "Alt":
+        return "\u2325";
+      case "Shift":
+        return "\u21E7";
+      case "Up":
+        return "\u2191";
+      case "Down":
+        return "\u2193";
+      case "Left":
+        return "\u2190";
+      case "Right":
+        return "\u2192";
+      case "Enter":
+        return "\u21A9";
+      default:
+        return token;
+    }
+  });
+}
+
+export function formatMagnifierSample(format: "hex" | "rgb" | "hsl"): string {
+  switch (format) {
+    case "rgb":
+      return "rgb(16, 185, 129)";
+    case "hsl":
+      return "hsl(160, 84%, 39%)";
+    case "hex":
+    default:
+      return "#10B981";
+  }
+}
+
 export function formatHotkeyDisplay(
   accelerator: string,
   platform: PlatformOs,

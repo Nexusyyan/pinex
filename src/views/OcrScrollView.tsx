@@ -1,15 +1,18 @@
 import type { TranslationKey } from "../lib/i18n";
-import type { AppConfig, ScrollMode } from "../types/ipc";
+import type { AppConfig, PlatformOs, ScrollMode } from "../types/ipc";
 import {
   FluentSlider,
+  PaneHeader,
   SegmentedControl,
   SettingRow,
+  SpecStrip,
   ToggleSwitch,
 } from "../components/Controls";
-import { InfoIcon } from "../components/Icons";
+import { CheckIcon, InfoIcon } from "../components/Icons";
 
 interface OcrScrollViewProps {
   config: AppConfig;
+  platform: PlatformOs;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onUpdateConfig: (updater: (prev: AppConfig) => AppConfig) => void;
 }
@@ -24,6 +27,7 @@ const OCR_LANGUAGE_CHOICES = [
 
 export function OcrScrollView({
   config,
+  platform,
   t,
   onUpdateConfig,
 }: OcrScrollViewProps) {
@@ -54,14 +58,19 @@ export function OcrScrollView({
 
   return (
     <div className="pane-container">
-      <div className="pane-header">
-        <div>
-          <h1 id="main-content-heading" tabIndex={-1} className="pane-title">
-            {t("ocrScroll.title")}
-          </h1>
-          <p className="pane-desc">{t("ocrScroll.desc")}</p>
-        </div>
-      </div>
+      <PaneHeader
+        title={t("ocrScroll.title")}
+        description={t("ocrScroll.desc")}
+        hideTitle={platform === "macos"}
+      />
+
+      <SpecStrip
+        items={[
+          t("ocrScroll.specEngine"),
+          t("ocrScroll.specTtl", { ttl: config.ocr.worker_idle_ttl_secs }),
+          t("ocrScroll.specSpill"),
+        ]}
+      />
 
       <section className="setting-section">
         <h2 className="section-heading">{t("ocrScroll.ocrGroup")}</h2>
@@ -82,6 +91,7 @@ export function OcrScrollView({
                     aria-pressed={selected}
                     onClick={() => toggleLanguage(lang.code)}
                   >
+                    {selected ? <CheckIcon size={12} /> : null}
                     <span>{lang.label}</span>
                   </button>
                 );
@@ -149,13 +159,9 @@ export function OcrScrollView({
               />
             }
           />
-        </div>
-        <div className="info-banner">
-          <div className="info-banner-body">
-            <span className="info-banner-icon">
-              <InfoIcon size={16} />
-            </span>
-            <div className="info-banner-desc">{t("ocrScroll.archNote")}</div>
+          <div className="card-footnote">
+            <InfoIcon size={14} className="card-footnote-icon" />
+            <span>{t("ocrScroll.archNote")}</span>
           </div>
         </div>
       </section>

@@ -1,21 +1,25 @@
 import { formatDurationSeconds } from "../lib/format";
 import type { TranslationKey } from "../lib/i18n";
-import type { AppConfig, RecordFormat } from "../types/ipc";
+import type { AppConfig, PlatformOs, RecordFormat } from "../types/ipc";
 import {
   FluentSlider,
+  PaneHeader,
   SegmentedControl,
   SettingRow,
+  SpecStrip,
 } from "../components/Controls";
 import { InfoIcon } from "../components/Icons";
 
 interface RecordingViewProps {
   config: AppConfig;
+  platform: PlatformOs;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onUpdateConfig: (updater: (prev: AppConfig) => AppConfig) => void;
 }
 
 export function RecordingView({
   config,
+  platform,
   t,
   onUpdateConfig,
 }: RecordingViewProps) {
@@ -32,14 +36,19 @@ export function RecordingView({
 
   return (
     <div className="pane-container">
-      <div className="pane-header">
-        <div>
-          <h1 id="main-content-heading" tabIndex={-1} className="pane-title">
-            {t("recording.title")}
-          </h1>
-          <p className="pane-desc">{t("recording.desc")}</p>
-        </div>
-      </div>
+      <PaneHeader
+        title={t("recording.title")}
+        description={t("recording.desc")}
+        hideTitle={platform === "macos"}
+      />
+
+      <SpecStrip
+        items={[
+          t("recording.specRing"),
+          t("recording.specResidual"),
+          t("recording.specLicense"),
+        ]}
+      />
 
       <section className="setting-section">
         <h2 className="section-heading">{t("recording.settingsGroup")}</h2>
@@ -100,45 +109,13 @@ export function RecordingView({
               />
             }
           />
-        </div>
-      </section>
 
-      <section className="setting-section">
-        <div className="info-banner">
-          <div className="info-banner-body">
-            <span className="info-banner-icon">
-              <InfoIcon size={16} />
+          <div className="card-footnote">
+            <InfoIcon size={14} className="card-footnote-icon" />
+            <span>
+              <strong>{t("recording.ringTitle")}: </strong>
+              {t("recording.ringDesc")}
             </span>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div className="info-banner-title">{t("recording.ringTitle")}</div>
-              <div className="info-banner-desc">{t("recording.ringDesc")}</div>
-              <div className="ring-metrics">
-                <div className="ring-metric-box">
-                  <span className="ring-metric-lbl">
-                    {t("recording.ringMetricBuffer")}
-                  </span>
-                  <span className="ring-metric-val tabular">
-                    {t("recording.ringMetricBufferVal")}
-                  </span>
-                </div>
-                <div className="ring-metric-box">
-                  <span className="ring-metric-lbl">
-                    {t("recording.ringMetricResidual")}
-                  </span>
-                  <span className="ring-metric-val tabular">
-                    {t("recording.ringMetricResidualVal")}
-                  </span>
-                </div>
-                <div className="ring-metric-box">
-                  <span className="ring-metric-lbl">
-                    {t("recording.ringMetricLicense")}
-                  </span>
-                  <span className="ring-metric-val">
-                    {t("recording.ringMetricLicenseVal")}
-                  </span>
-                </div>
-              </div>
-            </div>
           </div>
         </div>
       </section>

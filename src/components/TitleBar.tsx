@@ -1,17 +1,15 @@
 import type { MouseEvent } from "react";
 import type { TranslationKey } from "../lib/i18n";
-import { bytesToMbNumber, formatMegabytes } from "../lib/format";
 import {
   minimizeSettingsWindow,
   startSettingsWindowDrag,
   toggleMaximizeSettingsWindow,
 } from "../lib/ipc";
-import type { MemorySnapshot, PlatformOs, ResolvedLocale, ResolvedTheme } from "../types/ipc";
+import type { PlatformOs, ResolvedLocale, ResolvedTheme } from "../types/ipc";
+import { BrandLogo } from "./BrandLogo";
 import {
-  BrandLogo,
   CloseGlyph,
   CropPinIcon,
-  GlobeIcon,
   MaximizeGlyph,
   MinimizeGlyph,
   MoonIcon,
@@ -24,10 +22,10 @@ interface TitleBarProps {
   platform: PlatformOs;
   theme: ResolvedTheme;
   locale: ResolvedLocale;
-  memory: MemorySnapshot | null;
+  activeTabTitle: string;
+  renderHeading: boolean;
   onQuickCapture: () => void;
   onQuickPin: () => void;
-  onOpenMemoryTab: () => void;
   onToggleTheme: () => void;
   onToggleLocale: () => void;
   onCloseWindow: () => void;
@@ -38,17 +36,15 @@ export function TitleBar({
   platform,
   theme,
   locale,
-  memory,
+  activeTabTitle,
+  renderHeading,
   onQuickCapture,
   onQuickPin,
-  onOpenMemoryTab,
   onToggleTheme,
   onToggleLocale,
   onCloseWindow,
 }: TitleBarProps) {
-  const rssBytes = memory?.rss_bytes ?? 0;
-  const rssMb = bytesToMbNumber(rssBytes);
-  const rssText = memory ? formatMegabytes(rssBytes) : "-- MB";
+  const isMac = platform === "macos";
 
   const handleDragMouseDown = (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) {
@@ -67,60 +63,60 @@ export function TitleBar({
       data-tauri-drag-region=""
       onMouseDown={handleDragMouseDown}
     >
-      <div className="tb-brand">
-        <span className="tb-logo-tile">
-          <BrandLogo size={15} />
-        </span>
-        <span className="tb-title-group">
+      {isMac ? (
+        <div className="macos-toolbar-lead" data-tauri-drag-region="">
+          {renderHeading ? (
+            <h1 id="main-content-heading" tabIndex={-1} className="macos-toolbar-title">
+              {activeTabTitle}
+            </h1>
+          ) : (
+            <span className="macos-toolbar-title">{activeTabTitle}</span>
+          )}
+        </div>
+      ) : (
+        <div className="tb-brand">
+          <BrandLogo size={18} variant="tile" className="tb-logo-svg" />
           <span className="tb-app-name">{t("app.name")}</span>
-          <span className="tb-app-sub">{t("app.subtitle")}</span>
-        </span>
-      </div>
-
-      <button
-        type="button"
-        className="tb-rss-pill tabular"
-        onClick={onOpenMemoryTab}
-      >
-        <span
-          className={`tb-rss-dot${rssMb >= 35 ? " warn" : ""}`}
-          aria-hidden="true"
-        />
-        <span>{t("titlebar.rssLabel", { mb: rssText })}</span>
-      </button>
+        </div>
+      )}
 
       <div className="tb-spacer" data-tauri-drag-region="" />
 
       <div className="tb-actions">
         <button
           type="button"
-          className="tb-action-btn"
+          className={isMac ? "tb-icon-btn" : "tb-subtle-btn"}
           onClick={onQuickCapture}
           aria-label={t("titlebar.capture")}
+          title={t("titlebar.capture")}
         >
-          <CropPinIcon size={14} />
-          <span className="tb-btn-label">{t("titlebar.capture")}</span>
+          <CropPinIcon size={15} />
+          {!isMac ? <span className="tb-btn-label">{t("titlebar.capture")}</span> : null}
         </button>
 
         <button
           type="button"
-          className="tb-action-btn"
+          className={isMac ? "tb-icon-btn" : "tb-subtle-btn"}
           onClick={onQuickPin}
           aria-label={t("titlebar.pinClipboard")}
+          title={t("titlebar.pinClipboard")}
         >
-          <PinIcon size={14} />
-          <span className="tb-btn-label">{t("titlebar.pinClipboard")}</span>
+          <PinIcon size={15} />
+          {!isMac ? (
+            <span className="tb-btn-label">{t("titlebar.pinClipboard")}</span>
+          ) : null}
         </button>
+
+        <span className="tb-divider" aria-hidden="true" />
 
         <button
           type="button"
-          className="tb-icon-btn"
+          className="tb-locale-pill"
           onClick={onToggleLocale}
           aria-label={t("titlebar.localeToggle")}
           title={t("titlebar.localeToggle")}
         >
-          <GlobeIcon size={15} />
-          <span className="tb-btn-label">{locale === "zh-CN" ? "ZH" : "EN"}</span>
+          <span>{locale === "zh-CN" ? "ZH" : "EN"}</span>
         </button>
 
         <button
@@ -134,7 +130,7 @@ export function TitleBar({
         </button>
       </div>
 
-      {platform === "windows" ? (
+      {!isMac ? (
         <div className="win-caption-controls">
           <button
             type="button"

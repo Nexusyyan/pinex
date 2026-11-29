@@ -4,7 +4,7 @@ import {
   resolveEffectiveTheme,
   resolveQueryOverrides,
 } from "./lib/format";
-import { createTranslator } from "./lib/i18n";
+import { createTranslator, type TranslationKey } from "./lib/i18n";
 import {
   checkPermissions,
   clearHistory,
@@ -42,6 +42,16 @@ import { OutputPalexView } from "./views/OutputPalexView";
 import { OcrScrollView } from "./views/OcrScrollView";
 import { RecordingView } from "./views/RecordingView";
 import { MemoryView } from "./views/MemoryView";
+
+const TAB_TITLE_KEYS: Record<SettingsTabId, TranslationKey> = {
+  general: "general.title",
+  hotkeys: "hotkeys.title",
+  "capture-pin": "capturePin.title",
+  "output-palex": "outputPalex.title",
+  "ocr-scroll": "ocrScroll.title",
+  recording: "recording.title",
+  memory: "memory.title",
+};
 
 function readSystemDarkPreference(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -294,6 +304,10 @@ export function App() {
     }
   }, [showToast, t]);
 
+  const activeTabTitle = t(TAB_TITLE_KEYS[activeTab]);
+  const isMac = effectivePlatform === "macos";
+  const hasReadyView = !loading && !loadError && Boolean(config);
+
   return (
     <div className="app-shell ui-mica-backdrop">
       <a href="#main-content-heading" className="skip-link">
@@ -305,10 +319,10 @@ export function App() {
         platform={effectivePlatform}
         theme={effectiveTheme}
         locale={effectiveLocale}
-        memory={memory}
+        activeTabTitle={activeTabTitle}
+        renderHeading={isMac && hasReadyView}
         onQuickCapture={handleQuickCapture}
         onQuickPin={handleQuickPin}
-        onOpenMemoryTab={() => setActiveTab("memory")}
         onToggleTheme={handleToggleThemeQuick}
         onToggleLocale={handleToggleLocaleQuick}
         onCloseWindow={handleCloseWindow}
@@ -318,8 +332,9 @@ export function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         t={t}
+        platform={effectivePlatform}
         platformInfo={platformInfo}
-        previewMode={previewMode}
+        memory={memory}
       />
 
       <main className="app-canvas">
@@ -330,7 +345,9 @@ export function App() {
           </div>
         ) : loadError || !config ? (
           <div className="state-center" role="alert">
-            <h1 className="pane-title">{t("app.loadErrorTitle")}</h1>
+            <h1 id="main-content-heading" tabIndex={-1} className="pane-title">
+              {t("app.loadErrorTitle")}
+            </h1>
             <p className="pane-desc">{loadError ?? ""}</p>
             <button
               type="button"
@@ -348,6 +365,7 @@ export function App() {
                 platform={effectivePlatform}
                 platformInfo={platformInfo}
                 permissions={permissions}
+                previewMode={previewMode}
                 t={t}
                 onUpdateConfig={handleUpdateConfig}
                 onRefreshPermissions={handleRefreshPermissions}
@@ -368,6 +386,7 @@ export function App() {
             {activeTab === "capture-pin" ? (
               <CapturePinView
                 config={config}
+                platform={effectivePlatform}
                 t={t}
                 onUpdateConfig={handleUpdateConfig}
               />
@@ -376,6 +395,7 @@ export function App() {
             {activeTab === "output-palex" ? (
               <OutputPalexView
                 config={config}
+                platform={effectivePlatform}
                 locale={effectiveLocale}
                 historyItems={historyItems}
                 t={t}
@@ -387,6 +407,7 @@ export function App() {
             {activeTab === "ocr-scroll" ? (
               <OcrScrollView
                 config={config}
+                platform={effectivePlatform}
                 t={t}
                 onUpdateConfig={handleUpdateConfig}
               />
@@ -395,6 +416,7 @@ export function App() {
             {activeTab === "recording" ? (
               <RecordingView
                 config={config}
+                platform={effectivePlatform}
                 t={t}
                 onUpdateConfig={handleUpdateConfig}
               />
@@ -404,6 +426,7 @@ export function App() {
               <MemoryView
                 memory={memory}
                 pins={pins}
+                platform={effectivePlatform}
                 t={t}
                 onRefresh={() => {
                   void refreshTelemetry().then(() => {

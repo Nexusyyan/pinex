@@ -1,4 +1,4 @@
-import type { SVGProps } from "react";
+import { useId, type SVGProps } from "react";
 
 export type BrandLogoProps = SVGProps<SVGSVGElement> & {
   size?: number;
@@ -14,7 +14,14 @@ export function BrandLogo({
   variant = "mono",
   ...props
 }: BrandLogoProps) {
+  const uid = useId().replace(/:/g, "");
+
   if (variant === "tile") {
+    const bgId = `pinex-bl-bg-${uid}`;
+    const glowId = `pinex-bl-glow-${uid}`;
+    const paneId = `pinex-bl-pane-${uid}`;
+    const tackId = `pinex-bl-tack-${uid}`;
+
     return (
       <svg
         width={size}
@@ -26,7 +33,7 @@ export function BrandLogo({
       >
         <defs>
           <linearGradient
-            id="pinex-bl-bg"
+            id={bgId}
             x1="512"
             y1="96"
             x2="512"
@@ -37,7 +44,7 @@ export function BrandLogo({
             <stop offset="100%" stopColor="#f1f7f4" />
           </linearGradient>
           <radialGradient
-            id="pinex-bl-glow"
+            id={glowId}
             cx="690"
             cy="250"
             r="520"
@@ -47,7 +54,7 @@ export function BrandLogo({
             <stop offset="100%" stopColor="#10b981" stopOpacity="0" />
           </radialGradient>
           <linearGradient
-            id="pinex-bl-pane"
+            id={paneId}
             x1="584"
             y1="248"
             x2="584"
@@ -58,7 +65,7 @@ export function BrandLogo({
             <stop offset="100%" stopColor="#0f172a" />
           </linearGradient>
           <linearGradient
-            id="pinex-bl-tack"
+            id={tackId}
             x1="0"
             y1="-110"
             x2="0"
@@ -70,8 +77,8 @@ export function BrandLogo({
             <stop offset="100%" stopColor="#059669" />
           </linearGradient>
         </defs>
-        <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#pinex-bl-bg)" />
-        <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#pinex-bl-glow)" />
+        <rect x="64" y="64" width="896" height="896" rx="200" fill={`url(#${bgId})`} />
+        <rect x="64" y="64" width="896" height="896" rx="200" fill={`url(#${glowId})`} />
         <rect
           x="67"
           y="67"
@@ -109,13 +116,13 @@ export function BrandLogo({
           width="432"
           height="432"
           rx="86"
-          fill="url(#pinex-bl-pane)"
+          fill={`url(#${paneId})`}
         />
         <g transform="translate(580 462) rotate(45)">
           <path d="M -18 40 H 18 L 4 122 Q 0 132 -4 122 Z" fill="#059669" />
-          <rect x="-74" y="-108" width="148" height="42" rx="21" fill="url(#pinex-bl-tack)" />
-          <path d="M -42 -68 H 42 L 62 12 H -62 Z" fill="url(#pinex-bl-tack)" />
-          <rect x="-86" y="4" width="172" height="38" rx="19" fill="url(#pinex-bl-tack)" />
+          <rect x="-74" y="-108" width="148" height="42" rx="21" fill={`url(#${tackId})`} />
+          <path d="M -42 -68 H 42 L 62 12 H -62 Z" fill={`url(#${tackId})`} />
+          <rect x="-86" y="4" width="172" height="38" rx="19" fill={`url(#${tackId})`} />
         </g>
       </svg>
     );

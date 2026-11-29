@@ -4,6 +4,8 @@ import {
   formatBytes,
   formatDurationSeconds,
   formatHotkeyDisplay,
+  formatHotkeyKeycaps,
+  formatMagnifierSample,
   getDefaultHotkeys,
   normalizeAccelerator,
   recordHotkeyFromKeyEvent,
@@ -44,6 +46,19 @@ describe("hotkey formatting, recording, and conflict detection", () => {
     );
     expect(formatHotkeyDisplay("Alt+T", "macos")).toBe("Option + T");
     expect(formatHotkeyDisplay("Alt+T", "windows")).toBe("Alt + T");
+    expect(formatHotkeyKeycaps("CommandOrControl+Shift+1", "macos")).toEqual([
+      "\u2318",
+      "\u21E7",
+      "1",
+    ]);
+    expect(formatHotkeyKeycaps("CommandOrControl+Shift+A", "windows")).toEqual([
+      "Ctrl",
+      "Shift",
+      "A",
+    ]);
+    expect(formatMagnifierSample("hex")).toBe("#10B981");
+    expect(formatMagnifierSample("rgb")).toBe("rgb(16, 185, 129)");
+    expect(formatMagnifierSample("hsl")).toBe("hsl(160, 84%, 39%)");
   });
 
   it("records valid modifier combinations and ignores bare characters", () => {
