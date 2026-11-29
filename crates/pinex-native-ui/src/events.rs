@@ -96,5 +96,29 @@ pub enum NativeUiCommand {
     ReleaseAllIdleCaches,
 }
 
+/// Interactive user action triggered from the live Scroll Capture HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrollHudAction {
+    ToggleAuto,
+    FinishCopy,
+    FinishPin,
+    FinishSave,
+    Cancel,
+}
+
+/// Live telemetry rendered by the native Scroll Capture HUD.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScrollHudSnapshot {
+    pub stitched_width: u32,
+    pub stitched_height: u32,
+    pub frames_stitched: u32,
+    pub auto_scroll: bool,
+    pub at_bottom: bool,
+    pub ax_trusted: bool,
+}
+
+/// Thread-safe callback sink used by `src-tauri` to observe live Scroll Capture HUD actions.
+pub type ScrollHudCallback = Arc<dyn Fn(ScrollHudAction) + Send + Sync>;
+
 /// Thread-safe callback sink used by `src-tauri` to observe native UI events.
 pub type NativeUiCallback = Arc<dyn Fn(NativeUiEvent) + Send + Sync>;

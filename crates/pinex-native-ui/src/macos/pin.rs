@@ -19,13 +19,13 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{MainThreadMarker, NSInteger, NSPoint, NSRect, NSSize, NSString};
-use objc2_quartz_core::CALayer;
+use objc2_quartz_core::{CALayer, kCAFilterLinear, kCAGravityResize};
 use pinex_core::geometry::RectI32;
 use pinex_core::image_buf::RgbaBuffer;
 use tracing::debug;
 
 use crate::events::{NativeUiCallback, NativeUiEvent, PinContextAction};
-use crate::macos::rgba_buffer_to_cg_image;
+use crate::macos::{cg_rect_to_appkit_rect, primary_display_height, rgba_buffer_to_cg_image};
 use crate::pin_manager::{MAX_PIN_OPACITY, MAX_PIN_SCALE, MIN_PIN_OPACITY, MIN_PIN_SCALE, PinId};
 use crate::toolbar::{UiLocale, hud_labels};
 
@@ -314,12 +314,16 @@ impl PinexPinPanel {
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
         autoreleasepool(|_| {
-            let w = f64::from(bounds.width.max(32));
-            let h = f64::from(bounds.height.max(32));
-            let content_rect = NSRect::new(
-                NSPoint::new(f64::from(bounds.x), f64::from(bounds.y)),
-                NSSize::new(w, h),
+            let clamped_bounds = RectI32::new(
+                bounds.x,
+                bounds.y,
+                bounds.width.max(32),
+                bounds.height.max(32),
             );
+            let w = f64::from(clamped_bounds.width);
+            let h = f64::from(clamped_bounds.height);
+            let primary_h = primary_display_height(mtm);
+            let content_rect = cg_rect_to_appkit_rect(clamped_bounds, primary_h);
 
             let panel: Retained<PinexPinFloatingPanel> = unsafe {
                 msg_send![
@@ -346,9 +350,16 @@ impl PinexPinPanel {
                     | NSWindowCollectionBehavior::FullScreenAuxiliary,
             );
 
+            let backing_scale = panel.backingScaleFactor().max(1.0);
+            let layer_scale = (f64::from(image.width()) / w).max(backing_scale);
+
             let image_layer = CALayer::new();
             image_layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h)));
-            if let Some(cg_img) = rgba_buffer_to_cg_image(image) {
+            image_layer.setContentsScale(layer_scale);
+            image_layer.setContentsGravity(unsafe { kCAGravityResize });
+            image_layer.setMinificationFilter(unsafe { kCAFilterLinear });
+            image_layer.setMagnificationFilter(unsafe { kCAFilterLinear });
+            if let Some(cg_img) = rgba_buffer_to_cg_image(image, true) {
                 let obj: &AnyObject = unsafe {
                     &*(objc2_core_foundation::CFRetained::as_ptr(&cg_img)
                         .as_ptr()
@@ -372,9 +383,12 @@ impl PinexPinPanel {
             let view_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h));
             let content_view = PinexPinContentView::new(mtm, view_rect, view_state, image_layer);
             panel.setContentView(Some(&content_view));
+            if let Some(root_layer) = content_view.layer() {
+                root_layer.setContentsScale(backing_scale);
+            }
             panel.orderFrontRegardless();
 
-            debug!(pin_id, ?bounds, "created macOS PinexPinPanel");
+            debug!(pin_id, ?bounds, layer_scale, "created macOS PinexPinPanel");
             Ok(Self {
                 pin_id,
                 panel,
@@ -412,25 +426,31 @@ impl PinexPinPanel {
     /// Replaces the displayed `CGImage` on the `CALayer` and updates panel geometry.
     pub fn update_image(&self, bounds: RectI32, image: &RgbaBuffer) {
         autoreleasepool(|_| {
-            let w = f64::from(bounds.width.max(32));
-            let h = f64::from(bounds.height.max(32));
-            let frame = NSRect::new(
-                NSPoint::new(f64::from(bounds.x), f64::from(bounds.y)),
-                NSSize::new(w, h),
+            let clamped_bounds = RectI32::new(
+                bounds.x,
+                bounds.y,
+                bounds.width.max(32),
+                bounds.height.max(32),
             );
+            let w = f64::from(clamped_bounds.width);
+            let h = f64::from(clamped_bounds.height);
+            let mtm = MainThreadMarker::from(&*self.content_view);
+            let frame = cg_rect_to_appkit_rect(clamped_bounds, primary_display_height(mtm));
+            let layer_scale =
+                (f64::from(image.width()) / w).max(self.panel.backingScaleFactor()).max(1.0);
+
             self.panel.setFrame_display(frame, true);
-            self.content_view
-                .ivars()
-                .image_layer
-                .setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h)));
-            if let Some(cg_img) = rgba_buffer_to_cg_image(image) {
+            let layer = &self.content_view.ivars().image_layer;
+            layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h)));
+            layer.setContentsScale(layer_scale);
+            if let Some(cg_img) = rgba_buffer_to_cg_image(image, true) {
                 let obj: &AnyObject = unsafe {
                     &*(objc2_core_foundation::CFRetained::as_ptr(&cg_img)
                         .as_ptr()
                         .cast::<AnyObject>())
                 };
                 unsafe {
-                    self.content_view.ivars().image_layer.setContents(Some(obj));
+                    layer.setContents(Some(obj));
                 }
             }
             self.content_view.setNeedsDisplay(true);

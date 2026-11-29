@@ -369,7 +369,10 @@ impl ToolbarLayout {
         }
 
         let (style_bar, style_swatches) = if show_style {
-            let style_w = 280;
+            let style_w = match active_tool {
+                AnnotationTool::Mosaic | AnnotationTool::Blur => 146,
+                _ => 266,
+            };
             let style_x = main_bar.x.clamp(min_x, (screen_right - SCREEN_MARGIN - style_w).max(min_x));
             let style_y = match placement {
                 ToolbarPlacement::BelowSelection => main_bar.y + BAR_HEIGHT + STYLE_GAP,
@@ -381,6 +384,7 @@ impl ToolbarLayout {
             let mut swatches = Vec::new();
             let mut sx = bar.x + 8;
             let sy = bar.y + 6;
+            let sy_color = bar.y + 7;
 
             match active_tool {
                 AnnotationTool::Mosaic => {
@@ -402,7 +406,7 @@ impl ToolbarLayout {
                     }
                     sx += 8;
                     for color in DEFAULT_SWATCH_COLORS {
-                        swatches.push((RectI32::new(sx, sy, 20, 20), StyleOption::Color(color)));
+                        swatches.push((RectI32::new(sx, sy_color, 20, 20), StyleOption::Color(color)));
                         sx += 24;
                     }
                 }

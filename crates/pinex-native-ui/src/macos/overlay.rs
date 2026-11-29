@@ -1,40 +1,51 @@
-//! Native macOS zero-WebView capture overlay (`PinexOverlayPanel`).
+//! Native macOS zero-WebView PixPin-grade capture overlay (`PinexOverlayPanel`).
 //!
 //! Uses a borderless `NSPanel` at `NSScreenSaverWindowLevel` with
-//! `CanJoinAllSpaces | FullScreenAuxiliary`, a static frozen `CGImage` `CALayer`
-//! backdrop, a custom drawing `NSView` for scrim/selection/annotations/loupe,
-//! an `NSVisualEffectView` (`HUDWindow`) floating toolbar, and an inline native
-//! `NSTextField` for CJK IME text input.
+//! `CanJoinAllSpaces | FullScreenAuxiliary`, per-display static Retina `CGImage`
+//! `CALayer` backdrops, a custom drawing `NSView` for scrim/selection/annotations/loupe,
+//! passthrough `NSVisualEffectView` (`HUDWindow`) containers with crisp vector chrome
+//! for both the floating main toolbar and secondary style bar, and an inline native
+//! `NSTextField` with `NSTextFieldDelegate` for CJK IME text annotation input.
 
 #![cfg(target_os = "macos")]
 
 use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags, NSFocusRingType,
-    NSPanel, NSScreenSaverWindowLevel, NSTextField, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSControl, NSControlTextEditingDelegate, NSCursor, NSEvent,
+    NSEventModifierFlags, NSFocusRingType, NSFont, NSPanel, NSScreen, NSScreenSaverWindowLevel,
+    NSTextField, NSTextFieldDelegate, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGColor;
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
-use objc2_quartz_core::CALayer;
-use pinex_canvas::doc::{AnnotationOp, ColorRgba};
-use pinex_canvas::loupe::MagnifierSampler;
+use objc2_foundation::{
+    MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
+};
+use objc2_quartz_core::{CALayer, kCAFilterLinear, kCAFilterNearest, kCAGravityResize};
+use pinex_canvas::doc::AnnotationTool;
 use pinex_canvas::render::render_annotated;
-use pinex_capture::CaptureSession;
+use pinex_capture::{CaptureSession, VisualSnapIndex};
 use pinex_core::geometry::{PointI32, RectI32};
 use tracing::debug;
 
 use crate::events::{CaptureCommitAction, NativeUiCallback, NativeUiEvent};
-use crate::macos::rgba_buffer_to_cg_image;
+use crate::macos::overlay_hud::{
+    OverlayRuntimeState, draw_overlay_surface, draw_stylebar_chrome, draw_toolbar_chrome,
+    ns_color,
+};
+use crate::macos::{
+    cg_rect_to_appkit_rect, primary_display_height, rgba_buffer_to_cg_image, visible_work_areas,
+};
 use crate::state::{
     CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,
-    resize_handle_centers,
+    hit_test_resize_handle,
 };
 use crate::toolbar::{HudPalette, UiLocale, UiPlatform, UiTheme};
 
@@ -54,21 +65,265 @@ define_class!(
         fn can_become_main_window(&self) -> bool {
             true
         }
+
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame_rect_to_screen(
+            &self,
+            frame_rect: NSRect,
+            _screen: Option<&NSScreen>,
+        ) -> NSRect {
+            frame_rect
+        }
     }
 );
 
-struct OverlayViewIvars {
-    state: RefCell<OverlayRuntimeState>,
-    toolbar_view: Retained<NSVisualEffectView>,
-    text_field: Retained<NSTextField>,
-    backdrop_layer: Retained<CALayer>,
+// Vibrant HUD backdrop container that forwards all pointer hit-testing to `PinexOverlayCanvasView`.
+define_class!(
+    #[unsafe(super(NSVisualEffectView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PinexPassthroughEffectView"]
+    struct PinexPassthroughEffectView;
+
+    impl PinexPassthroughEffectView {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+    }
+);
+
+impl PinexPassthroughEffectView {
+    fn new(mtm: MainThreadMarker, radius: CGFloat) -> Retained<Self> {
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+        let view: Retained<Self> =
+            unsafe { msg_send![mtm.alloc::<Self>(), initWithFrame: frame] };
+        view.setMaterial(NSVisualEffectMaterial::HUDWindow);
+        view.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
+        view.setState(NSVisualEffectState::Active);
+        view.setWantsLayer(true);
+        if let Some(layer) = view.layer() {
+            layer.setCornerRadius(radius);
+            layer.setMasksToBounds(true);
+        }
+        view.setHidden(true);
+        view
+    }
 }
 
-struct OverlayRuntimeState {
-    controller: CaptureController,
-    session: Option<CaptureSession>,
-    palette: HudPalette,
-    callback: Option<NativeUiCallback>,
+struct HudChromeIvars {
+    state: Rc<RefCell<OverlayRuntimeState>>,
+}
+
+// Crisp vector toolbar chrome rendered on top of the main vibrant HUD container.
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = HudChromeIvars]
+    #[name = "PinexToolbarChromeView"]
+    struct PinexToolbarChromeView;
+
+    impl PinexToolbarChromeView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            autoreleasepool(|_| {
+                let state = self.ivars().state.borrow();
+                draw_toolbar_chrome(&state, self.bounds());
+            });
+        }
+    }
+);
+
+impl PinexToolbarChromeView {
+    fn new(mtm: MainThreadMarker, state: Rc<RefCell<OverlayRuntimeState>>) -> Retained<Self> {
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+        let this = mtm.alloc::<Self>().set_ivars(HudChromeIvars { state });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setWantsLayer(true);
+        view
+    }
+}
+
+// Crisp vector secondary style-bar chrome rendered on top of the style HUD container.
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = HudChromeIvars]
+    #[name = "PinexStyleBarChromeView"]
+    struct PinexStyleBarChromeView;
+
+    impl PinexStyleBarChromeView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            autoreleasepool(|_| {
+                let state = self.ivars().state.borrow();
+                draw_stylebar_chrome(&state, self.bounds());
+            });
+        }
+    }
+);
+
+impl PinexStyleBarChromeView {
+    fn new(mtm: MainThreadMarker, state: Rc<RefCell<OverlayRuntimeState>>) -> Retained<Self> {
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+        let this = mtm.alloc::<Self>().set_ivars(HudChromeIvars { state });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setWantsLayer(true);
+        view
+    }
+}
+
+struct AxQueryReq {
+    generation: u64,
+    owner_pid: i32,
+    pt: PointI32,
+    bounds: RectI32,
+    app_name: String,
+    z_order: i32,
+}
+
+struct AxQueryResp {
+    generation: u64,
+    owner_pid: i32,
+    elements: Vec<pinex_capture::SnapCandidate>,
+}
+
+struct AxMailbox {
+    pending: Option<AxQueryReq>,
+    latest_result: Option<AxQueryResp>,
+    shutdown: bool,
+}
+
+/// Non-blocking 1-slot latest-wins background Accessibility hit-test worker.
+/// Ensures AppKit main-thread `mouseMoved:` and 120Hz morph animations never block on AX IPC.
+struct AsyncAxWorker {
+    shared: Arc<(Mutex<AxMailbox>, Condvar)>,
+}
+
+impl AsyncAxWorker {
+    fn spawn(prewarm_pids: Vec<i32>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(AxMailbox {
+                pending: None,
+                latest_result: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let _ = thread::Builder::new()
+            .name("pinex-ax-snap".to_string())
+            .spawn(move || {
+                // Prewarm Chromium/Electron AX trees off the main thread immediately on open.
+                for pid in prewarm_pids.into_iter().take(2) {
+                    pinex_capture::macos::prewarm_ax_pid(pid);
+                }
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let req = {
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        while !guard.shutdown && guard.pending.is_none() {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.shutdown {
+                            break;
+                        }
+                        guard.pending.take()
+                    };
+                    let Some(req) = req else {
+                        continue;
+                    };
+                    let rects = pinex_capture::macos::hit_test_ax_hierarchy(
+                        req.owner_pid,
+                        req.pt,
+                        req.bounds,
+                    );
+                    let elements = rects
+                        .into_iter()
+                        .map(|(bounds, title)| pinex_capture::SnapCandidate {
+                            bounds,
+                            title,
+                            app_name: req.app_name.clone(),
+                            z_order: req.z_order,
+                            is_element: true,
+                            owner_pid: req.owner_pid,
+                        })
+                        .collect();
+                    if let Ok(mut guard) = lock.lock() {
+                        if guard.shutdown {
+                            break;
+                        }
+                        guard.latest_result = Some(AxQueryResp {
+                            generation: req.generation,
+                            owner_pid: req.owner_pid,
+                            elements,
+                        });
+                    }
+                }
+            });
+        Self { shared }
+    }
+
+    fn submit(&self, req: AxQueryReq) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock()
+            && !guard.shutdown
+        {
+            guard.pending = Some(req);
+            cvar.notify_one();
+        }
+    }
+
+    fn take_latest(&self) -> Option<AxQueryResp> {
+        let (lock, _) = &*self.shared;
+        lock.lock().ok().and_then(|mut g| g.latest_result.take())
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            guard.pending = None;
+            guard.latest_result = None;
+            cvar.notify_all();
+        }
+    }
+}
+
+struct OverlayViewIvars {
+    state: Rc<RefCell<OverlayRuntimeState>>,
+    toolbar_backdrop: Retained<PinexPassthroughEffectView>,
+    toolbar_chrome: Retained<PinexToolbarChromeView>,
+    stylebar_backdrop: Retained<PinexPassthroughEffectView>,
+    stylebar_chrome: Retained<PinexStyleBarChromeView>,
+    text_field: Retained<NSTextField>,
+    backdrop_layers: Vec<Retained<CALayer>>,
+    anim_timer: RefCell<Option<Retained<NSTimer>>>,
+    ax_worker: RefCell<Option<AsyncAxWorker>>,
 }
 
 define_class!(
@@ -77,6 +332,30 @@ define_class!(
     #[ivars = OverlayViewIvars]
     #[name = "PinexOverlayCanvasView"]
     struct PinexOverlayCanvasView;
+
+    unsafe impl NSObjectProtocol for PinexOverlayCanvasView {}
+
+    unsafe impl NSControlTextEditingDelegate for PinexOverlayCanvasView {
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        unsafe fn control_text_view_do_command_by_selector(
+            &self,
+            _control: &NSControl,
+            _text_view: &NSTextView,
+            command_selector: Sel,
+        ) -> bool {
+            if command_selector == sel!(insertNewline:) {
+                self.apply_outcome(ControllerOutcome::CommitTextInput);
+                true
+            } else if command_selector == sel!(cancelOperation:) {
+                self.apply_outcome(ControllerOutcome::CancelTextInput);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for PinexOverlayCanvasView {}
 
     impl PinexOverlayCanvasView {
         #[unsafe(method(isFlipped))]
@@ -89,6 +368,11 @@ define_class!(
             true
         }
 
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
             autoreleasepool(|_| {
@@ -97,15 +381,154 @@ define_class!(
             });
         }
 
+        #[unsafe(method(onSnapAnimTick:))]
+        fn on_snap_anim_tick(&self, _timer: &NSTimer) {
+            autoreleasepool(|_| {
+                let mut should_stop = false;
+                let mut needs_redraw = false;
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+
+                    // Drain any completed non-blocking background AX result and fuse with visual snap.
+                    let ax_resp = self
+                        .ivars()
+                        .ax_worker
+                        .borrow()
+                        .as_ref()
+                        .and_then(AsyncAxWorker::take_latest);
+                    if let Some(resp) = ax_resp {
+                        state.applied_ax_gen = state.applied_ax_gen.max(resp.generation);
+                        if *state.controller.phase() == CapturePhase::HoverSnap
+                            && resp.owner_pid == state.last_ax_owner_pid
+                        {
+                            state.last_ax_elements = resp.elements;
+                            let pt = state.controller.cursor_pos();
+                            if fuse_and_apply_dynamic_elements(&mut state, pt) {
+                                needs_redraw = true;
+                            }
+                        }
+                    }
+
+                    let ax_in_flight = state.applied_ax_gen < state.submitted_ax_gen;
+
+                    if *state.controller.phase() != CapturePhase::HoverSnap {
+                        state.animated_snap_rect = None;
+                        state.last_anim_tick = None;
+                        should_stop = true;
+                    } else if let Some(snap) = state.controller.hover_snap().cloned() {
+                        let target = [
+                            f64::from(snap.bounds.x),
+                            f64::from(snap.bounds.y),
+                            f64::from(snap.bounds.width),
+                            f64::from(snap.bounds.height),
+                        ];
+                        let now = std::time::Instant::now();
+                        let dt = state
+                            .last_anim_tick
+                            .map(|prev| now.duration_since(prev).as_secs_f64().clamp(0.001, 0.05))
+                            .unwrap_or(0.008);
+                        state.last_anim_tick = Some(now);
+                        let alpha = 1.0 - (-dt * 32.0).exp();
+                        let cur = state.animated_snap_rect.unwrap_or(target);
+                        let next = [
+                            cur[0] + (target[0] - cur[0]) * alpha,
+                            cur[1] + (target[1] - cur[1]) * alpha,
+                            cur[2] + (target[2] - cur[2]) * alpha,
+                            cur[3] + (target[3] - cur[3]) * alpha,
+                        ];
+                        let max_diff = (next[0] - target[0])
+                            .abs()
+                            .max((next[1] - target[1]).abs())
+                            .max((next[2] - target[2]).abs())
+                            .max((next[3] - target[3]).abs());
+                        if max_diff < 0.6 {
+                            if state.animated_snap_rect != Some(target) {
+                                state.animated_snap_rect = Some(target);
+                                needs_redraw = true;
+                            }
+                            state.last_anim_tick = None;
+                            if !ax_in_flight {
+                                should_stop = true;
+                            }
+                        } else {
+                            state.animated_snap_rect = Some(next);
+                            needs_redraw = true;
+                        }
+                    } else {
+                        state.animated_snap_rect = None;
+                        state.last_anim_tick = None;
+                        if !ax_in_flight {
+                            should_stop = true;
+                        }
+                    }
+                }
+                if should_stop {
+                    self.stop_snap_anim_timer();
+                }
+                if needs_redraw {
+                    self.setNeedsDisplay(true);
+                }
+            });
+        }
+
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             autoreleasepool(|_| {
                 let pt = self.event_virtual_point(event);
-                let outcome = {
+                let (mut outcome, hover_changed, ax_req) = {
                     let mut state = self.ivars().state.borrow_mut();
-                    update_hovered_hex_color(&mut state, pt);
-                    state.controller.on_mouse_move(pt)
+                    if matches!(
+                        state.controller.phase(),
+                        CapturePhase::HoverSnap | CapturePhase::DragSelecting
+                    ) {
+                        update_hovered_hex_color(&mut state, pt);
+                    }
+                    let outcome = state.controller.on_mouse_move(pt);
+                    let (snap_updated, ax_req) =
+                        if *state.controller.phase() == CapturePhase::HoverSnap {
+                            refresh_visual_and_queue_ax(&mut state, pt)
+                        } else {
+                            (false, None)
+                        };
+                    let hover_changed = update_toolbar_hover(&mut state, pt);
+                    let merged = if snap_updated && matches!(outcome, ControllerOutcome::None) {
+                        ControllerOutcome::NeedsRedraw
+                    } else {
+                        outcome
+                    };
+                    (merged, hover_changed, ax_req)
                 };
+                if let Some(req) = ax_req
+                    && let Some(worker) = self.ivars().ax_worker.borrow().as_ref()
+                {
+                    worker.submit(req);
+                }
+                if hover_changed && matches!(outcome, ControllerOutcome::None) {
+                    outcome = ControllerOutcome::NeedsRedraw;
+                }
+                self.update_cursor_for_point(pt);
+                if hover_changed {
+                    self.ivars().toolbar_chrome.setNeedsDisplay(true);
+                    self.ivars().stylebar_chrome.setNeedsDisplay(true);
+                }
+                self.apply_outcome(outcome);
+            });
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            autoreleasepool(|_| {
+                let delta = event.scrollingDeltaY();
+                if delta.abs() < 0.25 {
+                    return;
+                }
+                let step = if delta > 0.0 { -1 } else { 1 };
+                let outcome = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .controller
+                    .cycle_snap_level(step);
                 self.apply_outcome(outcome);
             });
         }
@@ -115,12 +538,25 @@ define_class!(
             autoreleasepool(|_| {
                 let pt = self.event_virtual_point(event);
                 let mods = event_modifiers(event);
-                let outcome = self
-                    .ivars()
-                    .state
-                    .borrow_mut()
-                    .controller
-                    .on_mouse_down(pt, MouseButton::Left, mods);
+
+                // Double-click inside selection in Select mode immediately copies (PixPin UX).
+                if event.clickCount() == 2 && self.should_double_click_copy(pt) {
+                    let outcome = self
+                        .ivars()
+                        .state
+                        .borrow_mut()
+                        .controller
+                        .on_key_down(KeyCode::Enter, Modifiers::default());
+                    self.apply_outcome(outcome);
+                    return;
+                }
+
+                let outcome = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let outcome = state.controller.on_mouse_down(pt, MouseButton::Left, mods);
+                    let _ = update_toolbar_hover(&mut state, pt);
+                    outcome
+                };
                 self.apply_outcome(outcome);
             });
         }
@@ -131,7 +567,12 @@ define_class!(
                 let pt = self.event_virtual_point(event);
                 let outcome = {
                     let mut state = self.ivars().state.borrow_mut();
-                    update_hovered_hex_color(&mut state, pt);
+                    if matches!(
+                        state.controller.phase(),
+                        CapturePhase::HoverSnap | CapturePhase::DragSelecting
+                    ) {
+                        update_hovered_hex_color(&mut state, pt);
+                    }
                     state.controller.on_mouse_move(pt)
                 };
                 self.apply_outcome(outcome);
@@ -142,12 +583,13 @@ define_class!(
         fn mouse_up(&self, event: &NSEvent) {
             autoreleasepool(|_| {
                 let pt = self.event_virtual_point(event);
-                let outcome = self
-                    .ivars()
-                    .state
-                    .borrow_mut()
-                    .controller
-                    .on_mouse_up(pt, MouseButton::Left);
+                let outcome = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let outcome = state.controller.on_mouse_up(pt, MouseButton::Left);
+                    let _ = update_toolbar_hover(&mut state, pt);
+                    outcome
+                };
+                self.update_cursor_for_point(pt);
                 self.apply_outcome(outcome);
             });
         }
@@ -157,12 +599,13 @@ define_class!(
             autoreleasepool(|_| {
                 let pt = self.event_virtual_point(event);
                 let mods = event_modifiers(event);
-                let outcome = self
-                    .ivars()
-                    .state
-                    .borrow_mut()
-                    .controller
-                    .on_mouse_down(pt, MouseButton::Right, mods);
+                let outcome = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.hovered_action = None;
+                    state.hovered_style_index = None;
+                    state.controller.on_mouse_down(pt, MouseButton::Right, mods)
+                };
+                self.update_cursor_for_point(pt);
                 self.apply_outcome(outcome);
             });
         }
@@ -182,6 +625,20 @@ define_class!(
                 }
             });
         }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            autoreleasepool(|_| {
+                let alt_held = event.modifierFlags().contains(NSEventModifierFlags::Option);
+                let outcome = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .controller
+                    .set_window_only_snap(alt_held);
+                self.apply_outcome(outcome);
+            });
+        }
     }
 );
 
@@ -190,44 +647,116 @@ impl PinexOverlayCanvasView {
         mtm: MainThreadMarker,
         frame: NSRect,
         runtime: OverlayRuntimeState,
-        backdrop_layer: Retained<CALayer>,
+        backdrop_layers: Vec<Retained<CALayer>>,
+        ax_worker: Option<AsyncAxWorker>,
     ) -> Retained<Self> {
-        let toolbar_view = NSVisualEffectView::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
-        );
-        toolbar_view.setMaterial(NSVisualEffectMaterial::HUDWindow);
-        toolbar_view.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
-        toolbar_view.setState(NSVisualEffectState::Active);
-        toolbar_view.setWantsLayer(true);
-        if let Some(layer) = toolbar_view.layer() {
-            layer.setCornerRadius(CGFloat::from(runtime.palette.container_radius));
-            layer.setMasksToBounds(true);
-        }
-        toolbar_view.setHidden(true);
+        let radius = CGFloat::from(runtime.palette.container_radius.min(8));
+        let shared_state = Rc::new(RefCell::new(runtime));
+
+        let toolbar_backdrop = PinexPassthroughEffectView::new(mtm, radius);
+        let toolbar_chrome = PinexToolbarChromeView::new(mtm, Rc::clone(&shared_state));
+        toolbar_backdrop.addSubview(&toolbar_chrome);
+
+        let stylebar_backdrop = PinexPassthroughEffectView::new(mtm, radius);
+        let stylebar_chrome = PinexStyleBarChromeView::new(mtm, Rc::clone(&shared_state));
+        stylebar_backdrop.addSubview(&stylebar_chrome);
 
         let text_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(220.0, 28.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(240.0, 30.0)),
         );
         text_field.setEditable(true);
         text_field.setSelectable(true);
         text_field.setBezeled(false);
         text_field.setDrawsBackground(true);
+        text_field.setBackgroundColor(Some(&NSColor::colorWithRed_green_blue_alpha(
+            0.08, 0.09, 0.11, 0.78,
+        )));
         text_field.setFocusRingType(NSFocusRingType::None);
+        text_field.setWantsLayer(true);
+        if let Some(layer) = text_field.layer() {
+            layer.setCornerRadius(4.0);
+            layer.setMasksToBounds(true);
+        }
         text_field.setHidden(true);
 
         let this = mtm.alloc::<Self>().set_ivars(OverlayViewIvars {
-            state: RefCell::new(runtime),
-            toolbar_view: toolbar_view.clone(),
+            state: shared_state,
+            toolbar_backdrop: toolbar_backdrop.clone(),
+            toolbar_chrome,
+            stylebar_backdrop: stylebar_backdrop.clone(),
+            stylebar_chrome,
             text_field: text_field.clone(),
-            backdrop_layer,
+            backdrop_layers,
+            anim_timer: RefCell::new(None),
+            ax_worker: RefCell::new(ax_worker),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
-        view.addSubview(&toolbar_view);
+
+        // Install a full-view tracking area so mouseMoved fires reliably across the entire overlay.
+        let tracking_opts = NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect;
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                mtm.alloc(),
+                view.bounds(),
+                tracking_opts,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&tracking);
+
+        let delegate_proto: &ProtocolObject<dyn NSTextFieldDelegate> =
+            ProtocolObject::from_ref(&*view);
+        unsafe {
+            text_field.setDelegate(Some(delegate_proto));
+        }
+
+        view.addSubview(&toolbar_backdrop);
+        view.addSubview(&stylebar_backdrop);
         view.addSubview(&text_field);
         view
+    }
+
+    fn sync_backing_scales(&self, scale: f64) {
+        for layer in [
+            self.layer(),
+            self.ivars().toolbar_backdrop.layer(),
+            self.ivars().toolbar_chrome.layer(),
+            self.ivars().stylebar_backdrop.layer(),
+            self.ivars().stylebar_chrome.layer(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            layer.setContentsScale(scale);
+        }
+    }
+
+    fn should_double_click_copy(&self, pt: PointI32) -> bool {
+        let state = self.ivars().state.borrow();
+        if *state.controller.phase() != CapturePhase::Annotating
+            || state.controller.active_tool() != AnnotationTool::Select
+        {
+            return false;
+        }
+        if state
+            .controller
+            .toolbar_layout()
+            .is_some_and(|l| l.contains_point(pt))
+        {
+            return false;
+        }
+        let Some(sel) = state.controller.selection() else {
+            return false;
+        };
+        if hit_test_resize_handle(sel, pt).is_some() {
+            return false;
+        }
+        pt.x >= sel.x && pt.y >= sel.y && pt.x < sel.right() && pt.y < sel.bottom()
     }
 
     fn event_virtual_point(&self, event: &NSEvent) -> PointI32 {
@@ -240,18 +769,158 @@ impl PinexOverlayCanvasView {
         )
     }
 
-    fn sync_toolbar_frame(&self) {
+    fn update_cursor_for_point(&self, pt: PointI32) {
+        let state = self.ivars().state.borrow();
+        match state.controller.phase() {
+            CapturePhase::HoverSnap | CapturePhase::DragSelecting => {
+                NSCursor::crosshairCursor().set();
+            }
+            CapturePhase::Annotating => {
+                if let Some(layout) = state.controller.toolbar_layout()
+                    && layout.contains_point(pt)
+                {
+                    if layout.hit_test(pt).is_some() || layout.hit_test_style(pt).is_some() {
+                        NSCursor::pointingHandCursor().set();
+                    } else {
+                        NSCursor::arrowCursor().set();
+                    }
+                    return;
+                }
+                if let Some(sel) = state.controller.selection() {
+                    if hit_test_resize_handle(sel, pt).is_some() {
+                        NSCursor::crosshairCursor().set();
+                        return;
+                    }
+                    let inside =
+                        pt.x >= sel.x && pt.y >= sel.y && pt.x < sel.right() && pt.y < sel.bottom();
+                    if inside {
+                        match state.controller.active_tool() {
+                            AnnotationTool::Select => NSCursor::openHandCursor().set(),
+                            AnnotationTool::Text => NSCursor::IBeamCursor().set(),
+                            _ => NSCursor::crosshairCursor().set(),
+                        }
+                        return;
+                    }
+                }
+                NSCursor::arrowCursor().set();
+            }
+            _ => {
+                NSCursor::arrowCursor().set();
+            }
+        }
+    }
+
+    fn sync_toolbar_frames(&self) {
         let state = self.ivars().state.borrow();
         let vb = state.controller.virtual_bounds();
         if let Some(layout) = state.controller.toolbar_layout() {
-            let rect = NSRect::new(
-                NSPoint::new(f64::from(layout.main_bar.x - vb.x), f64::from(layout.main_bar.y - vb.y)),
-                NSSize::new(f64::from(layout.main_bar.width), f64::from(layout.main_bar.height)),
+            let main_rect = NSRect::new(
+                NSPoint::new(
+                    f64::from(layout.main_bar.x - vb.x),
+                    f64::from(layout.main_bar.y - vb.y),
+                ),
+                NSSize::new(
+                    f64::from(layout.main_bar.width),
+                    f64::from(layout.main_bar.height),
+                ),
             );
-            self.ivars().toolbar_view.setFrame(rect);
-            self.ivars().toolbar_view.setHidden(false);
+            let main_local = NSRect::new(NSPoint::new(0.0, 0.0), main_rect.size);
+            self.ivars().toolbar_backdrop.setFrame(main_rect);
+            self.ivars().toolbar_chrome.setFrame(main_local);
+            self.ivars().toolbar_backdrop.setHidden(false);
+            self.ivars().toolbar_chrome.setNeedsDisplay(true);
+
+            if let Some(style_bar) = layout.style_bar {
+                let style_rect = NSRect::new(
+                    NSPoint::new(
+                        f64::from(style_bar.x - vb.x),
+                        f64::from(style_bar.y - vb.y),
+                    ),
+                    NSSize::new(f64::from(style_bar.width), f64::from(style_bar.height)),
+                );
+                let style_local = NSRect::new(NSPoint::new(0.0, 0.0), style_rect.size);
+                self.ivars().stylebar_backdrop.setFrame(style_rect);
+                self.ivars().stylebar_chrome.setFrame(style_local);
+                self.ivars().stylebar_backdrop.setHidden(false);
+                self.ivars().stylebar_chrome.setNeedsDisplay(true);
+            } else {
+                self.ivars().stylebar_backdrop.setHidden(true);
+            }
         } else {
-            self.ivars().toolbar_view.setHidden(true);
+            self.ivars().toolbar_backdrop.setHidden(true);
+            self.ivars().stylebar_backdrop.setHidden(true);
+        }
+    }
+
+    fn stop_snap_anim_timer(&self) {
+        if let Some(timer) = self.ivars().anim_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+    }
+
+    fn sync_snap_animation(&self) {
+        let should_run = {
+            let mut state = self.ivars().state.borrow_mut();
+            let ax_in_flight = state.applied_ax_gen < state.submitted_ax_gen;
+            if *state.controller.phase() != CapturePhase::HoverSnap {
+                state.animated_snap_rect = None;
+                state.last_anim_tick = None;
+                false
+            } else if let Some(snap) = state.controller.hover_snap().cloned() {
+                let target = [
+                    f64::from(snap.bounds.x),
+                    f64::from(snap.bounds.y),
+                    f64::from(snap.bounds.width),
+                    f64::from(snap.bounds.height),
+                ];
+                match state.animated_snap_rect {
+                    None => {
+                        state.animated_snap_rect = Some(target);
+                        state.last_anim_tick = None;
+                        ax_in_flight
+                    }
+                    Some(cur) => {
+                        let max_diff = (cur[0] - target[0])
+                            .abs()
+                            .max((cur[1] - target[1]).abs())
+                            .max((cur[2] - target[2]).abs())
+                            .max((cur[3] - target[3]).abs());
+                        if max_diff >= 0.6 {
+                            if state.last_anim_tick.is_none() {
+                                state.last_anim_tick = Some(std::time::Instant::now());
+                            }
+                            true
+                        } else {
+                            state.animated_snap_rect = Some(target);
+                            state.last_anim_tick = None;
+                            ax_in_flight
+                        }
+                    }
+                }
+            } else {
+                state.animated_snap_rect = None;
+                state.last_anim_tick = None;
+                ax_in_flight
+            }
+        };
+
+        if should_run {
+            let mut slot = self.ivars().anim_timer.borrow_mut();
+            if slot.is_none() {
+                let target_obj: &AnyObject = self.as_ref();
+                let timer = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                        0.008,
+                        target_obj,
+                        sel!(onSnapAnimTick:),
+                        None,
+                        true,
+                    )
+                };
+                *slot = Some(timer);
+            }
+        } else {
+            self.stop_snap_anim_timer();
         }
     }
 
@@ -259,16 +928,27 @@ impl PinexOverlayCanvasView {
         match outcome {
             ControllerOutcome::None => {}
             ControllerOutcome::NeedsRedraw => {
-                self.sync_toolbar_frame();
+                self.sync_snap_animation();
+                self.sync_toolbar_frames();
                 self.setNeedsDisplay(true);
             }
             ControllerOutcome::BeginTextInput { anchor } => {
-                let vb = self.ivars().state.borrow().controller.virtual_bounds();
+                let (vb, font_size, text_color) = {
+                    let state = self.ivars().state.borrow();
+                    let style = state.controller.tool_style();
+                    (
+                        state.controller.virtual_bounds(),
+                        f64::from(style.font_size).clamp(12.0, 48.0),
+                        ns_color(style.color),
+                    )
+                };
                 let rect = NSRect::new(
                     NSPoint::new(f64::from(anchor.x - vb.x), f64::from(anchor.y - vb.y)),
-                    NSSize::new(240.0, 28.0),
+                    NSSize::new(240.0, (font_size + 12.0).max(28.0)),
                 );
                 let tf = &self.ivars().text_field;
+                tf.setFont(Some(&NSFont::systemFontOfSize(font_size)));
+                tf.setTextColor(Some(&text_color));
                 tf.setStringValue(&NSString::from_str(""));
                 tf.setFrame(rect);
                 tf.setHidden(false);
@@ -288,6 +968,7 @@ impl PinexOverlayCanvasView {
                     .borrow_mut()
                     .controller
                     .commit_text_edit(entered);
+                self.sync_toolbar_frames();
                 self.setNeedsDisplay(true);
             }
             ControllerOutcome::CancelTextInput => {
@@ -309,10 +990,16 @@ impl PinexOverlayCanvasView {
                 }
             }
             ControllerOutcome::Committed(action) => {
-                self.emit_committed(action);
+                // Prepare payload while buffers are still alive, then immediately hide & release
+                // the overlay BEFORE invoking callback so scroll/record never capture the overlay.
+                let pending_event = self.prepare_committed_event(action);
+                let cb = self.ivars().state.borrow().callback.clone();
                 self.release_buffers();
                 if let Some(win) = self.window() {
                     win.orderOut(None);
+                }
+                if let (Some(callback), Some(ev)) = (cb, pending_event) {
+                    callback(ev);
                 }
             }
             ControllerOutcome::Cancelled => {
@@ -328,35 +1015,22 @@ impl PinexOverlayCanvasView {
         }
     }
 
-    fn emit_committed(&self, action: CaptureCommitAction) {
+    fn prepare_committed_event(&self, action: CaptureCommitAction) -> Option<NativeUiEvent> {
         let state = self.ivars().state.borrow();
-        let Some(callback) = &state.callback else {
-            return;
-        };
-        let Some(region) = state.controller.selection() else {
-            return;
-        };
+        let region = state.controller.selection()?;
         match action {
             CaptureCommitAction::ScrollCapture => {
-                callback(NativeUiEvent::ScrollCaptureRequested { region });
-                return;
+                return Some(NativeUiEvent::ScrollCaptureRequested { region });
             }
             CaptureCommitAction::Record => {
-                callback(NativeUiEvent::RecordRequested { region });
-                return;
+                return Some(NativeUiEvent::RecordRequested { region });
             }
             _ => {}
         }
 
-        let Some(session) = state.session.as_ref() else {
-            return;
-        };
-        let Ok(cropped) = session.crop_virtual_rect(&region) else {
-            return;
-        };
-        let scale = session
-            .primary_frame()
-            .map_or(1.0_f32, |f| f.effective_scale_x() as f32);
+        let session = state.session.as_ref()?;
+        let cropped = session.crop_virtual_rect(&region).ok()?;
+        let scale = session.effective_scale_for_rect(&region) as f32;
         let baked = if state.controller.doc().is_empty() {
             cropped
         } else {
@@ -364,24 +1038,42 @@ impl PinexOverlayCanvasView {
         };
 
         if matches!(action, CaptureCommitAction::Ocr) {
-            callback(NativeUiEvent::OcrRequested {
+            Some(NativeUiEvent::OcrRequested {
                 region,
                 image: baked,
-            });
+            })
         } else {
-            callback(NativeUiEvent::CaptureCommitted {
+            Some(NativeUiEvent::CaptureCommitted {
                 action,
                 region,
                 image: baked,
-            });
+            })
         }
     }
 
     fn release_buffers(&self) {
-        unsafe {
-            self.ivars().backdrop_layer.setContents(None);
+        self.stop_snap_anim_timer();
+        if let Some(worker) = self.ivars().ax_worker.borrow_mut().take() {
+            worker.shutdown();
         }
-        self.ivars().state.borrow_mut().session = None;
+        NSCursor::arrowCursor().set();
+        self.ivars().toolbar_backdrop.setHidden(true);
+        self.ivars().stylebar_backdrop.setHidden(true);
+        self.ivars().text_field.setHidden(true);
+        unsafe {
+            self.ivars().text_field.setDelegate(None);
+        }
+        for layer in &self.ivars().backdrop_layers {
+            unsafe {
+                layer.setContents(None);
+            }
+        }
+        let mut state = self.ivars().state.borrow_mut();
+        state.session = None;
+        state.visual_snap = None;
+        state.last_ax_elements.clear();
+        state.animated_snap_rect = None;
+        state.last_anim_tick = None;
     }
 }
 
@@ -402,28 +1094,56 @@ impl PinexOverlayPanel {
         locale: UiLocale,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
+        Self::open_with_mode(
+            mtm,
+            session,
+            window_snap,
+            element_snap,
+            theme,
+            locale,
+            false,
+            callback,
+        )
+    }
+
+    /// Creates and presents a capture overlay panel, optionally in `scroll_pick_mode`
+    /// where selecting any window or region immediately starts scrolling capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_mode(
+        mtm: MainThreadMarker,
+        session: CaptureSession,
+        window_snap: bool,
+        element_snap: bool,
+        theme: UiTheme,
+        locale: UiLocale,
+        scroll_pick_mode: bool,
+        callback: Option<NativeUiCallback>,
+    ) -> Result<Self, String> {
         autoreleasepool(|_| {
             let bounds = session.virtual_bounds();
             if bounds.width <= 0 || bounds.height <= 0 {
                 return Err("capture session has empty virtual bounds".to_string());
             }
 
-            let content_rect = NSRect::new(
-                NSPoint::new(f64::from(bounds.x), f64::from(bounds.y)),
-                NSSize::new(f64::from(bounds.width), f64::from(bounds.height)),
+            let primary_h = session.primary_frame().map_or_else(
+                || primary_display_height(mtm),
+                |f| f64::from(f.display.bounds.height),
             );
+            let content_rect = cg_rect_to_appkit_rect(bounds, primary_h);
 
             let panel: Retained<PinexOverlayKeyPanel> = unsafe {
                 msg_send![
                     mtm.alloc::<PinexOverlayKeyPanel>(),
                     initWithContentRect: content_rect,
-                    styleMask: NSWindowStyleMask::Borderless,
+                    styleMask: NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
                     backing: NSBackingStoreType::Buffered,
                     defer: false
                 ]
             };
 
             panel.setLevel(NSScreenSaverWindowLevel);
+            panel.setFloatingPanel(true);
+            panel.setBecomesKeyOnlyIfNeeded(false);
             panel.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
                     | NSWindowCollectionBehavior::FullScreenAuxiliary,
@@ -433,34 +1153,104 @@ impl PinexOverlayPanel {
             panel.setBackgroundColor(Some(&NSColor::clearColor()));
             panel.setAcceptsMouseMovedEvents(true);
             panel.setHidesOnDeactivate(false);
+            panel.setFrame_display(content_rect, false);
 
-            // Build static frozen CGImage CALayer backdrop so redraws never re-upload 4K buffers.
-            let backdrop_layer = CALayer::new();
-            backdrop_layer.setFrame(CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(f64::from(bounds.width), f64::from(bounds.height)),
-            ));
-            if let Some(frame) = session.primary_frame() {
-                backdrop_layer.setContentsScale(frame.effective_scale_x());
-                if let Some(cg_img) = rgba_buffer_to_cg_image(&frame.buffer) {
-                    let obj: &AnyObject =
-                        unsafe { &*(objc2_core_foundation::CFRetained::as_ptr(&cg_img).as_ptr().cast::<AnyObject>()) };
+            let panel_scale = panel.backingScaleFactor().max(1.0);
+
+            // Build one static frozen CGImage CALayer per captured display so each monitor
+            // presents pixel-for-pixel at its native Retina scale without stretching or re-upload.
+            let mut backdrop_layers = Vec::with_capacity(session.frames().len());
+            for frame in session.frames() {
+                let rel_x = f64::from(frame.display.bounds.x - bounds.x);
+                let rel_y_top = f64::from(frame.display.bounds.y - bounds.y);
+                let frame_w = f64::from(frame.display.bounds.width.max(1));
+                let frame_h = f64::from(frame.display.bounds.height.max(1));
+                let rel_y_bottom = f64::from(bounds.height) - (rel_y_top + frame_h);
+
+                let layer = CALayer::new();
+                layer.setFrame(CGRect::new(
+                    CGPoint::new(rel_x, rel_y_bottom),
+                    CGSize::new(frame_w, frame_h),
+                ));
+                layer.setContentsScale(frame.effective_scale_x().max(1.0));
+                layer.setContentsGravity(unsafe { kCAGravityResize });
+                layer.setMinificationFilter(unsafe { kCAFilterLinear });
+                layer.setMagnificationFilter(unsafe { kCAFilterNearest });
+                layer.setOpaque(true);
+                if let Some(cg_img) = rgba_buffer_to_cg_image(&frame.buffer, false) {
+                    let obj: &AnyObject = unsafe {
+                        &*(objc2_core_foundation::CFRetained::as_ptr(&cg_img)
+                            .as_ptr()
+                            .cast::<AnyObject>())
+                    };
                     unsafe {
-                        backdrop_layer.setContents(Some(obj));
+                        layer.setContents(Some(obj));
                     }
                 }
+                backdrop_layers.push(layer);
             }
 
+            let visual_snap = if element_snap {
+                Some(VisualSnapIndex::from_session(&session))
+            } else {
+                None
+            };
             let mut controller = CaptureController::new(bounds);
             let candidates = session.snap_candidates().to_vec();
+            let prewarm_pids: Vec<i32> = candidates
+                .iter()
+                .filter(|c| !c.is_element && c.owner_pid > 0)
+                .map(|c| c.owner_pid)
+                .take(2)
+                .collect();
+            controller.set_safe_work_areas(visible_work_areas(mtm));
             controller.begin_session(bounds, candidates, window_snap, element_snap, locale);
+            controller.set_scroll_pick_mode(scroll_pick_mode);
 
-            let runtime = OverlayRuntimeState {
+            let ax_worker = if window_snap && element_snap {
+                Some(AsyncAxWorker::spawn(prewarm_pids))
+            } else {
+                None
+            };
+
+            let mut runtime = OverlayRuntimeState {
                 controller,
                 session: Some(session),
+                visual_snap,
                 palette: HudPalette::for_platform(UiPlatform::MacOs, theme),
                 callback,
+                hovered_action: None,
+                hovered_style_index: None,
+                last_ax_owner_pid: 0,
+                last_ax_elements: Vec::new(),
+                submitted_ax_gen: 0,
+                applied_ax_gen: 0,
+                animated_snap_rect: None,
+                last_anim_tick: None,
             };
+
+            // Seed initial cursor position from live AppKit pointer so window snapping,
+            // visual strip/card detection, async deep AX hit-testing, and the magnifier loupe
+            // immediately illuminate the target under the cursor without blocking the main thread.
+            let mouse_appkit = NSEvent::mouseLocation();
+            let initial_pt = PointI32::new(
+                mouse_appkit.x.round() as i32,
+                (primary_h - mouse_appkit.y).round() as i32,
+            );
+            update_hovered_hex_color(&mut runtime, initial_pt);
+            let _ = runtime.controller.on_mouse_move(initial_pt);
+            let (_, initial_ax_req) = refresh_visual_and_queue_ax(&mut runtime, initial_pt);
+            if let (Some(worker), Some(req)) = (&ax_worker, initial_ax_req) {
+                worker.submit(req);
+            }
+            if let Some(snap) = runtime.controller.hover_snap() {
+                runtime.animated_snap_rect = Some([
+                    f64::from(snap.bounds.x),
+                    f64::from(snap.bounds.y),
+                    f64::from(snap.bounds.width),
+                    f64::from(snap.bounds.height),
+                ]);
+            }
 
             let view_rect = NSRect::new(
                 NSPoint::new(0.0, 0.0),
@@ -469,19 +1259,30 @@ impl PinexOverlayPanel {
             let root_view = NSView::initWithFrame(mtm.alloc(), view_rect);
             root_view.setWantsLayer(true);
             if let Some(root_layer) = root_view.layer() {
-                root_layer.addSublayer(&backdrop_layer);
+                root_layer.setContentsScale(panel_scale);
+                for layer in &backdrop_layers {
+                    root_layer.addSublayer(layer);
+                }
             }
 
-            let canvas_view =
-                PinexOverlayCanvasView::new(mtm, view_rect, runtime, backdrop_layer);
+            let canvas_view = PinexOverlayCanvasView::new(
+                mtm,
+                view_rect,
+                runtime,
+                backdrop_layers,
+                ax_worker,
+            );
             root_view.addSubview(&canvas_view);
 
             panel.setContentView(Some(&root_view));
+            canvas_view.sync_backing_scales(panel_scale);
+            canvas_view.sync_snap_animation();
             let _ = panel.makeFirstResponder(Some(&canvas_view));
             panel.makeKeyAndOrderFront(None);
             panel.orderFrontRegardless();
+            NSCursor::crosshairCursor().set();
 
-            debug!(?bounds, "opened macOS PinexOverlayPanel");
+            debug!(?bounds, panel_scale, ?initial_pt, "opened macOS PinexOverlayPanel");
             Ok(Self { panel, canvas_view })
         })
     }
@@ -507,209 +1308,37 @@ impl Drop for PinexOverlayPanel {
     }
 }
 
-fn ns_color(c: ColorRgba) -> Retained<NSColor> {
-    NSColor::colorWithRed_green_blue_alpha(
-        f64::from(c.r) / 255.0,
-        f64::from(c.g) / 255.0,
-        f64::from(c.b) / 255.0,
-        f64::from(c.a) / 255.0,
-    )
-}
-
-fn draw_overlay_surface(state: &OverlayRuntimeState, view_bounds: NSRect) {
-    let vb = state.controller.virtual_bounds();
-    let scrim = ns_color(state.palette.scrim);
-    let active_rect = state
-        .controller
-        .selection()
-        .or_else(|| state.controller.hover_snap().map(|s| s.bounds));
-
-    scrim.setFill();
-    if let Some(sel) = active_rect {
-        let sx = f64::from(sel.x - vb.x);
-        let sy = f64::from(sel.y - vb.y);
-        let sw = f64::from(sel.width);
-        let sh = f64::from(sel.height);
-        let vw = view_bounds.size.width;
-        let vh = view_bounds.size.height;
-
-        // Top, bottom, left, right dimmed scrim strips leaving selection crystal-clear.
-        NSBezierPath::fillRect(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(vw, sy.max(0.0))));
-        NSBezierPath::fillRect(NSRect::new(
-            NSPoint::new(0.0, sy + sh),
-            NSSize::new(vw, (vh - sy - sh).max(0.0)),
-        ));
-        NSBezierPath::fillRect(NSRect::new(
-            NSPoint::new(0.0, sy),
-            NSSize::new(sx.max(0.0), sh.max(0.0)),
-        ));
-        NSBezierPath::fillRect(NSRect::new(
-            NSPoint::new(sx + sw, sy),
-            NSSize::new((vw - sx - sw).max(0.0), sh.max(0.0)),
-        ));
-
-        // Selection accent border.
-        ns_color(state.palette.selection_border).setStroke();
-        let border = NSBezierPath::bezierPathWithRect(NSRect::new(
-            NSPoint::new(sx, sy),
-            NSSize::new(sw, sh),
-        ));
-        border.setLineWidth(2.0);
-        border.stroke();
-
-        // 8 resize handles in Annotating phase.
-        if *state.controller.phase() == CapturePhase::Annotating {
-            for (_, center) in resize_handle_centers(sel) {
-                let hx = f64::from(center.x - vb.x) - 4.0;
-                let hy = f64::from(center.y - vb.y) - 4.0;
-                let r = NSRect::new(NSPoint::new(hx, hy), NSSize::new(8.0, 8.0));
-                NSColor::whiteColor().setFill();
-                NSBezierPath::fillRect(r);
-                ns_color(state.palette.selection_border).setStroke();
-                NSBezierPath::strokeRect(r);
-            }
-
-            // Draw live non-destructive vector ops inside selection.
-            for op in state.controller.doc().ops() {
-                draw_vector_op_preview(op, sx, sy);
-            }
-        }
+fn update_toolbar_hover(state: &mut OverlayRuntimeState, pt: PointI32) -> bool {
+    let (next_action, next_style_idx) = if let Some(layout) = state.controller.toolbar_layout() {
+        let act = layout.hit_test(pt);
+        let style_idx = layout
+            .style_swatches
+            .iter()
+            .position(|(rect, _)| rect_contains(rect, pt));
+        (act, style_idx)
     } else {
-        NSBezierPath::fillRect(view_bounds);
-    }
-
-    // Draw magnifier loupe box during HoverSnap and DragSelecting.
-    if matches!(
-        state.controller.phase(),
-        CapturePhase::HoverSnap | CapturePhase::DragSelecting
-    ) {
-        draw_loupe_preview(state, vb, view_bounds);
-    }
-}
-
-fn draw_vector_op_preview(op: &AnnotationOp, ox: f64, oy: f64) {
-    match op {
-        AnnotationOp::Rect { bounds, style, .. } => {
-            ns_color(style.color).setStroke();
-            let p = NSBezierPath::bezierPathWithRect(NSRect::new(
-                NSPoint::new(ox + f64::from(bounds.x), oy + f64::from(bounds.y)),
-                NSSize::new(f64::from(bounds.width), f64::from(bounds.height)),
-            ));
-            p.setLineWidth(f64::from(style.stroke_width));
-            p.stroke();
-        }
-        AnnotationOp::Ellipse { bounds, style, .. } => {
-            ns_color(style.color).setStroke();
-            let p = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-                NSPoint::new(ox + f64::from(bounds.x), oy + f64::from(bounds.y)),
-                NSSize::new(f64::from(bounds.width), f64::from(bounds.height)),
-            ));
-            p.setLineWidth(f64::from(style.stroke_width));
-            p.stroke();
-        }
-        AnnotationOp::Line { start, end, style, .. }
-        | AnnotationOp::Arrow { start, end, style, .. } => {
-            ns_color(style.color).setStroke();
-            let p = NSBezierPath::bezierPath();
-            p.setLineWidth(f64::from(style.stroke_width));
-            p.moveToPoint(NSPoint::new(ox + f64::from(start.x), oy + f64::from(start.y)));
-            p.lineToPoint(NSPoint::new(ox + f64::from(end.x), oy + f64::from(end.y)));
-            p.stroke();
-        }
-        AnnotationOp::Freehand { points, style, .. }
-        | AnnotationOp::Highlighter { points, style, .. } => {
-            if points.len() >= 2 {
-                ns_color(style.color).setStroke();
-                let p = NSBezierPath::bezierPath();
-                p.setLineWidth(f64::from(style.stroke_width));
-                p.moveToPoint(NSPoint::new(
-                    ox + f64::from(points[0].x),
-                    oy + f64::from(points[0].y),
-                ));
-                for pt in &points[1..] {
-                    p.lineToPoint(NSPoint::new(ox + f64::from(pt.x), oy + f64::from(pt.y)));
-                }
-                p.stroke();
-            }
-        }
-        AnnotationOp::StepBadge {
-            center,
-            radius,
-            style,
-            ..
-        } => {
-            ns_color(style.color).setFill();
-            let r = f64::from(*radius);
-            let p = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-                NSPoint::new(ox + f64::from(center.x) - r, oy + f64::from(center.y) - r),
-                NSSize::new(r * 2.0, r * 2.0),
-            ));
-            p.fill();
-        }
-        AnnotationOp::Mosaic { bounds, .. } | AnnotationOp::Blur { bounds, .. } => {
-            ns_color(ColorRgba::rgba(255, 255, 255, 160)).setStroke();
-            NSBezierPath::strokeRect(NSRect::new(
-                NSPoint::new(ox + f64::from(bounds.x), oy + f64::from(bounds.y)),
-                NSSize::new(f64::from(bounds.width), f64::from(bounds.height)),
-            ));
-        }
-        AnnotationOp::Text { .. } => {}
-    }
-}
-
-fn draw_loupe_preview(state: &OverlayRuntimeState, vb: RectI32, view_bounds: NSRect) {
-    let Some(frame) = state.session.as_ref().and_then(CaptureSession::primary_frame) else {
-        return;
+        (None, None)
     };
-    let cursor = state.controller.cursor_pos();
-    let px_x = ((f64::from(cursor.x - frame.display.bounds.x) * frame.effective_scale_x()).round()
-        as i32)
-        .max(0);
-    let px_y = ((f64::from(cursor.y - frame.display.bounds.y) * frame.effective_scale_y()).round()
-        as i32)
-        .max(0);
-    let sample = MagnifierSampler::sample(&frame.buffer, PointI32::new(px_x, px_y), 11);
+    let changed =
+        state.hovered_action != next_action || state.hovered_style_index != next_style_idx;
+    state.hovered_action = next_action;
+    state.hovered_style_index = next_style_idx;
+    changed
+}
 
-    let cell = 10.0;
-    let loupe_size = cell * (sample.grid_size as f64);
-    let mut lx = f64::from(cursor.x - vb.x) + 18.0;
-    let mut ly = f64::from(cursor.y - vb.y) + 18.0;
-    if lx + loupe_size > view_bounds.size.width - 8.0 {
-        lx = f64::from(cursor.x - vb.x) - loupe_size - 18.0;
-    }
-    if ly + loupe_size > view_bounds.size.height - 8.0 {
-        ly = f64::from(cursor.y - vb.y) - loupe_size - 18.0;
-    }
-
-    for row in 0..sample.grid_size {
-        for col in 0..sample.grid_size {
-            if let Some(color) = sample.pixel_at(col, row) {
-                ns_color(color).setFill();
-                NSBezierPath::fillRect(NSRect::new(
-                    NSPoint::new(lx + (col as f64) * cell, ly + (row as f64) * cell),
-                    NSSize::new(cell, cell),
-                ));
-            }
-        }
-    }
-
-    // Center pixel crosshair + outer loupe frame.
-    let mid = (sample.grid_size / 2) as f64;
-    ns_color(state.palette.accent).setStroke();
-    NSBezierPath::strokeRect(NSRect::new(
-        NSPoint::new(lx + mid * cell, ly + mid * cell),
-        NSSize::new(cell, cell),
-    ));
-    let _cg_border = CGColor::new_srgb(1.0, 1.0, 1.0, 0.85);
-    NSColor::whiteColor().setStroke();
-    NSBezierPath::strokeRect(NSRect::new(
-        NSPoint::new(lx, ly),
-        NSSize::new(loupe_size, loupe_size),
-    ));
+fn rect_contains(rect: &RectI32, pt: PointI32) -> bool {
+    pt.x >= rect.x
+        && pt.y >= rect.y
+        && pt.x < rect.x + rect.width
+        && pt.y < rect.y + rect.height
 }
 
 fn update_hovered_hex_color(state: &mut OverlayRuntimeState, pt: PointI32) {
-    let Some(frame) = state.session.as_ref().and_then(CaptureSession::primary_frame) else {
+    let Some(frame) = state
+        .session
+        .as_ref()
+        .and_then(|session| session.frame_at_point(pt))
+    else {
         return;
     };
     let px_x = ((f64::from(pt.x - frame.display.bounds.x) * frame.effective_scale_x()).round()
@@ -735,8 +1364,89 @@ fn event_modifiers(event: &NSEvent) -> Modifiers {
     }
 }
 
+fn fuse_and_apply_dynamic_elements(state: &mut OverlayRuntimeState, pt: PointI32) -> bool {
+    let Some((owner_pid, surface_bounds, app_name, z_order)) = state
+        .controller
+        .topmost_surface_at(pt)
+        .map(|w| (w.owner_pid, w.bounds, w.app_name.clone(), w.z_order))
+    else {
+        state.last_ax_elements.clear();
+        state.last_ax_owner_pid = 0;
+        return state.controller.set_dynamic_elements(Vec::new());
+    };
+
+    let visual_rects = state
+        .visual_snap
+        .as_ref()
+        .map(|idx| idx.query_at(pt, surface_bounds))
+        .unwrap_or_default();
+
+    let ax_slice = if owner_pid > 0 && owner_pid == state.last_ax_owner_pid {
+        &state.last_ax_elements[..]
+    } else {
+        &[]
+    };
+
+    let fused = CaptureController::fuse_sub_elements(
+        ax_slice,
+        &visual_rects,
+        pt,
+        &app_name,
+        z_order,
+        owner_pid,
+    );
+    state.controller.set_dynamic_elements(fused)
+}
+
+fn refresh_visual_and_queue_ax(
+    state: &mut OverlayRuntimeState,
+    pt: PointI32,
+) -> (bool, Option<AxQueryReq>) {
+    if !state.controller.window_snap_enabled() || !state.controller.element_snap_enabled() {
+        return (false, None);
+    }
+    if state.controller.is_window_only_snap() {
+        return (false, None);
+    }
+
+    let Some((owner_pid, surface_bounds, app_name, z_order)) = state
+        .controller
+        .topmost_surface_at(pt)
+        .map(|w| (w.owner_pid, w.bounds, w.app_name.clone(), w.z_order))
+    else {
+        state.last_ax_elements.clear();
+        state.last_ax_owner_pid = 0;
+        return (state.controller.set_dynamic_elements(Vec::new()), None);
+    };
+
+    if owner_pid != state.last_ax_owner_pid {
+        state.last_ax_elements.clear();
+        state.last_ax_owner_pid = owner_pid;
+    }
+
+    let updated = fuse_and_apply_dynamic_elements(state, pt);
+
+    let ax_req = if owner_pid > 0 {
+        state.submitted_ax_gen = state.submitted_ax_gen.wrapping_add(1);
+        Some(AxQueryReq {
+            generation: state.submitted_ax_gen,
+            owner_pid,
+            pt,
+            bounds: surface_bounds,
+            app_name,
+            z_order,
+        })
+    } else {
+        None
+    };
+
+    (updated, ax_req)
+}
+
 fn translate_ns_key(event: &NSEvent) -> Option<KeyCode> {
     match event.keyCode() {
+        48 => return Some(KeyCode::Tab),
+        49 => return Some(KeyCode::Space),
         53 => return Some(KeyCode::Escape),
         36 | 76 => return Some(KeyCode::Enter),
         51 => return Some(KeyCode::Backspace),

@@ -142,7 +142,7 @@ impl PinHwnd {
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner as *const _).cast::<c_void>(),
+                std::ptr::from_ref(&corner).cast::<c_void>(),
                 size_of::<i32>() as u32,
             );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -303,14 +303,16 @@ unsafe extern "system" fn pin_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             if !state.bgra.is_empty() && state.width > 0 && state.height > 0 {
-                let mut bmi = BITMAPINFO::default();
-                bmi.bmiHeader = BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: state.width as i32,
-                    biHeight: -(state.height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: state.width as i32,
+                        biHeight: -(state.height as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 };
                 let dst_w = (ps.rcPaint.right - ps.rcPaint.left).max(1);

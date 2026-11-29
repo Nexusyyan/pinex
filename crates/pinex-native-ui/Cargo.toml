@@ -19,12 +19,15 @@ tracing = { workspace = true }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
+    "NSAttributedString",
     "NSBezierPath",
     "NSCell",
     "NSColor",
     "NSControl",
+    "NSCursor",
     "NSEvent",
     "NSFont",
+    "NSFontDescriptor",
     "NSGraphics",
     "NSGraphicsContext",
     "NSMenu",
@@ -32,7 +35,11 @@ objc2-app-kit = { version = "0.3", features = [
     "NSPanel",
     "NSResponder",
     "NSScreen",
+    "NSStringDrawing",
+    "NSText",
     "NSTextField",
+    "NSTextView",
+    "NSTrackingArea",
     "NSView",
     "NSVisualEffectView",
     "NSWindow",
@@ -44,6 +51,7 @@ objc2-core-foundation = { version = "0.3", features = [
     "CFBase",
     "CFCGTypes",
     "CFData",
+    "CFString",
 ] }
 objc2-core-graphics = { version = "0.3", features = [
     "CGBitmapContext",
@@ -55,17 +63,22 @@ objc2-core-graphics = { version = "0.3", features = [
     "CGImage",
 ] }
 objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSDictionary",
     "NSGeometry",
     "NSObject",
     "NSString",
+    "NSTimer",
 ] }
 objc2-quartz-core = { version = "0.3", features = [
     "CALayer",
+    "CATransaction",
     "objc2-core-foundation",
     "objc2-core-graphics",
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+tiny-skia = "0.11"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

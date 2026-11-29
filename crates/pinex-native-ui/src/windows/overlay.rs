@@ -1,62 +1,176 @@
-//! Native Win32 zero-WebView full-screen capture overlay (`OverlayHwnd`).
+//! Native Win32 zero-WebView PixPin-grade full-screen capture overlay (`OverlayHwnd`).
 //!
-//! Uses `WS_POPUP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`, DIB 32-bit compositing,
-//! Fluent 02-fluent-win11 toolbar rendering, and a native Win32 child `EDIT`
-//! control for full CJK IME text input.
+//! Uses `WS_POPUP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`, double-buffered anti-aliased
+//! `tiny-skia` + ClearType rendering, instant `VisualSnapIndex` + non-blocking background
+//! Windows UI Automation (`IUIAutomation`) snapping, 120Hz `WM_TIMER` morphing animation,
+//! taskbar-safe `MONITORINFO.rcWork` toolbar clamping, and a native Win32 child `EDIT`
+//! control for full CJK IME text annotation input.
 
 #![cfg(target_os = "windows")]
 
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
 
+use pinex_canvas::doc::AnnotationTool;
 use pinex_canvas::render::render_annotated;
-use pinex_capture::CaptureSession;
-use pinex_core::geometry::{PointI32, RectI32};
+use pinex_capture::{CaptureSession, SnapCandidate, VisualSnapIndex};
+use pinex_core::geometry::{PointI32, RectI32, ResizeHandle};
 use pinex_core::image_buf::RgbaBuffer;
 use tracing::debug;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateSolidBrush, DIB_RGB_COLORS,
-    DeleteObject, EndPaint, FillRect, FrameRect, HBRUSH, HDC, HGDIOBJ, InvalidateRect,
-    PAINTSTRUCT, SetDIBitsToDevice,
-};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-    GetWindowTextW, IDC_CROSS, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_RBUTTONDOWN, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos,
+    GetWindowLongPtrW, GetWindowTextW, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, RegisterClassExW,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::events::{CaptureCommitAction, NativeUiCallback, NativeUiEvent};
-use crate::state::{CaptureController, ControllerOutcome, KeyCode, Modifiers, MouseButton};
+use crate::state::{
+    CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,
+    hit_test_resize_handle,
+};
 use crate::toolbar::{HudPalette, UiLocale, UiPlatform, UiTheme};
+use crate::windows::overlay_hud::{
+    OverlayWindowState, build_virtual_backdrop_rgba, paint_overlay_frame,
+};
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("PinexToolsOverlayHwnd");
+const SNAP_ANIM_TIMER_ID: usize = 0x501E;
 static OVERLAY_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
-struct OverlayWindowState {
-    controller: CaptureController,
-    session: Option<CaptureSession>,
-    backdrop_bgra: Vec<u8>,
-    backdrop_w: u32,
-    backdrop_h: u32,
-    palette: HudPalette,
-    edit_hwnd: Option<HWND>,
-    callback: Option<NativeUiCallback>,
+pub(crate) struct UiaQueryReq {
+    pub generation: u64,
+    pub owner_pid: i32,
+    pub pt: PointI32,
+    pub bounds: RectI32,
+    pub app_name: String,
+    pub z_order: i32,
+}
+
+pub(crate) struct UiaQueryResp {
+    pub generation: u64,
+    pub owner_pid: i32,
+    pub elements: Vec<SnapCandidate>,
+}
+
+struct UiaMailbox {
+    pending: Option<UiaQueryReq>,
+    latest_result: Option<UiaQueryResp>,
+    shutdown: bool,
+}
+
+/// Non-blocking 1-slot latest-wins background Windows UI Automation hit-test worker.
+pub(crate) struct AsyncUiaWorker {
+    shared: Arc<(Mutex<UiaMailbox>, Condvar)>,
+}
+
+impl AsyncUiaWorker {
+    fn spawn() -> Self {
+        let shared = Arc::new((
+            Mutex::new(UiaMailbox {
+                pending: None,
+                latest_result: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let _ = thread::Builder::new()
+            .name("pinex-uia-snap".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let req = {
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        while !guard.shutdown && guard.pending.is_none() {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.shutdown {
+                            break;
+                        }
+                        guard.pending.take()
+                    };
+                    let Some(req) = req else {
+                        continue;
+                    };
+                    let rects = pinex_capture::windows::hit_test_uia_hierarchy(
+                        req.owner_pid,
+                        req.pt,
+                        req.bounds,
+                    );
+                    let elements = rects
+                        .into_iter()
+                        .map(|(bounds, title)| SnapCandidate {
+                            bounds,
+                            title,
+                            app_name: req.app_name.clone(),
+                            z_order: req.z_order,
+                            is_element: true,
+                            owner_pid: req.owner_pid,
+                        })
+                        .collect();
+                    if let Ok(mut guard) = lock.lock() {
+                        if guard.shutdown {
+                            break;
+                        }
+                        guard.latest_result = Some(UiaQueryResp {
+                            generation: req.generation,
+                            owner_pid: req.owner_pid,
+                            elements,
+                        });
+                    }
+                }
+            });
+        Self { shared }
+    }
+
+    fn submit(&self, req: UiaQueryReq) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock()
+            && !guard.shutdown
+        {
+            guard.pending = Some(req);
+            cvar.notify_one();
+        }
+    }
+
+    fn take_latest(&self) -> Option<UiaQueryResp> {
+        let (lock, _) = &*self.shared;
+        lock.lock().ok().and_then(|mut g| g.latest_result.take())
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            guard.pending = None;
+            guard.latest_result = None;
+            cvar.notify_all();
+        }
+    }
 }
 
 /// Native Win32 capture overlay HWND (zero WebView).
@@ -75,25 +189,95 @@ impl OverlayHwnd {
         locale: UiLocale,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
+        Self::open_with_mode(
+            session,
+            window_snap,
+            element_snap,
+            theme,
+            locale,
+            false,
+            callback,
+        )
+    }
+
+    /// Creates and shows the Win32 capture overlay, optionally in scroll-region-picker mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_mode(
+        session: CaptureSession,
+        window_snap: bool,
+        element_snap: bool,
+        theme: UiTheme,
+        locale: UiLocale,
+        scroll_pick_mode: bool,
+        callback: Option<NativeUiCallback>,
+    ) -> Result<Self, String> {
         ensure_overlay_class_registered()?;
 
         let bounds = session.virtual_bounds();
-        let (backdrop_bgra, backdrop_w, backdrop_h) = build_bgra_backdrop(&session);
+        let (backdrop_rgba, backdrop_w, backdrop_h) = build_virtual_backdrop_rgba(&session);
+        let visual_snap = if element_snap {
+            Some(VisualSnapIndex::from_session(&session))
+        } else {
+            None
+        };
 
         let mut controller = CaptureController::new(bounds);
         let candidates = session.snap_candidates().to_vec();
+        controller.set_safe_work_areas(pinex_capture::windows::list_work_areas());
         controller.begin_session(bounds, candidates, window_snap, element_snap, locale);
+        controller.set_scroll_pick_mode(scroll_pick_mode);
 
-        let state = Box::new(OverlayWindowState {
+        let uia_worker = if window_snap && element_snap {
+            Some(AsyncUiaWorker::spawn())
+        } else {
+            None
+        };
+
+        let mut state = Box::new(OverlayWindowState {
             controller,
             session: Some(session),
-            backdrop_bgra,
+            visual_snap,
+            backdrop_rgba,
             backdrop_w,
             backdrop_h,
+            scratch_bgra: Vec::new(),
             palette: HudPalette::for_platform(UiPlatform::Windows, theme),
             edit_hwnd: None,
             callback,
+            hovered_action: None,
+            hovered_style_index: None,
+            last_uia_owner_pid: 0,
+            last_uia_elements: Vec::new(),
+            submitted_uia_gen: 0,
+            applied_uia_gen: 0,
+            animated_snap_rect: None,
+            last_anim_tick: None,
+            timer_active: false,
+            uia_worker,
         });
+
+        // Seed initial cursor position so window/visual snapping and loupe illuminate immediately.
+        let mut cursor = POINT::default();
+        let initial_pt = if unsafe { GetCursorPos(&mut cursor).is_ok() } {
+            PointI32::new(cursor.x, cursor.y)
+        } else {
+            PointI32::new(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+        };
+        update_hovered_hex_color(&mut state, initial_pt);
+        let _ = state.controller.on_mouse_move(initial_pt);
+        let (_, init_req) = refresh_visual_and_queue_uia(&mut state, initial_pt);
+        if let (Some(worker), Some(req)) = (&state.uia_worker, init_req) {
+            worker.submit(req);
+        }
+        if let Some(snap) = state.controller.hover_snap() {
+            state.animated_snap_rect = Some([
+                f64::from(snap.bounds.x),
+                f64::from(snap.bounds.y),
+                f64::from(snap.bounds.width),
+                f64::from(snap.bounds.height),
+            ]);
+        }
+
         let state_ptr = Box::into_raw(state);
 
         let hinstance = unsafe { GetModuleHandleW(None) }
@@ -120,7 +304,10 @@ impl OverlayHwnd {
             Ok(h) => h,
             Err(err) => {
                 unsafe {
-                    drop(Box::from_raw(state_ptr));
+                    let mut boxed = Box::from_raw(state_ptr);
+                    if let Some(worker) = boxed.uia_worker.take() {
+                        worker.shutdown();
+                    }
                 }
                 return Err(format!("CreateWindowExW failed: {err}"));
             }
@@ -128,19 +315,12 @@ impl OverlayHwnd {
 
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-            // Apply optional Windows 11 DWM Acrylic transient backdrop for floating chrome.
-            let backdrop = DWMSBT_TRANSIENTWINDOW;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&backdrop as *const _).cast::<c_void>(),
-                size_of::<i32>() as u32,
-            );
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetFocus(Some(hwnd));
+            sync_anim_timer(hwnd, &mut *state_ptr);
         }
 
-        debug!(?hwnd, ?bounds, "opened Win32 OverlayHwnd");
+        debug!(?hwnd, ?bounds, scroll_pick_mode, "opened Win32 OverlayHwnd");
         Ok(Self { hwnd, state_ptr })
     }
 
@@ -149,8 +329,14 @@ impl OverlayHwnd {
         self.hwnd
     }
 
-    /// Cancels and destroys the overlay window, immediately releasing the `CaptureSession`.
+    /// Cancels and destroys the overlay window, immediately releasing all buffers and worker threads.
     pub fn close(&mut self) {
+        if !self.state_ptr.is_null() {
+            unsafe {
+                let state = &mut *self.state_ptr;
+                release_overlay_resources(self.hwnd, state);
+            }
+        }
         if !self.hwnd.is_invalid() {
             unsafe {
                 let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -182,6 +368,7 @@ fn ensure_overlay_class_registered() -> Result<(), String> {
     let cursor = unsafe { LoadCursorW(None, IDC_CROSS) }.unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(overlay_wnd_proc),
         hInstance: hinstance.into(),
         hCursor: cursor,
@@ -194,17 +381,6 @@ fn ensure_overlay_class_registered() -> Result<(), String> {
     }
     let _ = OVERLAY_CLASS_REGISTERED.set(true);
     Ok(())
-}
-
-fn build_bgra_backdrop(session: &CaptureSession) -> (Vec<u8>, u32, u32) {
-    let Some(frame) = session.primary_frame() else {
-        return (Vec::new(), 0, 0);
-    };
-    let mut bgra = frame.buffer.pixels().to_vec();
-    for px in bgra.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-    (bgra, frame.buffer.width(), frame.buffer.height())
 }
 
 unsafe extern "system" fn overlay_wnd_proc(
@@ -224,18 +400,63 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            paint_overlay(hdc, state);
+            paint_overlay_frame(hdc, state);
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == SNAP_ANIM_TIMER_ID {
+                handle_snap_anim_tick(hwnd, state);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SETCURSOR => {
+            apply_cursor_for_point(state, state.controller.cursor_pos());
+            LRESULT(1)
+        }
         WM_MOUSEMOVE => {
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
-            if let ControllerOutcome::NeedsRedraw = state.controller.on_mouse_move(pt) {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+            if matches!(
+                state.controller.phase(),
+                CapturePhase::HoverSnap | CapturePhase::DragSelecting
+            ) {
+                update_hovered_hex_color(state, pt);
+            }
+            let mut outcome = state.controller.on_mouse_move(pt);
+            if *state.controller.phase() == CapturePhase::HoverSnap {
+                let (snap_updated, req) = refresh_visual_and_queue_uia(state, pt);
+                if let (Some(worker), Some(req)) = (&state.uia_worker, req) {
+                    worker.submit(req);
                 }
+                if snap_updated && matches!(outcome, ControllerOutcome::None) {
+                    outcome = ControllerOutcome::NeedsRedraw;
+                }
+            }
+            if update_toolbar_hover(state, pt) && matches!(outcome, ControllerOutcome::None) {
+                outcome = ControllerOutcome::NeedsRedraw;
+            }
+            apply_cursor_for_point(state, pt);
+            handle_overlay_outcome(hwnd, state, outcome);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16) as i16;
+            if delta != 0 {
+                let step = if delta > 0 { -1 } else { 1 };
+                let outcome = state.controller.cycle_snap_level(step);
+                handle_overlay_outcome(hwnd, state, outcome);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
+            if should_double_click_copy(state, pt) {
+                let outcome = state.controller.on_key_down(KeyCode::Enter, Modifiers::default());
+                handle_overlay_outcome(hwnd, state, outcome);
+                return LRESULT(0);
             }
             LRESULT(0)
         }
@@ -247,6 +468,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             let outcome = state
                 .controller
                 .on_mouse_down(pt, MouseButton::Left, read_modifiers());
+            let _ = update_toolbar_hover(state, pt);
             handle_overlay_outcome(hwnd, state, outcome);
             LRESULT(0)
         }
@@ -256,15 +478,35 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
             let outcome = state.controller.on_mouse_up(pt, MouseButton::Left);
+            let _ = update_toolbar_hover(state, pt);
+            apply_cursor_for_point(state, pt);
             handle_overlay_outcome(hwnd, state, outcome);
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
+            state.hovered_action = None;
+            state.hovered_style_index = None;
             let outcome = state
                 .controller
                 .on_mouse_down(pt, MouseButton::Right, read_modifiers());
             handle_overlay_outcome(hwnd, state, outcome);
+            LRESULT(0)
+        }
+        WM_SYSKEYDOWN => {
+            if wparam.0 as u16 == VK_MENU.0 {
+                let outcome = state.controller.set_window_only_snap(true);
+                handle_overlay_outcome(hwnd, state, outcome);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SYSKEYUP | WM_KEYUP => {
+            if wparam.0 as u16 == VK_MENU.0 {
+                let outcome = state.controller.set_window_only_snap(false);
+                handle_overlay_outcome(hwnd, state, outcome);
+                return LRESULT(0);
+            }
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -275,12 +517,175 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            state.session = None;
-            state.backdrop_bgra.clear();
+            release_overlay_resources(hwnd, state);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+fn handle_snap_anim_tick(hwnd: HWND, state: &mut OverlayWindowState) {
+    let mut needs_redraw = false;
+
+    let resp = state.uia_worker.as_ref().and_then(AsyncUiaWorker::take_latest);
+    if let Some(resp) = resp {
+        state.applied_uia_gen = state.applied_uia_gen.max(resp.generation);
+        if *state.controller.phase() == CapturePhase::HoverSnap
+            && resp.owner_pid == state.last_uia_owner_pid
+        {
+            state.last_uia_elements = resp.elements;
+            let pt = state.controller.cursor_pos();
+            if fuse_and_apply_dynamic_elements(state, pt) {
+                needs_redraw = true;
+            }
+        }
+    }
+
+    let uia_in_flight = state.applied_uia_gen < state.submitted_uia_gen;
+    let mut should_stop = false;
+
+    if *state.controller.phase() != CapturePhase::HoverSnap {
+        state.animated_snap_rect = None;
+        state.last_anim_tick = None;
+        should_stop = true;
+    } else if let Some(snap) = state.controller.hover_snap().cloned() {
+        let target = [
+            f64::from(snap.bounds.x),
+            f64::from(snap.bounds.y),
+            f64::from(snap.bounds.width),
+            f64::from(snap.bounds.height),
+        ];
+        let now = std::time::Instant::now();
+        let dt = state
+            .last_anim_tick
+            .map(|prev| now.duration_since(prev).as_secs_f64().clamp(0.001, 0.05))
+            .unwrap_or(0.008);
+        state.last_anim_tick = Some(now);
+        let alpha = 1.0 - (-dt * 32.0).exp();
+        let cur = state.animated_snap_rect.unwrap_or(target);
+        let next = [
+            cur[0] + (target[0] - cur[0]) * alpha,
+            cur[1] + (target[1] - cur[1]) * alpha,
+            cur[2] + (target[2] - cur[2]) * alpha,
+            cur[3] + (target[3] - cur[3]) * alpha,
+        ];
+        let max_diff = (next[0] - target[0])
+            .abs()
+            .max((next[1] - target[1]).abs())
+            .max((next[2] - target[2]).abs())
+            .max((next[3] - target[3]).abs());
+        if max_diff < 0.6 {
+            if state.animated_snap_rect != Some(target) {
+                state.animated_snap_rect = Some(target);
+                needs_redraw = true;
+            }
+            state.last_anim_tick = None;
+            if !uia_in_flight {
+                should_stop = true;
+            }
+        } else {
+            state.animated_snap_rect = Some(next);
+            needs_redraw = true;
+        }
+    } else {
+        state.animated_snap_rect = None;
+        state.last_anim_tick = None;
+        if !uia_in_flight {
+            should_stop = true;
+        }
+    }
+
+    if should_stop {
+        stop_anim_timer(hwnd, state);
+    }
+    if needs_redraw {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn sync_anim_timer(hwnd: HWND, state: &mut OverlayWindowState) {
+    let uia_in_flight = state.applied_uia_gen < state.submitted_uia_gen;
+    let should_run = if *state.controller.phase() != CapturePhase::HoverSnap {
+        state.animated_snap_rect = None;
+        state.last_anim_tick = None;
+        false
+    } else if let Some(snap) = state.controller.hover_snap().cloned() {
+        let target = [
+            f64::from(snap.bounds.x),
+            f64::from(snap.bounds.y),
+            f64::from(snap.bounds.width),
+            f64::from(snap.bounds.height),
+        ];
+        match state.animated_snap_rect {
+            None => {
+                state.animated_snap_rect = Some(target);
+                state.last_anim_tick = None;
+                uia_in_flight
+            }
+            Some(cur) => {
+                let max_diff = (cur[0] - target[0])
+                    .abs()
+                    .max((cur[1] - target[1]).abs())
+                    .max((cur[2] - target[2]).abs())
+                    .max((cur[3] - target[3]).abs());
+                if max_diff >= 0.6 {
+                    if state.last_anim_tick.is_none() {
+                        state.last_anim_tick = Some(std::time::Instant::now());
+                    }
+                    true
+                } else {
+                    state.animated_snap_rect = Some(target);
+                    state.last_anim_tick = None;
+                    uia_in_flight
+                }
+            }
+        }
+    } else {
+        state.animated_snap_rect = None;
+        state.last_anim_tick = None;
+        uia_in_flight
+    };
+
+    if should_run && !state.timer_active && !hwnd.is_invalid() {
+        unsafe {
+            let _ = SetTimer(Some(hwnd), SNAP_ANIM_TIMER_ID, 8, None);
+        }
+        state.timer_active = true;
+    } else if !should_run {
+        stop_anim_timer(hwnd, state);
+    }
+}
+
+fn stop_anim_timer(hwnd: HWND, state: &mut OverlayWindowState) {
+    if state.timer_active && !hwnd.is_invalid() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), SNAP_ANIM_TIMER_ID);
+        }
+    }
+    state.timer_active = false;
+}
+
+fn release_overlay_resources(hwnd: HWND, state: &mut OverlayWindowState) {
+    stop_anim_timer(hwnd, state);
+    if let Some(worker) = state.uia_worker.take() {
+        worker.shutdown();
+    }
+    if let Some(edit) = state.edit_hwnd.take() {
+        unsafe {
+            let _ = DestroyWindow(edit);
+        }
+    }
+    state.session = None;
+    state.visual_snap = None;
+    state.last_uia_elements.clear();
+    state.backdrop_rgba.clear();
+    state.backdrop_rgba.shrink_to_fit();
+    state.scratch_bgra.clear();
+    state.scratch_bgra.shrink_to_fit();
+    state.animated_snap_rect = None;
+    state.last_anim_tick = None;
 }
 
 fn handle_overlay_outcome(
@@ -290,9 +695,12 @@ fn handle_overlay_outcome(
 ) {
     match outcome {
         ControllerOutcome::None => {}
-        ControllerOutcome::NeedsRedraw => unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        },
+        ControllerOutcome::NeedsRedraw => {
+            sync_anim_timer(hwnd, state);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
         ControllerOutcome::BeginTextInput { anchor } => {
             open_inline_edit_control(hwnd, state, anchor);
         }
@@ -323,28 +731,36 @@ fn handle_overlay_outcome(
                 }
             }
             state.controller.cancel_text_edit();
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
         }
         ControllerOutcome::CopyHexColor { hex, point } => {
-            if let Some(cb) = &state.callback {
+            if let Some(cb) = state.callback.clone() {
                 cb(NativeUiEvent::CaptureHexColorCopied { hex, point });
             }
         }
         ControllerOutcome::Committed(action) => {
-            emit_committed_event(state, action);
-            state.session = None;
-            state.backdrop_bgra.clear();
+            // Prepare payload while buffers are alive, then hide & release BEFORE firing callback
+            // so ScrollCaptureRequested / RecordRequested never capture the overlay itself.
+            let pending_event = prepare_committed_event(state, action);
+            let cb = state.callback.clone();
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            release_overlay_resources(hwnd, state);
+            if let (Some(callback), Some(ev)) = (cb, pending_event) {
+                callback(ev);
             }
         }
         ControllerOutcome::Cancelled => {
-            state.session = None;
-            state.backdrop_bgra.clear();
-            if let Some(cb) = &state.callback {
-                cb(NativeUiEvent::CaptureCancelled);
-            }
+            let cb = state.callback.clone();
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            release_overlay_resources(hwnd, state);
+            if let Some(callback) = cb {
+                callback(NativeUiEvent::CaptureCancelled);
             }
         }
     }
@@ -386,7 +802,7 @@ fn open_inline_edit_control(
         let _ = DwmSetWindowAttribute(
             edit,
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corner as *const _).cast::<c_void>(),
+            std::ptr::from_ref(&corner).cast::<c_void>(),
             size_of::<i32>() as u32,
         );
         let _ = SetWindowPos(edit, None, x, y, 240, 28, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -395,34 +811,24 @@ fn open_inline_edit_control(
     state.edit_hwnd = Some(edit);
 }
 
-fn emit_committed_event(state: &mut OverlayWindowState, action: CaptureCommitAction) {
-    let Some(cb) = &state.callback else {
-        return;
-    };
-    let Some(region) = state.controller.selection() else {
-        return;
-    };
+fn prepare_committed_event(
+    state: &OverlayWindowState,
+    action: CaptureCommitAction,
+) -> Option<NativeUiEvent> {
+    let region = state.controller.selection()?;
     match action {
         CaptureCommitAction::ScrollCapture => {
-            cb(NativeUiEvent::ScrollCaptureRequested { region });
-            return;
+            return Some(NativeUiEvent::ScrollCaptureRequested { region });
         }
         CaptureCommitAction::Record => {
-            cb(NativeUiEvent::RecordRequested { region });
-            return;
+            return Some(NativeUiEvent::RecordRequested { region });
         }
         _ => {}
     }
 
-    let Some(session) = state.session.as_ref() else {
-        return;
-    };
-    let Ok(cropped) = session.crop_virtual_rect(&region) else {
-        return;
-    };
-    let scale = session
-        .primary_frame()
-        .map_or(1.0_f32, |f| f.effective_scale_x() as f32);
+    let session = state.session.as_ref()?;
+    let cropped = session.crop_virtual_rect(&region).ok()?;
+    let scale = session.effective_scale_for_rect(&region) as f32;
     let baked: RgbaBuffer = if state.controller.doc().is_empty() {
         cropped
     } else {
@@ -430,100 +836,189 @@ fn emit_committed_event(state: &mut OverlayWindowState, action: CaptureCommitAct
     };
 
     if matches!(action, CaptureCommitAction::Ocr) {
-        cb(NativeUiEvent::OcrRequested {
+        Some(NativeUiEvent::OcrRequested {
             region,
             image: baked,
-        });
+        })
     } else {
-        cb(NativeUiEvent::CaptureCommitted {
+        Some(NativeUiEvent::CaptureCommitted {
             action,
             region,
             image: baked,
-        });
+        })
     }
 }
 
-fn paint_overlay(hdc: HDC, state: &OverlayWindowState) {
-    if !state.backdrop_bgra.is_empty() && state.backdrop_w > 0 && state.backdrop_h > 0 {
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: state.backdrop_w as i32,
-            biHeight: -(state.backdrop_h as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = SetDIBitsToDevice(
-                hdc,
-                0,
-                0,
-                state.backdrop_w,
-                state.backdrop_h,
-                0,
-                0,
-                0,
-                state.backdrop_h,
-                state.backdrop_bgra.as_ptr().cast::<c_void>(),
-                &bmi,
-                DIB_RGB_COLORS,
-            );
-        }
-    }
+fn fuse_and_apply_dynamic_elements(state: &mut OverlayWindowState, pt: PointI32) -> bool {
+    let Some((owner_pid, surface_bounds, app_name, z_order)) = state
+        .controller
+        .topmost_surface_at(pt)
+        .map(|w| (w.owner_pid, w.bounds, w.app_name.clone(), w.z_order))
+    else {
+        state.last_uia_elements.clear();
+        state.last_uia_owner_pid = 0;
+        return state.controller.set_dynamic_elements(Vec::new());
+    };
 
-    let vb = state.controller.virtual_bounds();
-    let accent = state.palette.selection_border;
-    let accent_color = COLORREF(
-        u32::from(accent.r) | (u32::from(accent.g) << 8) | (u32::from(accent.b) << 16),
+    let visual_rects = state
+        .visual_snap
+        .as_ref()
+        .map(|idx| idx.query_at(pt, surface_bounds))
+        .unwrap_or_default();
+
+    let uia_slice = if owner_pid > 0 && owner_pid == state.last_uia_owner_pid {
+        &state.last_uia_elements[..]
+    } else {
+        &[]
+    };
+
+    let fused = CaptureController::fuse_sub_elements(
+        uia_slice,
+        &visual_rects,
+        pt,
+        &app_name,
+        z_order,
+        owner_pid,
     );
-    let accent_brush = unsafe { CreateSolidBrush(accent_color) };
+    state.controller.set_dynamic_elements(fused)
+}
 
-    if let Some(sel) = state.controller.selection() {
-        let r = RECT {
-            left: sel.x - vb.x,
-            top: sel.y - vb.y,
-            right: sel.x - vb.x + sel.width,
-            bottom: sel.y - vb.y + sel.height,
-        };
-        unsafe {
-            let _ = FrameRect(hdc, &r, accent_brush);
-        }
-    } else if let Some(snap) = state.controller.hover_snap() {
-        let r = RECT {
-            left: snap.bounds.x - vb.x,
-            top: snap.bounds.y - vb.y,
-            right: snap.bounds.x - vb.x + snap.bounds.width,
-            bottom: snap.bounds.y - vb.y + snap.bounds.height,
-        };
-        unsafe {
-            let _ = FrameRect(hdc, &r, accent_brush);
-        }
+fn refresh_visual_and_queue_uia(
+    state: &mut OverlayWindowState,
+    pt: PointI32,
+) -> (bool, Option<UiaQueryReq>) {
+    if !state.controller.window_snap_enabled()
+        || !state.controller.element_snap_enabled()
+        || state.controller.is_window_only_snap()
+    {
+        return (false, None);
     }
 
-    if let Some(layout) = state.controller.toolbar_layout() {
-        let surf = state.palette.surface;
-        let surf_color = COLORREF(
-            u32::from(surf.r) | (u32::from(surf.g) << 8) | (u32::from(surf.b) << 16),
-        );
-        let surf_brush: HBRUSH = unsafe { CreateSolidBrush(surf_color) };
-        let bar_rect = RECT {
-            left: layout.main_bar.x - vb.x,
-            top: layout.main_bar.y - vb.y,
-            right: layout.main_bar.x - vb.x + layout.main_bar.width,
-            bottom: layout.main_bar.y - vb.y + layout.main_bar.height,
-        };
-        unsafe {
-            let _ = FillRect(hdc, &bar_rect, surf_brush);
-            let _ = FrameRect(hdc, &bar_rect, accent_brush);
-            let _ = DeleteObject(HGDIOBJ(surf_brush.0));
-        }
+    let Some((owner_pid, surface_bounds, app_name, z_order)) = state
+        .controller
+        .topmost_surface_at(pt)
+        .map(|w| (w.owner_pid, w.bounds, w.app_name.clone(), w.z_order))
+    else {
+        state.last_uia_elements.clear();
+        state.last_uia_owner_pid = 0;
+        return (state.controller.set_dynamic_elements(Vec::new()), None);
+    };
+
+    if owner_pid != state.last_uia_owner_pid {
+        state.last_uia_elements.clear();
+        state.last_uia_owner_pid = owner_pid;
     }
 
-    unsafe {
-        let _ = DeleteObject(HGDIOBJ(accent_brush.0));
+    let updated = fuse_and_apply_dynamic_elements(state, pt);
+    let req = if owner_pid > 0 {
+        state.submitted_uia_gen = state.submitted_uia_gen.wrapping_add(1);
+        Some(UiaQueryReq {
+            generation: state.submitted_uia_gen,
+            owner_pid,
+            pt,
+            bounds: surface_bounds,
+            app_name,
+            z_order,
+        })
+    } else {
+        None
+    };
+
+    (updated, req)
+}
+
+fn update_hovered_hex_color(state: &mut OverlayWindowState, pt: PointI32) {
+    let Some(frame) = state.session.as_ref().and_then(|s| s.frame_at_point(pt)) else {
+        return;
+    };
+    let px_x = ((f64::from(pt.x - frame.display.bounds.x) * frame.effective_scale_x()).round()
+        as i32)
+        .max(0);
+    let px_y = ((f64::from(pt.y - frame.display.bounds.y) * frame.effective_scale_y()).round()
+        as i32)
+        .max(0);
+    if let Some([r, g, b, _]) = frame.buffer.get_pixel(px_x as u32, px_y as u32) {
+        state
+            .controller
+            .set_hovered_hex_color(format!("#{r:02X}{g:02X}{b:02X}"));
     }
+}
+
+fn update_toolbar_hover(state: &mut OverlayWindowState, pt: PointI32) -> bool {
+    let (next_action, next_style) = if let Some(layout) = state.controller.toolbar_layout() {
+        let act = layout.hit_test(pt);
+        let style_idx = layout
+            .style_swatches
+            .iter()
+            .position(|(r, _)| rect_contains(r, pt));
+        (act, style_idx)
+    } else {
+        (None, None)
+    };
+    let changed =
+        state.hovered_action != next_action || state.hovered_style_index != next_style;
+    state.hovered_action = next_action;
+    state.hovered_style_index = next_style;
+    changed
+}
+
+fn should_double_click_copy(state: &OverlayWindowState, pt: PointI32) -> bool {
+    if *state.controller.phase() != CapturePhase::Annotating
+        || state.controller.active_tool() != AnnotationTool::Select
+    {
+        return false;
+    }
+    if let Some(layout) = state.controller.toolbar_layout()
+        && (layout.hit_test(pt).is_some() || layout.hit_test_style(pt).is_some())
+    {
+        return false;
+    }
+    state
+        .controller
+        .selection()
+        .is_some_and(|sel| rect_contains(&sel, pt))
+}
+
+fn apply_cursor_for_point(state: &OverlayWindowState, pt: PointI32) {
+    let cursor_id = match state.controller.phase() {
+        CapturePhase::HoverSnap | CapturePhase::DragSelecting => IDC_CROSS,
+        CapturePhase::Annotating => {
+            if let Some(layout) = state.controller.toolbar_layout()
+                && (layout.hit_test(pt).is_some() || layout.hit_test_style(pt).is_some())
+            {
+                IDC_HAND
+            } else if let Some(sel) = state.controller.selection() {
+                if let Some(handle) = hit_test_resize_handle(sel, pt) {
+                    match handle {
+                        ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
+                        ResizeHandle::NorthEast | ResizeHandle::SouthWest => IDC_SIZENESW,
+                        ResizeHandle::North | ResizeHandle::South => IDC_SIZENS,
+                        ResizeHandle::West | ResizeHandle::East => IDC_SIZEWE,
+                    }
+                } else if rect_contains(&sel, pt) {
+                    match state.controller.active_tool() {
+                        AnnotationTool::Select => IDC_SIZEALL,
+                        AnnotationTool::Text => IDC_IBEAM,
+                        _ => IDC_CROSS,
+                    }
+                } else {
+                    IDC_ARROW
+                }
+            } else {
+                IDC_ARROW
+            }
+        }
+        _ => IDC_ARROW,
+    };
+    if let Ok(cur) = unsafe { LoadCursorW(None, cursor_id) } {
+        unsafe {
+            let _ = SetCursor(Some(cur));
+        }
+    }
+}
+
+fn rect_contains(r: &RectI32, pt: PointI32) -> bool {
+    pt.x >= r.x && pt.y >= r.y && pt.x < r.right() && pt.y < r.bottom()
 }
 
 fn lparam_to_virtual_point(lparam: LPARAM, virtual_bounds: RectI32) -> PointI32 {
@@ -548,6 +1043,12 @@ fn vk_to_key_code(vk: u16) -> Option<KeyCode> {
     if vk == VK_RETURN.0 {
         return Some(KeyCode::Enter);
     }
+    if vk == VK_TAB.0 {
+        return Some(KeyCode::Tab);
+    }
+    if vk == VK_SPACE.0 {
+        return Some(KeyCode::Space);
+    }
     if vk == VK_BACK.0 {
         return Some(KeyCode::Backspace);
     }
@@ -566,7 +1067,7 @@ fn vk_to_key_code(vk: u16) -> Option<KeyCode> {
     if vk == VK_RIGHT.0 {
         return Some(KeyCode::ArrowRight);
     }
-    if (b'A'..=b'Z').contains(&(vk as u8)) || (b'0'..=b'9').contains(&(vk as u8)) {
+    if (vk as u8).is_ascii_uppercase() || (vk as u8).is_ascii_digit() {
         return Some(KeyCode::Char((vk as u8 as char).to_ascii_lowercase()));
     }
     None

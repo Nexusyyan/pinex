@@ -15,6 +15,10 @@ use crate::toolbar::{StyleOption, ToolbarAction, ToolbarLayout, UiLocale};
 
 const HANDLE_HIT_RADIUS: i32 = 8;
 const MIN_SELECTION_EXTENT: i32 = 4;
+const DRAG_DEADZONE_PX: i32 = 6;
+const LOCKED_SNAP_HYSTERESIS_PX: i32 = 28;
+const WINDOW_EDGE_GRAB_PX: i32 = 8;
+const MAX_SUB_ELEMENT_TIERS: usize = 4;
 
 /// High-level lifecycle state of the capture overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +44,8 @@ pub struct Modifiers {
 pub enum KeyCode {
     Escape,
     Enter,
+    Tab,
+    Space,
     Backspace,
     Delete,
     ArrowUp,
@@ -82,18 +88,25 @@ pub enum ControllerOutcome {
 pub struct CaptureController {
     phase: CapturePhase,
     virtual_bounds: RectI32,
+    safe_work_areas: Vec<RectI32>,
     selection: Option<RectI32>,
     last_region: Option<RectI32>,
     snap_candidates: Vec<SnapCandidate>,
+    dynamic_elements: Vec<SnapCandidate>,
+    snap_level_index: usize,
     hover_snap: Option<SnapCandidate>,
+    locked_snap: Option<(RectI32, PointI32)>,
+    window_only_snap: bool,
     window_snap_enabled: bool,
     element_snap_enabled: bool,
+    scroll_pick_mode: bool,
     active_tool: AnnotationTool,
     tool_style: ToolStyle,
     doc: AnnotationDoc,
     cursor_pos: PointI32,
     hovered_hex_color: String,
     drag_origin: Option<PointI32>,
+    drag_moved_beyond_deadzone: bool,
     active_handle: Option<ResizeHandle>,
     handle_last_pt: PointI32,
     moving_selection: bool,
@@ -109,12 +122,18 @@ impl CaptureController {
         Self {
             phase: CapturePhase::Idle,
             virtual_bounds,
+            safe_work_areas: Vec::new(),
             selection: None,
             last_region: None,
             snap_candidates: Vec::new(),
+            dynamic_elements: Vec::new(),
+            snap_level_index: 0,
             hover_snap: None,
+            locked_snap: None,
+            window_only_snap: false,
             window_snap_enabled: true,
             element_snap_enabled: false,
+            scroll_pick_mode: false,
             active_tool: AnnotationTool::Select,
             tool_style: ToolStyle {
                 color: ColorRgba::RED,
@@ -129,6 +148,7 @@ impl CaptureController {
             cursor_pos: PointI32::new(virtual_bounds.x, virtual_bounds.y),
             hovered_hex_color: "#000000".to_string(),
             drag_origin: None,
+            drag_moved_beyond_deadzone: false,
             active_handle: None,
             handle_last_pt: PointI32::new(0, 0),
             moving_selection: false,
@@ -150,19 +170,265 @@ impl CaptureController {
     ) {
         self.virtual_bounds = virtual_bounds;
         self.snap_candidates = candidates;
+        self.dynamic_elements.clear();
+        self.snap_level_index = 0;
+        self.locked_snap = None;
+        self.window_only_snap = false;
         self.window_snap_enabled = window_snap_enabled;
         self.element_snap_enabled = element_snap_enabled;
+        self.scroll_pick_mode = false;
         self.locale = locale;
         self.selection = None;
         self.hover_snap = None;
         self.active_tool = AnnotationTool::Select;
         self.doc = AnnotationDoc::new();
         self.drag_origin = None;
+        self.drag_moved_beyond_deadzone = false;
         self.active_handle = None;
         self.moving_selection = false;
         self.drawing_points.clear();
         self.text_editing = None;
         self.phase = CapturePhase::HoverSnap;
+    }
+
+    /// Configures usable per-display work areas (excluding OS Dock/Taskbar and Menu Bar)
+    /// so the floating capture toolbar never gets covered by the Dock on full-page captures.
+    pub fn set_safe_work_areas(&mut self, areas: Vec<RectI32>) {
+        self.safe_work_areas = areas;
+    }
+
+    fn safe_bounds_for_rect(&self, rect: RectI32) -> RectI32 {
+        if self.safe_work_areas.is_empty() {
+            return self.virtual_bounds;
+        }
+        let cx = rect.x + rect.width / 2;
+        let cy = rect.y + rect.height / 2;
+        if let Some(&area) = self
+            .safe_work_areas
+            .iter()
+            .find(|a| cx >= a.x && cy >= a.y && cx < a.right() && cy < a.bottom())
+        {
+            return area;
+        }
+        self.safe_work_areas
+            .iter()
+            .copied()
+            .max_by_key(|a| {
+                let ox = (a.right().min(rect.right()) - a.x.max(rect.x)).max(0);
+                let oy = (a.bottom().min(rect.bottom()) - a.y.max(rect.y)).max(0);
+                i64::from(ox) * i64::from(oy)
+            })
+            .unwrap_or(self.virtual_bounds)
+    }
+
+    /// Configures scroll-pick mode: completing a snap click or drag immediately commits
+    /// `CaptureCommitAction::ScrollCapture` instead of opening the annotation toolbar.
+    pub fn set_scroll_pick_mode(&mut self, enabled: bool) {
+        self.scroll_pick_mode = enabled;
+    }
+
+    pub fn is_scroll_pick_mode(&self) -> bool {
+        self.scroll_pick_mode
+    }
+
+    pub fn window_snap_enabled(&self) -> bool {
+        self.window_snap_enabled
+    }
+
+    pub fn element_snap_enabled(&self) -> bool {
+        self.element_snap_enabled
+    }
+
+    /// Returns the topmost non-element window candidate under `pt` (for live AX hit-testing).
+    pub fn topmost_window_at(&self, pt: PointI32) -> Option<&SnapCandidate> {
+        self.snap_candidates
+            .iter()
+            .filter(|c| !c.is_element && c.owner_pid > 0 && c.contains_point(pt))
+            .min_by_key(|c| c.z_order)
+    }
+
+    /// Returns the topmost non-element surface under `pt` (window or full-display fallback
+    /// for bare desktop / Dock visual region snapping).
+    pub fn topmost_surface_at(&self, pt: PointI32) -> Option<&SnapCandidate> {
+        self.snap_candidates
+            .iter()
+            .filter(|c| !c.is_element && c.contains_point(pt))
+            .min_by_key(|c| c.z_order)
+    }
+
+    /// Merges live Accessibility sub-elements and instant frozen-frame visual strips/cards/bars
+    /// into a deduplicated, compacted, smallest-first sub-element hierarchy (at most 4 tiers)
+    /// so `Tab` or scroll wheel reaches the enclosing window in 1-3 steps instead of 10+.
+    pub fn fuse_sub_elements(
+        ax_elements: &[SnapCandidate],
+        visual_rects: &[RectI32],
+        pt: PointI32,
+        app_name: &str,
+        z_order: i32,
+        owner_pid: i32,
+    ) -> Vec<SnapCandidate> {
+        let mut raw: Vec<SnapCandidate> = Vec::with_capacity(ax_elements.len() + visual_rects.len());
+        for elem in ax_elements {
+            if elem.contains_point(pt) && elem.bounds.width >= 18 && elem.bounds.height >= 18 {
+                raw.push(elem.clone());
+            }
+        }
+        for &rect in visual_rects {
+            if rect.width < 18
+                || rect.height < 18
+                || pt.x < rect.x
+                || pt.y < rect.y
+                || pt.x >= rect.right()
+                || pt.y >= rect.bottom()
+            {
+                continue;
+            }
+            let dup = raw.iter().any(|existing| {
+                (existing.bounds.x - rect.x).abs() <= 8
+                    && (existing.bounds.y - rect.y).abs() <= 8
+                    && (existing.bounds.width - rect.width).abs() <= 10
+                    && (existing.bounds.height - rect.height).abs() <= 10
+            });
+            if !dup {
+                raw.push(SnapCandidate {
+                    bounds: rect,
+                    title: String::new(),
+                    app_name: app_name.to_string(),
+                    z_order,
+                    is_element: true,
+                    owner_pid,
+                });
+            }
+        }
+        raw.sort_by_key(|c| i64::from(c.bounds.width) * i64::from(c.bounds.height));
+
+        // Compact near-redundant nested wrappers (e.g. Electron <div> layers differing by a few px)
+        // while preserving genuinely distinct shapes (small card -> strip/bar -> sidebar/pane).
+        let mut compacted: Vec<SnapCandidate> = Vec::with_capacity(raw.len());
+        for cand in raw {
+            let keep = match compacted.last() {
+                None => true,
+                Some(prev) => {
+                    let prev_area = i64::from(prev.bounds.width) * i64::from(prev.bounds.height);
+                    let cur_area = i64::from(cand.bounds.width) * i64::from(cand.bounds.height);
+                    let area_jumped = cur_area * 100 >= prev_area * 135;
+                    let orientation_flipped = (cand.bounds.width > cand.bounds.height)
+                        != (prev.bounds.width > prev.bounds.height);
+                    let major_axis_grew = cand.bounds.width * 100 >= prev.bounds.width * 125
+                        || cand.bounds.height * 100 >= prev.bounds.height * 125;
+                    area_jumped || orientation_flipped || major_axis_grew
+                }
+            };
+            if keep {
+                compacted.push(cand);
+            }
+        }
+
+        // Cap to at most MAX_SUB_ELEMENT_TIERS while keeping both tightest and largest structural pane.
+        if compacted.len() > MAX_SUB_ELEMENT_TIERS {
+            let first = compacted[0].clone();
+            let last = compacted[compacted.len() - 1].clone();
+            let mid1 = compacted[compacted.len() / 3].clone();
+            let mid2 = compacted[(compacted.len() * 2) / 3].clone();
+            compacted = vec![first, mid1, mid2, last];
+        }
+        compacted
+    }
+
+    /// Toggles whole-window-only snap mode (e.g. while holding `Option` / `Alt`).
+    pub fn set_window_only_snap(&mut self, enabled: bool) -> ControllerOutcome {
+        if self.window_only_snap == enabled {
+            return ControllerOutcome::None;
+        }
+        self.window_only_snap = enabled;
+        self.locked_snap = None;
+        if self.phase != CapturePhase::HoverSnap || !self.window_snap_enabled {
+            return ControllerOutcome::None;
+        }
+        self.snap_level_index = 0;
+        self.hover_snap = self.pick_snap_at(self.cursor_pos);
+        ControllerOutcome::NeedsRedraw
+    }
+
+    pub fn is_window_only_snap(&self) -> bool {
+        self.window_only_snap
+    }
+
+    /// Jumps straight between the enclosing whole window and the tightest sub-element (`Space`),
+    /// locking the chosen target with click-jitter hysteresis so it never slips back when clicking.
+    pub fn toggle_whole_window_snap(&mut self) -> ControllerOutcome {
+        if self.phase != CapturePhase::HoverSnap || !self.window_snap_enabled {
+            return ControllerOutcome::None;
+        }
+        let stack = self.snap_stack_at(self.cursor_pos);
+        if stack.is_empty() {
+            return ControllerOutcome::None;
+        }
+        let win_idx = stack.iter().position(|c| !c.is_element).unwrap_or(0);
+        let next_idx = if self.snap_level_index == win_idx && win_idx > 0 {
+            0
+        } else {
+            win_idx
+        };
+        self.snap_level_index = next_idx;
+        let chosen = stack.into_iter().nth(next_idx);
+        self.locked_snap = chosen.as_ref().map(|c| (c.bounds, self.cursor_pos));
+        self.hover_snap = chosen;
+        ControllerOutcome::NeedsRedraw
+    }
+
+    /// Replaces the live Accessibility + visual sub-element hierarchy detected under the pointer
+    /// without overriding an explicitly locked big-window target (`Tab`/`Wheel`/`Space`/`Option`).
+    pub fn set_dynamic_elements(&mut self, elements: Vec<SnapCandidate>) -> bool {
+        if self.dynamic_elements == elements {
+            return false;
+        }
+        self.dynamic_elements = elements;
+        if self.phase != CapturePhase::HoverSnap || self.window_only_snap {
+            return false;
+        }
+        if let Some((locked_bounds, _)) = self.locked_snap
+            && point_in_rect(self.cursor_pos, locked_bounds)
+        {
+            return false;
+        }
+        self.snap_level_index = 0;
+        let next = self.pick_snap_at(self.cursor_pos);
+        let changed = self.hover_snap != next;
+        self.hover_snap = next;
+        changed
+    }
+
+    /// Cycles through nested snap candidates under the current cursor (`Tab` / scroll wheel),
+    /// locking the chosen level with click-jitter hysteresis so slight hand motion never resets it.
+    pub fn cycle_snap_level(&mut self, delta: i32) -> ControllerOutcome {
+        if self.phase != CapturePhase::HoverSnap || !self.window_snap_enabled {
+            return ControllerOutcome::None;
+        }
+        let stack = self.snap_stack_at(self.cursor_pos);
+        if stack.len() <= 1 {
+            return ControllerOutcome::None;
+        }
+        let len = stack.len() as isize;
+        let next_idx = ((self.snap_level_index as isize) + (delta as isize)).rem_euclid(len) as usize;
+        self.snap_level_index = next_idx;
+        let chosen = stack.into_iter().nth(next_idx);
+        self.locked_snap = chosen.as_ref().map(|c| (c.bounds, self.cursor_pos));
+        self.hover_snap = chosen;
+        ControllerOutcome::NeedsRedraw
+    }
+
+    /// Number of nested snap candidates currently available under the cursor.
+    pub fn snap_stack_len(&self) -> usize {
+        if self.phase != CapturePhase::HoverSnap || !self.window_snap_enabled {
+            return 0;
+        }
+        self.snap_stack_at(self.cursor_pos).len()
+    }
+
+    /// Active index into the nested snap stack under the cursor.
+    pub fn snap_stack_index(&self) -> usize {
+        self.snap_level_index
     }
 
     /// Starts directly in `Annotating` with a preselected region (e.g. "Capture Last Region").
@@ -231,15 +497,21 @@ impl CaptureController {
         &self.drawing_points
     }
 
-    /// Computes the floating toolbar layout for the current selection rectangle.
+    pub fn locale(&self) -> UiLocale {
+        self.locale
+    }
+
+    /// Computes the floating toolbar layout for the current selection rectangle,
+    /// constrained inside the active display's usable work area (above Dock / Taskbar).
     pub fn toolbar_layout(&self) -> Option<ToolbarLayout> {
         let sel = self.selection?;
         if self.phase != CapturePhase::Annotating {
             return None;
         }
+        let safe_bounds = self.safe_bounds_for_rect(sel);
         Some(ToolbarLayout::compute(
             sel,
-            self.virtual_bounds,
+            safe_bounds,
             self.active_tool,
             self.doc.can_undo(),
             self.doc.can_redo(),
@@ -254,14 +526,40 @@ impl CaptureController {
 
         match self.phase {
             CapturePhase::HoverSnap => {
-                self.hover_snap = self.find_snap_at(clamped_pt).cloned();
+                if !self.window_only_snap
+                    && let Some((locked_bounds, anchor_pt)) = self.locked_snap
+                {
+                    let jitter = (clamped_pt.x - anchor_pt.x)
+                        .abs()
+                        .max((clamped_pt.y - anchor_pt.y).abs());
+                    if point_in_rect(clamped_pt, locked_bounds)
+                        && jitter <= LOCKED_SNAP_HYSTERESIS_PX
+                    {
+                        // Keep the user's Tab/Wheel/Space-chosen big box locked across small hand jitter.
+                        return ControllerOutcome::NeedsRedraw;
+                    }
+                    self.locked_snap = None;
+                }
+                self.snap_level_index = 0;
+                self.hover_snap = self.pick_snap_at(clamped_pt);
                 ControllerOutcome::NeedsRedraw
             }
             CapturePhase::DragSelecting => {
                 if let Some(origin) = self.drag_origin {
-                    let raw = RectI32::from_points(origin, clamped_pt);
-                    self.selection = Some(clamp_rect(raw, self.virtual_bounds));
-                    ControllerOutcome::NeedsRedraw
+                    let dx = (clamped_pt.x - origin.x).abs();
+                    let dy = (clamped_pt.y - origin.y).abs();
+                    if !self.drag_moved_beyond_deadzone
+                        && (dx >= DRAG_DEADZONE_PX || dy >= DRAG_DEADZONE_PX)
+                    {
+                        self.drag_moved_beyond_deadzone = true;
+                    }
+                    if self.drag_moved_beyond_deadzone {
+                        let raw = RectI32::from_points(origin, clamped_pt);
+                        self.selection = Some(clamp_rect(raw, self.virtual_bounds));
+                        ControllerOutcome::NeedsRedraw
+                    } else {
+                        ControllerOutcome::None
+                    }
                 } else {
                     ControllerOutcome::None
                 }
@@ -340,7 +638,8 @@ impl CaptureController {
                     self.text_editing = None;
                     self.drawing_points.clear();
                     self.phase = CapturePhase::HoverSnap;
-                    self.hover_snap = self.find_snap_at(clamped_pt).cloned();
+                    self.snap_level_index = 0;
+                    self.hover_snap = self.pick_snap_at(clamped_pt);
                     ControllerOutcome::NeedsRedraw
                 }
                 CapturePhase::HoverSnap | CapturePhase::DragSelecting => {
@@ -353,10 +652,12 @@ impl CaptureController {
 
         match self.phase {
             CapturePhase::HoverSnap => {
+                // Keep showing hover_snap during click deadzone to avoid flashing the screen dark.
                 self.drag_origin = Some(clamped_pt);
-                self.selection = Some(RectI32::new(clamped_pt.x, clamped_pt.y, 0, 0));
+                self.drag_moved_beyond_deadzone = false;
+                self.selection = None;
                 self.phase = CapturePhase::DragSelecting;
-                ControllerOutcome::NeedsRedraw
+                ControllerOutcome::None
             }
             CapturePhase::Annotating => {
                 // 1. Floating toolbar hit-test takes priority.
@@ -436,19 +737,32 @@ impl CaptureController {
             CapturePhase::DragSelecting => {
                 let origin = self.drag_origin.take().unwrap_or(clamped_pt);
                 let dragged = RectI32::from_points(origin, clamped_pt);
-                if dragged.width >= MIN_SELECTION_EXTENT && dragged.height >= MIN_SELECTION_EXTENT {
-                    let final_rect = clamp_rect(dragged, self.virtual_bounds);
+                let dragged_far = self.drag_moved_beyond_deadzone
+                    || (clamped_pt.x - origin.x).abs() >= DRAG_DEADZONE_PX
+                    || (clamped_pt.y - origin.y).abs() >= DRAG_DEADZONE_PX;
+                self.drag_moved_beyond_deadzone = false;
+
+                let chosen = if dragged_far
+                    && dragged.width >= MIN_SELECTION_EXTENT
+                    && dragged.height >= MIN_SELECTION_EXTENT
+                {
+                    Some(clamp_rect(dragged, self.virtual_bounds))
+                } else {
+                    self.hover_snap
+                        .as_ref()
+                        .map(|snap| clamp_rect(snap.bounds, self.virtual_bounds))
+                };
+
+                if let Some(final_rect) = chosen {
                     self.selection = Some(final_rect);
                     self.last_region = Some(final_rect);
-                    self.phase = CapturePhase::Annotating;
-                    ControllerOutcome::NeedsRedraw
-                } else if let Some(snap) = self.hover_snap.clone() {
-                    // Click without drag snaps directly to hovered window/element.
-                    let final_rect = clamp_rect(snap.bounds, self.virtual_bounds);
-                    self.selection = Some(final_rect);
-                    self.last_region = Some(final_rect);
-                    self.phase = CapturePhase::Annotating;
-                    ControllerOutcome::NeedsRedraw
+                    if self.scroll_pick_mode {
+                        self.phase = CapturePhase::Committed(CaptureCommitAction::ScrollCapture);
+                        ControllerOutcome::Committed(CaptureCommitAction::ScrollCapture)
+                    } else {
+                        self.phase = CapturePhase::Annotating;
+                        ControllerOutcome::NeedsRedraw
+                    }
                 } else {
                     self.selection = None;
                     self.phase = CapturePhase::HoverSnap;
@@ -503,7 +817,24 @@ impl CaptureController {
                 self.phase = CapturePhase::Cancelled;
                 ControllerOutcome::Cancelled
             }
-            KeyCode::Enter => self.commit_action(CaptureCommitAction::Copy),
+            KeyCode::Enter => {
+                if self.scroll_pick_mode {
+                    self.commit_action(CaptureCommitAction::ScrollCapture)
+                } else {
+                    self.commit_action(CaptureCommitAction::Copy)
+                }
+            }
+            KeyCode::Tab => {
+                let delta = if modifiers.shift { -1 } else { 1 };
+                self.cycle_snap_level(delta)
+            }
+            KeyCode::Space => {
+                if self.phase == CapturePhase::HoverSnap {
+                    self.toggle_whole_window_snap()
+                } else {
+                    ControllerOutcome::None
+                }
+            }
             KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight => {
                 self.nudge_selection(key, modifiers)
             }
@@ -687,24 +1018,77 @@ impl CaptureController {
         ControllerOutcome::NeedsRedraw
     }
 
-    fn find_snap_at(&self, pt: PointI32) -> Option<&SnapCandidate> {
+    fn snap_stack_at(&self, pt: PointI32) -> Vec<SnapCandidate> {
         if !self.window_snap_enabled {
-            return None;
+            return Vec::new();
         }
-        if self.element_snap_enabled {
-            let elem = self
+        let mut stack: Vec<SnapCandidate> = Vec::new();
+        let mut push_unique = |cand: &SnapCandidate| {
+            let dup = stack.iter().any(|existing| {
+                (existing.bounds.x - cand.bounds.x).abs() <= 4
+                    && (existing.bounds.y - cand.bounds.y).abs() <= 4
+                    && (existing.bounds.width - cand.bounds.width).abs() <= 4
+                    && (existing.bounds.height - cand.bounds.height).abs() <= 4
+            });
+            if !dup {
+                stack.push(cand.clone());
+            }
+        };
+
+        let near_window_edge = self.topmost_window_at(pt).is_some_and(|w| {
+            let b = w.bounds;
+            pt.x - b.x < WINDOW_EDGE_GRAB_PX
+                || b.right() - 1 - pt.x < WINDOW_EDGE_GRAB_PX
+                || pt.y - b.y < WINDOW_EDGE_GRAB_PX
+                || b.bottom() - 1 - pt.y < WINDOW_EDGE_GRAB_PX
+        });
+
+        let include_elements =
+            self.element_snap_enabled && !self.window_only_snap && !near_window_edge;
+
+        if include_elements {
+            for elem in &self.dynamic_elements {
+                if elem.contains_point(pt) {
+                    push_unique(elem);
+                }
+            }
+            let mut static_elems: Vec<&SnapCandidate> = self
                 .snap_candidates
                 .iter()
                 .filter(|c| c.is_element && c.contains_point(pt))
-                .min_by_key(|c| (c.z_order, i64::from(c.bounds.width) * i64::from(c.bounds.height)));
-            if elem.is_some() {
-                return elem;
+                .collect();
+            static_elems.sort_by_key(|c| {
+                (
+                    c.z_order,
+                    i64::from(c.bounds.width) * i64::from(c.bounds.height),
+                )
+            });
+            for elem in static_elems {
+                push_unique(elem);
             }
         }
-        self.snap_candidates
+
+        let mut windows: Vec<&SnapCandidate> = self
+            .snap_candidates
             .iter()
             .filter(|c| !c.is_element && c.contains_point(pt))
-            .min_by_key(|c| c.z_order)
+            .collect();
+        windows.sort_by_key(|c| c.z_order);
+        for win in windows {
+            push_unique(win);
+        }
+
+        stack
+    }
+
+    fn pick_snap_at(&self, pt: PointI32) -> Option<SnapCandidate> {
+        let stack = self.snap_stack_at(pt);
+        if stack.is_empty() {
+            None
+        } else {
+            let idx = self.snap_level_index.min(stack.len() - 1);
+            stack.into_iter().nth(idx)
+        }
     }
 
     fn build_op_from_points(&mut self, pts: Vec<PointI32>) -> Option<AnnotationOp> {
@@ -840,6 +1224,7 @@ mod tests {
                 app_name: "Editor".to_string(),
                 z_order: 0,
                 is_element: false,
+                owner_pid: 42,
             },
             SnapCandidate {
                 bounds: RectI32::new(120, 120, 200, 500),
@@ -847,6 +1232,7 @@ mod tests {
                 app_name: "Editor".to_string(),
                 z_order: 0,
                 is_element: true,
+                owner_pid: 42,
             },
         ]
     }
@@ -966,6 +1352,141 @@ mod tests {
                 }
             ),
             ControllerOutcome::Committed(CaptureCommitAction::Pin)
+        );
+    }
+
+    #[test]
+    fn click_deadzone_tab_cycling_and_scroll_pick_mode_work() {
+        let screen = RectI32::new(0, 0, 1920, 1080);
+        let mut ctrl = CaptureController::new(screen);
+        ctrl.begin_session(screen, sample_candidates(), true, true, UiLocale::En);
+
+        // Hover over sidebar inside editor: tightest element (Sidebar) wins first.
+        ctrl.on_mouse_move(PointI32::new(150, 200));
+        assert_eq!(ctrl.snap_stack_len(), 2);
+        assert_eq!(ctrl.hover_snap().unwrap().bounds, RectI32::new(120, 120, 200, 500));
+
+        // Pressing Tab cycles outward to parent window.
+        assert_eq!(
+            ctrl.on_key_down(KeyCode::Tab, Modifiers::default()),
+            ControllerOutcome::NeedsRedraw
+        );
+        assert_eq!(ctrl.hover_snap().unwrap().bounds, RectI32::new(100, 100, 800, 600));
+
+        // 3px hand jitter during click stays inside 6px deadzone and snaps without flashing 0x0.
+        ctrl.on_mouse_down(PointI32::new(150, 200), MouseButton::Left, Modifiers::default());
+        assert_eq!(ctrl.selection(), None);
+        ctrl.on_mouse_move(PointI32::new(153, 202));
+        assert_eq!(ctrl.selection(), None);
+        ctrl.on_mouse_up(PointI32::new(153, 202), MouseButton::Left);
+        assert_eq!(*ctrl.phase(), CapturePhase::Annotating);
+        assert_eq!(ctrl.selection(), Some(RectI32::new(100, 100, 800, 600)));
+
+        // Scroll-pick mode commits ScrollCapture immediately upon region selection.
+        ctrl.begin_session(screen, sample_candidates(), true, false, UiLocale::ZhCn);
+        ctrl.set_scroll_pick_mode(true);
+        ctrl.on_mouse_move(PointI32::new(200, 200));
+        ctrl.on_mouse_down(PointI32::new(200, 200), MouseButton::Left, Modifiers::default());
+        let out = ctrl.on_mouse_up(PointI32::new(200, 200), MouseButton::Left);
+        assert_eq!(out, ControllerOutcome::Committed(CaptureCommitAction::ScrollCapture));
+        assert_eq!(ctrl.selection(), Some(RectI32::new(100, 100, 800, 600)));
+
+        // Visual + AX fusion deduplicates near-identical rects while ordering tightest-first.
+        let ax = vec![SnapCandidate {
+            bounds: RectI32::new(120, 120, 200, 500),
+            title: "Sidebar".to_string(),
+            app_name: "Editor".to_string(),
+            z_order: 0,
+            is_element: true,
+            owner_pid: 1001,
+        }];
+        let visual = vec![
+            RectI32::new(128, 160, 180, 42), // tighter pill inside sidebar
+            RectI32::new(122, 121, 198, 498), // near-duplicate of AX sidebar (must dedup)
+        ];
+        let fused = CaptureController::fuse_sub_elements(
+            &ax,
+            &visual,
+            PointI32::new(160, 180),
+            "Editor",
+            0,
+            1001,
+        );
+        assert_eq!(fused.len(), 2);
+        assert_eq!(fused[0].bounds, RectI32::new(128, 160, 180, 42));
+        assert_eq!(fused[1].title, "Sidebar");
+    }
+
+    #[test]
+    fn dock_safe_toolbar_and_level_lock_hysteresis_work() {
+        let full_screen = RectI32::new(0, 0, 1470, 956);
+        // Simulate macOS top menu bar (33pt) and bottom Dock (74pt -> usable bottom = 882).
+        let visible_work = RectI32::new(0, 33, 1470, 849);
+        let mut ctrl = CaptureController::new(full_screen);
+        ctrl.set_safe_work_areas(vec![visible_work]);
+
+        // 1. Selecting the maximized window (0, 33, 1470x849) must place toolbar INSIDE above Dock.
+        ctrl.begin_with_region(visible_work, UiLocale::ZhCn);
+        let layout = ctrl.toolbar_layout().expect("toolbar layout");
+        assert!(
+            layout.main_bar.bottom() <= visible_work.bottom() - 8,
+            "toolbar {:?} must stay strictly above macOS Dock (y <= {})",
+            layout.main_bar,
+            visible_work.bottom() - 8
+        );
+
+        // 2. Selecting the entire screen (0, 0, 1470x956) must ALSO clamp toolbar above Dock.
+        ctrl.begin_with_region(full_screen, UiLocale::ZhCn);
+        let full_layout = ctrl.toolbar_layout().expect("full screen toolbar layout");
+        assert!(
+            full_layout.main_bar.bottom() <= visible_work.bottom() - 8,
+            "full-screen toolbar {:?} must stay above Dock",
+            full_layout.main_bar
+        );
+
+        // 3. Space / Tab level lock survives 20px hand jitter without slipping back to inner element.
+        ctrl.begin_session(full_screen, sample_candidates(), true, true, UiLocale::ZhCn);
+        ctrl.on_mouse_move(PointI32::new(150, 200));
+        assert_eq!(ctrl.hover_snap().unwrap().bounds, RectI32::new(120, 120, 200, 500));
+        ctrl.on_key_down(KeyCode::Space, Modifiers::default());
+        assert_eq!(ctrl.hover_snap().unwrap().bounds, RectI32::new(100, 100, 800, 600));
+        // 18px hand jitter while reaching to click must keep the whole window locked!
+        ctrl.on_mouse_move(PointI32::new(168, 212));
+        assert_eq!(ctrl.hover_snap().unwrap().bounds, RectI32::new(100, 100, 800, 600));
+        // Moving far away (> 28px) releases the lock smoothly.
+        ctrl.on_mouse_move(PointI32::new(200, 260));
+        assert_eq!(ctrl.hover_snap().unwrap().bounds, RectI32::new(120, 120, 200, 500));
+
+        // 4. Holding Option (window_only_snap) snaps straight to whole window anywhere.
+        ctrl.set_window_only_snap(true);
+        assert_eq!(ctrl.hover_snap().unwrap().bounds, RectI32::new(100, 100, 800, 600));
+        ctrl.set_window_only_snap(false);
+        assert_eq!(ctrl.hover_snap().unwrap().bounds, RectI32::new(120, 120, 200, 500));
+
+        // 5. Tier compaction collapses redundant Electron-style wrappers to at most 4 tiers.
+        let noisy_ax: Vec<SnapCandidate> = (0..10)
+            .map(|i| SnapCandidate {
+                bounds: RectI32::new(100 - i * 2, 100 - i * 2, 100 + i * 6, 40 + i * 4),
+                title: String::new(),
+                app_name: "Electron".to_string(),
+                z_order: 0,
+                is_element: true,
+                owner_pid: 99,
+            })
+            .collect();
+        let compacted = CaptureController::fuse_sub_elements(
+            &noisy_ax,
+            &[],
+            PointI32::new(120, 115),
+            "Electron",
+            0,
+            99,
+        );
+        assert!(
+            compacted.len() <= MAX_SUB_ELEMENT_TIERS,
+            "expected <= {} compacted tiers, got {}",
+            MAX_SUB_ELEMENT_TIERS,
+            compacted.len()
         );
     }
 }
