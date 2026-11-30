@@ -114,6 +114,7 @@ pub struct CaptureController {
     drawing_points: Vec<PointI32>,
     text_editing: Option<TextEditState>,
     locale: UiLocale,
+    ui_scale: f32,
 }
 
 impl CaptureController {
@@ -156,6 +157,7 @@ impl CaptureController {
             drawing_points: Vec::new(),
             text_editing: None,
             locale: UiLocale::En,
+            ui_scale: 1.0,
         }
     }
 
@@ -195,6 +197,25 @@ impl CaptureController {
     /// so the floating capture toolbar never gets covered by the Dock on full-page captures.
     pub fn set_safe_work_areas(&mut self, areas: Vec<RectI32>) {
         self.safe_work_areas = areas;
+    }
+
+    /// Configures the UI DPI scale factor for physical-pixel hosts (e.g. `2.25` on Windows 225%
+    /// DPI). Logical-point hosts (macOS) leave this at `1.0`.
+    pub fn set_ui_scale(&mut self, ui_scale: f32) {
+        self.ui_scale = if ui_scale.is_finite() {
+            ui_scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Active UI DPI scale factor (`1.0` on logical-point hosts, monitor scale on Windows PMv2).
+    pub fn ui_scale(&self) -> f32 {
+        self.ui_scale
+    }
+
+    fn scale_px(&self, logical: i32) -> i32 {
+        ((logical as f32) * self.ui_scale).round().max(1.0) as i32
     }
 
     fn safe_bounds_for_rect(&self, rect: RectI32) -> RectI32 {
@@ -267,15 +288,48 @@ impl CaptureController {
         z_order: i32,
         owner_pid: i32,
     ) -> Vec<SnapCandidate> {
+        Self::fuse_sub_elements_scaled(
+            ax_elements,
+            visual_rects,
+            pt,
+            app_name,
+            z_order,
+            owner_pid,
+            1.0,
+        )
+    }
+
+    /// DPI-scaled variant of [`Self::fuse_sub_elements`] for physical-pixel hosts (Windows PMv2).
+    pub fn fuse_sub_elements_scaled(
+        ax_elements: &[SnapCandidate],
+        visual_rects: &[RectI32],
+        pt: PointI32,
+        app_name: &str,
+        z_order: i32,
+        owner_pid: i32,
+        ui_scale: f32,
+    ) -> Vec<SnapCandidate> {
+        let s = if ui_scale.is_finite() {
+            ui_scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let min_dim = (18.0 * s).round().max(18.0) as i32;
+        let dup_xy = (8.0 * s).round().max(8.0) as i32;
+        let dup_wh = (10.0 * s).round().max(10.0) as i32;
+
         let mut raw: Vec<SnapCandidate> = Vec::with_capacity(ax_elements.len() + visual_rects.len());
         for elem in ax_elements {
-            if elem.contains_point(pt) && elem.bounds.width >= 18 && elem.bounds.height >= 18 {
+            if elem.contains_point(pt)
+                && elem.bounds.width >= min_dim
+                && elem.bounds.height >= min_dim
+            {
                 raw.push(elem.clone());
             }
         }
         for &rect in visual_rects {
-            if rect.width < 18
-                || rect.height < 18
+            if rect.width < min_dim
+                || rect.height < min_dim
                 || pt.x < rect.x
                 || pt.y < rect.y
                 || pt.x >= rect.right()
@@ -284,10 +338,10 @@ impl CaptureController {
                 continue;
             }
             let dup = raw.iter().any(|existing| {
-                (existing.bounds.x - rect.x).abs() <= 8
-                    && (existing.bounds.y - rect.y).abs() <= 8
-                    && (existing.bounds.width - rect.width).abs() <= 10
-                    && (existing.bounds.height - rect.height).abs() <= 10
+                (existing.bounds.x - rect.x).abs() <= dup_xy
+                    && (existing.bounds.y - rect.y).abs() <= dup_xy
+                    && (existing.bounds.width - rect.width).abs() <= dup_wh
+                    && (existing.bounds.height - rect.height).abs() <= dup_wh
             });
             if !dup {
                 raw.push(SnapCandidate {
@@ -510,13 +564,14 @@ impl CaptureController {
             return None;
         }
         let safe_bounds = self.safe_bounds_for_rect(sel);
-        Some(ToolbarLayout::compute(
+        Some(ToolbarLayout::compute_scaled(
             sel,
             safe_bounds,
             self.active_tool,
             self.doc.can_undo(),
             self.doc.can_redo(),
             self.locale,
+            self.ui_scale,
         ))
     }
 
@@ -524,6 +579,9 @@ impl CaptureController {
     pub fn on_mouse_move(&mut self, pt: PointI32) -> ControllerOutcome {
         let clamped_pt = clamp_point(pt, self.virtual_bounds);
         self.cursor_pos = clamped_pt;
+        let hysteresis = self.scale_px(LOCKED_SNAP_HYSTERESIS_PX);
+        let drag_deadzone = self.scale_px(DRAG_DEADZONE_PX);
+        let min_extent = self.scale_px(MIN_SELECTION_EXTENT) as u32;
 
         match self.phase {
             CapturePhase::HoverSnap => {
@@ -533,9 +591,7 @@ impl CaptureController {
                     let jitter = (clamped_pt.x - anchor_pt.x)
                         .abs()
                         .max((clamped_pt.y - anchor_pt.y).abs());
-                    if point_in_rect(clamped_pt, locked_bounds)
-                        && jitter <= LOCKED_SNAP_HYSTERESIS_PX
-                    {
+                    if point_in_rect(clamped_pt, locked_bounds) && jitter <= hysteresis {
                         // Keep the user's Tab/Wheel/Space-chosen big box locked across small hand jitter.
                         return ControllerOutcome::NeedsRedraw;
                     }
@@ -550,7 +606,7 @@ impl CaptureController {
                     let dx = (clamped_pt.x - origin.x).abs();
                     let dy = (clamped_pt.y - origin.y).abs();
                     if !self.drag_moved_beyond_deadzone
-                        && (dx >= DRAG_DEADZONE_PX || dy >= DRAG_DEADZONE_PX)
+                        && (dx >= drag_deadzone || dy >= drag_deadzone)
                     {
                         self.drag_moved_beyond_deadzone = true;
                     }
@@ -575,7 +631,7 @@ impl CaptureController {
                         handle,
                         dx,
                         dy,
-                        SizeU32::new(MIN_SELECTION_EXTENT as u32, MIN_SELECTION_EXTENT as u32),
+                        SizeU32::new(min_extent, min_extent),
                         Some(self.virtual_bounds),
                     );
                     self.selection = Some(resized);
@@ -680,7 +736,8 @@ impl CaptureController {
                 };
 
                 // 2. 8-handle selection resize hit-test.
-                if let Some(handle) = hit_test_resize_handle(sel, clamped_pt) {
+                if let Some(handle) = hit_test_resize_handle_scaled(sel, clamped_pt, self.ui_scale)
+                {
                     self.active_handle = Some(handle);
                     self.handle_last_pt = clamped_pt;
                     return ControllerOutcome::NeedsRedraw;
@@ -738,14 +795,16 @@ impl CaptureController {
             CapturePhase::DragSelecting => {
                 let origin = self.drag_origin.take().unwrap_or(clamped_pt);
                 let dragged = RectI32::from_points(origin, clamped_pt);
+                let drag_deadzone = self.scale_px(DRAG_DEADZONE_PX);
+                let min_extent = self.scale_px(MIN_SELECTION_EXTENT);
                 let dragged_far = self.drag_moved_beyond_deadzone
-                    || (clamped_pt.x - origin.x).abs() >= DRAG_DEADZONE_PX
-                    || (clamped_pt.y - origin.y).abs() >= DRAG_DEADZONE_PX;
+                    || (clamped_pt.x - origin.x).abs() >= drag_deadzone
+                    || (clamped_pt.y - origin.y).abs() >= drag_deadzone;
                 self.drag_moved_beyond_deadzone = false;
 
                 let chosen = if dragged_far
-                    && dragged.width >= MIN_SELECTION_EXTENT
-                    && dragged.height >= MIN_SELECTION_EXTENT
+                    && dragged.width >= min_extent
+                    && dragged.height >= min_extent
                 {
                     Some(clamp_rect(dragged, self.virtual_bounds))
                 } else {
@@ -995,7 +1054,12 @@ impl CaptureController {
         let Some(mut sel) = self.selection else {
             return ControllerOutcome::None;
         };
-        let step = if modifiers.shift { 10 } else { 1 };
+        let step = if modifiers.shift {
+            self.scale_px(10)
+        } else {
+            1
+        };
+        let min_extent = self.scale_px(MIN_SELECTION_EXTENT);
         let (dx, dy) = match key {
             KeyCode::ArrowUp => (0, -step),
             KeyCode::ArrowDown => (0, step),
@@ -1005,8 +1069,8 @@ impl CaptureController {
         };
 
         if modifiers.alt {
-            sel.width = (sel.width + dx).max(MIN_SELECTION_EXTENT);
-            sel.height = (sel.height + dy).max(MIN_SELECTION_EXTENT);
+            sel.width = (sel.width + dx).max(min_extent);
+            sel.height = (sel.height + dy).max(min_extent);
             self.selection = Some(clamp_rect(sel, self.virtual_bounds));
         } else {
             let max_x = self.virtual_bounds.right() - sel.width;
@@ -1023,13 +1087,15 @@ impl CaptureController {
         if !self.window_snap_enabled {
             return Vec::new();
         }
+        let dup_tol = self.scale_px(4);
+        let edge_grab = self.scale_px(WINDOW_EDGE_GRAB_PX);
         let mut stack: Vec<SnapCandidate> = Vec::new();
         let mut push_unique = |cand: &SnapCandidate| {
             let dup = stack.iter().any(|existing| {
-                (existing.bounds.x - cand.bounds.x).abs() <= 4
-                    && (existing.bounds.y - cand.bounds.y).abs() <= 4
-                    && (existing.bounds.width - cand.bounds.width).abs() <= 4
-                    && (existing.bounds.height - cand.bounds.height).abs() <= 4
+                (existing.bounds.x - cand.bounds.x).abs() <= dup_tol
+                    && (existing.bounds.y - cand.bounds.y).abs() <= dup_tol
+                    && (existing.bounds.width - cand.bounds.width).abs() <= dup_tol
+                    && (existing.bounds.height - cand.bounds.height).abs() <= dup_tol
             });
             if !dup {
                 stack.push(cand.clone());
@@ -1038,10 +1104,10 @@ impl CaptureController {
 
         let near_window_edge = self.topmost_window_at(pt).is_some_and(|w| {
             let b = w.bounds;
-            pt.x - b.x < WINDOW_EDGE_GRAB_PX
-                || b.right() - 1 - pt.x < WINDOW_EDGE_GRAB_PX
-                || pt.y - b.y < WINDOW_EDGE_GRAB_PX
-                || b.bottom() - 1 - pt.y < WINDOW_EDGE_GRAB_PX
+            pt.x - b.x < edge_grab
+                || b.right() - 1 - pt.x < edge_grab
+                || pt.y - b.y < edge_grab
+                || b.bottom() - 1 - pt.y < edge_grab
         });
 
         let include_elements =
@@ -1183,12 +1249,25 @@ pub fn resize_handle_centers(sel: RectI32) -> [(ResizeHandle, PointI32); 8] {
     ]
 }
 
-/// Hit-tests all 8 resize handles around `sel`.
+/// Hit-tests all 8 resize handles around `sel` at 1.0x logical scale.
 pub fn hit_test_resize_handle(sel: RectI32, pt: PointI32) -> Option<ResizeHandle> {
+    hit_test_resize_handle_scaled(sel, pt, 1.0)
+}
+
+/// Hit-tests all 8 resize handles around `sel` using a DPI-scaled hit radius.
+pub fn hit_test_resize_handle_scaled(
+    sel: RectI32,
+    pt: PointI32,
+    ui_scale: f32,
+) -> Option<ResizeHandle> {
+    let s = if ui_scale.is_finite() {
+        ui_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let radius = ((HANDLE_HIT_RADIUS as f32) * s).round().max(8.0) as i32;
     for (handle, center) in resize_handle_centers(sel) {
-        if (pt.x - center.x).abs() <= HANDLE_HIT_RADIUS
-            && (pt.y - center.y).abs() <= HANDLE_HIT_RADIUS
-        {
+        if (pt.x - center.x).abs() <= radius && (pt.y - center.y).abs() <= radius {
             return Some(handle);
         }
     }

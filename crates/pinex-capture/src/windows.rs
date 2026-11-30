@@ -95,6 +95,7 @@ pub struct WindowsCaptureBackend;
 
 impl WindowsCaptureBackend {
     pub fn new() -> Self {
+        ensure_per_monitor_dpi_aware();
         Self
     }
 }
@@ -407,6 +408,10 @@ impl UiaSnapSession {
             return Vec::new();
         };
 
+        let dpi_scale = dpi_scale_for_point(pt);
+        let min_elem_px = (18.0 * dpi_scale).round().max(18.0) as i32;
+        let dup_tol_px = (4.0 * dpi_scale).round().max(4.0) as i32;
+
         let mut rects: Vec<(RectI32, String)> = Vec::new();
         let mut visited: usize = 0;
         let deadline = Instant::now() + UIA_TIME_BUDGET;
@@ -415,6 +420,8 @@ impl UiaSnapSession {
             &root,
             pt,
             clip_bounds,
+            min_elem_px,
+            dup_tol_px,
             0,
             &mut visited,
             deadline,
@@ -431,6 +438,8 @@ impl UiaSnapSession {
         parent: &IUIAutomationElement,
         pt: PointI32,
         clip_bounds: RectI32,
+        min_elem_px: i32,
+        dup_tol_px: i32,
         depth: usize,
         visited: &mut usize,
         deadline: Instant,
@@ -467,16 +476,17 @@ impl UiaSnapSession {
                     && pt.y >= clipped.y - 1
                     && pt.x < clipped.right() + 1
                     && pt.y < clipped.bottom() + 1;
-                if contains_cursor && clipped.width >= 16 && clipped.height >= 16 {
+                if contains_cursor && clipped.width >= min_elem_px && clipped.height >= min_elem_px
+                {
                     should_descend = true;
-                    let strictly_smaller = clipped.width < clip_bounds.width.saturating_sub(4)
-                        || clipped.height < clip_bounds.height.saturating_sub(4);
+                    let strictly_smaller = clipped.width < clip_bounds.width.saturating_sub(dup_tol_px)
+                        || clipped.height < clip_bounds.height.saturating_sub(dup_tol_px);
                     if strictly_smaller {
                         let dup = out.iter().any(|(existing, _)| {
-                            (existing.x - clipped.x).abs() <= 4
-                                && (existing.y - clipped.y).abs() <= 4
-                                && (existing.width - clipped.width).abs() <= 4
-                                && (existing.height - clipped.height).abs() <= 4
+                            (existing.x - clipped.x).abs() <= dup_tol_px
+                                && (existing.y - clipped.y).abs() <= dup_tol_px
+                                && (existing.width - clipped.width).abs() <= dup_tol_px
+                                && (existing.height - clipped.height).abs() <= dup_tol_px
                         });
                         if !dup {
                             let name = unsafe { current.CurrentName() }
@@ -493,6 +503,8 @@ impl UiaSnapSession {
                     &current,
                     pt,
                     clip_bounds,
+                    min_elem_px,
+                    dup_tol_px,
                     depth + 1,
                     visited,
                     deadline,
@@ -588,6 +600,19 @@ fn capture_rect_gdi(bounds: RectI32) -> Result<RgbaBuffer, CaptureError> {
             bounds.y,
             SRCCOPY | CAPTUREBLT,
         )
+        .or_else(|_| {
+            BitBlt(
+                mem_dc.0,
+                0,
+                0,
+                bounds.width,
+                bounds.height,
+                Some(screen_dc.0),
+                bounds.x,
+                bounds.y,
+                SRCCOPY,
+            )
+        })
     };
     if let Err(err) = blit_res {
         unsafe {
@@ -739,5 +764,16 @@ impl CaptureBackend for WindowsCaptureBackend {
         let buffer = capture_rect_gdi(display.bounds)?;
         let candidates = self.list_snap_candidates(None, include_elements)?;
         Ok(CaptureSession::new(vec![DisplayFrame { display, buffer }], candidates))
+    }
+
+    fn capture_region_fast(
+        &self,
+        region: RectI32,
+        _display_id_hint: Option<u32>,
+        _exclude_window_ids: &[u32],
+    ) -> Result<RgbaBuffer, CaptureError> {
+        // ScrollHudHwnd sets WDA_EXCLUDEFROMCAPTURE, so direct region BitBlt avoids full-4K
+        // capture + full-screen swizzle + EnumWindows overhead on every scroll stitch frame.
+        capture_rect_gdi(region)
     }
 }

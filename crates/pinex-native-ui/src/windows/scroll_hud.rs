@@ -39,11 +39,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetClientRect, GetWindowLongPtrW, IDC_ARROW, IDC_HAND, LWA_COLORKEY, LoadCursorW,
-    MA_NOACTIVATE, RegisterClassW, SW_SHOWNOACTIVATE, SetCursor, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    MA_NOACTIVATE, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
+    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -169,6 +169,7 @@ impl ScrollHudHwnd {
         }
         .map_err(|err| format!("CreateWindowExW(frame) failed: {err}"))?;
         unsafe {
+            SetWindowLongPtrW(frame_hwnd, GWLP_USERDATA, dpi_scale.to_bits() as usize as isize);
             let _ = SetLayeredWindowAttributes(
                 frame_hwnd,
                 COLORREF(COLORKEY_MAGENTA),
@@ -528,6 +529,17 @@ unsafe extern "system" fn frame_wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi > 0.0 {
+                let next_scale = (new_dpi / 96.0).clamp(1.0, 4.0);
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, next_scale.to_bits() as usize as isize);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -535,6 +547,17 @@ unsafe extern "system" fn frame_wnd_proc(
             let _ = unsafe { GetClientRect(hwnd, &mut rc) };
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
+            let raw_bits = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize as u32;
+            let dpi_scale = if raw_bits != 0 {
+                let s = f32::from_bits(raw_bits);
+                if s.is_finite() && s > 0.5 {
+                    s.clamp(1.0, 4.0)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
 
             unsafe {
                 // Fill with colorkey magenta so the interior is 100% transparent & click-through.
@@ -542,35 +565,45 @@ unsafe extern "system" fn frame_wnd_proc(
                 FillRect(hdc, &rc, key_brush);
                 let _ = DeleteObject(HGDIOBJ(key_brush.0));
 
-                // Subtle dark halo + crisp emerald outer border (2px stroke, no AA fringing).
-                let halo_pen = CreatePen(PS_SOLID, 4, COLORREF(0x001E_1E1E));
-                let emerald_pen = CreatePen(PS_SOLID, 2, COLORREF(0x0081_B910)); // BGR for #10B981
-                let white_pen = CreatePen(PS_SOLID, 3, COLORREF(0x00FF_FFFF));
+                // DPI-scaled dark halo + crisp emerald outer border (no AA fringing).
+                let halo_w = scale_i32(4, dpi_scale);
+                let emerald_w = scale_i32(2, dpi_scale);
+                let white_w = scale_i32(3, dpi_scale);
+                let inset = (halo_w / 2).max(2);
+                let right = (w - 1 - inset).max(inset);
+                let bottom = (h - 1 - inset).max(inset);
+
+                let halo_pen = CreatePen(PS_SOLID, halo_w, COLORREF(0x001E_1E1E));
+                let emerald_pen = CreatePen(PS_SOLID, emerald_w, COLORREF(0x0081_B910)); // BGR for #10B981
+                let white_pen = CreatePen(PS_SOLID, white_w, COLORREF(0x00FF_FFFF));
 
                 let old_pen = SelectObject(hdc, HGDIOBJ(halo_pen.0));
-                draw_rect_outline(hdc, 2, 2, w - 3, h - 3);
+                draw_rect_outline(hdc, inset, inset, right, bottom);
                 SelectObject(hdc, HGDIOBJ(emerald_pen.0));
-                draw_rect_outline(hdc, 2, 2, w - 3, h - 3);
+                draw_rect_outline(hdc, inset, inset, right, bottom);
 
                 // Crisp white corner brackets.
-                let corner = 12.min(w / 4).min(h / 4).max(4);
+                let corner = scale_i32(12, dpi_scale)
+                    .min(w / 4)
+                    .min(h / 4)
+                    .max(scale_i32(4, dpi_scale));
                 SelectObject(hdc, HGDIOBJ(white_pen.0));
                 // Top-left
-                let _ = MoveToEx(hdc, 2, 2 + corner, None);
-                let _ = LineTo(hdc, 2, 2);
-                let _ = LineTo(hdc, 2 + corner, 2);
+                let _ = MoveToEx(hdc, inset, inset + corner, None);
+                let _ = LineTo(hdc, inset, inset);
+                let _ = LineTo(hdc, inset + corner, inset);
                 // Top-right
-                let _ = MoveToEx(hdc, w - 3 - corner, 2, None);
-                let _ = LineTo(hdc, w - 3, 2);
-                let _ = LineTo(hdc, w - 3, 2 + corner);
+                let _ = MoveToEx(hdc, right - corner, inset, None);
+                let _ = LineTo(hdc, right, inset);
+                let _ = LineTo(hdc, right, inset + corner);
                 // Bottom-left
-                let _ = MoveToEx(hdc, 2, h - 3 - corner, None);
-                let _ = LineTo(hdc, 2, h - 3);
-                let _ = LineTo(hdc, 2 + corner, h - 3);
+                let _ = MoveToEx(hdc, inset, bottom - corner, None);
+                let _ = LineTo(hdc, inset, bottom);
+                let _ = LineTo(hdc, inset + corner, bottom);
                 // Bottom-right
-                let _ = MoveToEx(hdc, w - 3 - corner, h - 3, None);
-                let _ = LineTo(hdc, w - 3, h - 3);
-                let _ = LineTo(hdc, w - 3, h - 3 - corner);
+                let _ = MoveToEx(hdc, right - corner, bottom, None);
+                let _ = LineTo(hdc, right, bottom);
+                let _ = LineTo(hdc, right, bottom - corner);
 
                 SelectObject(hdc, old_pen);
                 let _ = DeleteObject(HGDIOBJ(halo_pen.0));
@@ -609,6 +642,28 @@ unsafe extern "system" fn control_wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi > 0.0 {
+                st.dpi_scale = (new_dpi / 96.0).clamp(1.0, 4.0);
+            }
+            if lparam.0 != 0 {
+                let suggested = unsafe { *(lparam.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        (suggested.right - suggested.left).max(120),
+                        (suggested.bottom - suggested.top).max(28),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_SETCURSOR => {
             let cursor_id = if st.hovered.is_some() {
                 IDC_HAND
@@ -735,6 +790,28 @@ unsafe extern "system" fn preview_wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi > 0.0 {
+                st.dpi_scale = (new_dpi / 96.0).clamp(1.0, 4.0);
+            }
+            if lparam.0 != 0 {
+                let suggested = unsafe { *(lparam.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        (suggested.right - suggested.left).max(120),
+                        (suggested.bottom - suggested.top).max(28),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };

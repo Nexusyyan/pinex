@@ -450,11 +450,45 @@ pub fn pin_from_clipboard(app: &AppHandle) -> Result<(), String> {
     let Some(image) = state.read_clipboard_image()? else {
         return Err("no image currently in clipboard".to_string());
     };
-    let width = image.width().clamp(64, 1200) as i32;
-    let height = image.height().clamp(64, 900) as i32;
-    let bounds = RectI32::new(140, 140, width, height);
+    let bounds = compute_clipboard_pin_bounds(&state, image.width(), image.height());
     let _ = create_pin_from_image(app, &state, bounds, image)?;
     Ok(())
+}
+
+fn compute_clipboard_pin_bounds(state: &HostState, img_w: u32, img_h: u32) -> RectI32 {
+    let displays = state.capture_backend().list_displays().unwrap_or_default();
+    let target_display = displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first());
+    let (screen_bounds, scale) = match target_display {
+        Some(d) => (d.bounds, d.scale_factor.clamp(1.0, 4.0)),
+        None => (RectI32::new(0, 0, 1440, 900), 1.0),
+    };
+
+    // On macOS, window bounds are in logical points while retina clipboard images may be 2x;
+    // on Windows PMv2, window bounds are in physical pixels matching the clipboard pixel grid.
+    let src_w = if cfg!(target_os = "macos") {
+        f64::from(img_w.max(1)) / scale
+    } else {
+        f64::from(img_w.max(1))
+    };
+    let src_h = if cfg!(target_os = "macos") {
+        f64::from(img_h.max(1)) / scale
+    } else {
+        f64::from(img_h.max(1))
+    };
+
+    let max_w = (f64::from(screen_bounds.width) * 0.65).max(320.0);
+    let max_h = (f64::from(screen_bounds.height) * 0.65).max(240.0);
+    let fit = (max_w / src_w).min(max_h / src_h).min(1.0);
+    let min_dim = (64.0 * if cfg!(target_os = "windows") { scale } else { 1.0 }).round() as i32;
+    let width = ((src_w * fit).round() as i32).max(min_dim);
+    let height = ((src_h * fit).round() as i32).max(min_dim);
+
+    let x = screen_bounds.x + ((screen_bounds.width - width) / 2).max(0);
+    let y = screen_bounds.y + ((screen_bounds.height - height) / 2).max(0);
+    RectI32::new(x, y, width, height)
 }
 
 /// Toggles click-through mode across all active floating pins.
@@ -597,7 +631,8 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
     let Ok(cfg) = state.get_config() else {
         return;
     };
-    let (screen_bounds, single_display_id) = resolve_screen_for_region(&state, target_region);
+    let (screen_bounds, single_display_id, coord_dpi_scale) =
+        resolve_screen_for_region(&state, target_region);
     let ax_trusted = state.check_permissions().accessibility;
     // When Auto mode is configured in Settings and Accessibility is granted, arm Auto mode in
     // safe cursor-wait state: scrolling starts automatically as soon as the pointer rests inside
@@ -699,8 +734,9 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
     let mut waiting_for_cursor = initial_auto;
     let mut auto_steps_sent: u32 = 0;
     const MAX_AUTO_STEPS_PER_BURST: u32 = 60;
-    const AUTO_MOUSE_ESCAPE_PX: i32 = 42;
-    const AUTO_SETTLE_DRIFT_PX: i32 = 8;
+    let auto_mouse_escape_px = (42.0 * coord_dpi_scale).round().max(42.0) as i32;
+    let auto_settle_drift_px = (8.0 * coord_dpi_scale).round().max(8.0) as i32;
+    let logical_region_h = f64::from(target_region.height) / coord_dpi_scale.max(1.0);
     const AUTO_SETTLE_MS: u64 = 220;
 
     while control.pending_finish().is_none() && !state.is_quitting() {
@@ -749,8 +785,8 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                     let now = std::time::Instant::now();
                     let settled = match settle_candidate {
                         Some((prev, since))
-                            if (cur.0 - prev.0).abs() <= AUTO_SETTLE_DRIFT_PX
-                                && (cur.1 - prev.1).abs() <= AUTO_SETTLE_DRIFT_PX =>
+                            if (cur.0 - prev.0).abs() <= auto_settle_drift_px
+                                && (cur.1 - prev.1).abs() <= auto_settle_drift_px =>
                         {
                             now.duration_since(since) >= Duration::from_millis(AUTO_SETTLE_MS)
                         }
@@ -782,8 +818,8 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                         // Fire the first smooth scroll glide immediately once Frame 0 is captured
                         // so the very next capture observes fresh scrolled pixels.
                         if stats.frames_stitched >= 1 && !is_escape_key_pressed() {
-                            let step_px = -((f64::from(target_region.height) * 0.32)
-                                .clamp(140.0, 260.0) as i32);
+                            let step_px =
+                                -((logical_region_h * 0.32).clamp(140.0, 260.0) as i32);
                             if let Err(err) = send_scroll_wheel_pixels(
                                 &trigger,
                                 ScrollDirection::Vertical,
@@ -823,8 +859,8 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                     waiting_for_cursor = true;
                 }
                 (Some((ax, ay)), Some(cur)) => {
-                    let moved_away = (cur.0 - ax).abs() > AUTO_MOUSE_ESCAPE_PX
-                        || (cur.1 - ay).abs() > AUTO_MOUSE_ESCAPE_PX
+                    let moved_away = (cur.0 - ax).abs() > auto_mouse_escape_px
+                        || (cur.1 - ay).abs() > auto_mouse_escape_px
                         || !cursor_ready_for_auto(cur, target_region, control_rect);
                     if moved_away || auto_steps_sent >= MAX_AUTO_STEPS_PER_BURST {
                         auto_active = false;
@@ -868,30 +904,17 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
             ScrollCaptureMode::Manual
         });
 
-        let session_res = if let Some(display_id) = single_display_id {
-            state
-                .capture_backend()
-                .capture_display(display_id, &hud_window_ids, false)
-        } else {
-            state
-                .capture_backend()
-                .capture_all_displays(&hud_window_ids, false)
-        };
-        let session = match session_res {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(error = %err, "scroll frame capture failed");
-                break;
-            }
-        };
-        let frame = match session.crop_virtual_rect(&target_region) {
+        let frame = match state.capture_backend().capture_region_fast(
+            target_region,
+            single_display_id,
+            &hud_window_ids,
+        ) {
             Ok(f) => f,
             Err(err) => {
-                tracing::warn!(error = %err, "scroll frame crop failed");
+                tracing::warn!(error = %err, "scroll region fast capture failed");
                 break;
             }
         };
-        drop(session);
 
         match scroll_loop.push_frame(&frame) {
             Ok(ScrollStepAction::Continue {
@@ -927,8 +950,8 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                     // Re-verify pointer has not moved right before injecting a wheel tick.
                     let still_anchored = auto_anchor.zip(current_cursor_position()).is_some_and(
                         |((ax, ay), cur)| {
-                            (cur.0 - ax).abs() <= AUTO_MOUSE_ESCAPE_PX
-                                && (cur.1 - ay).abs() <= AUTO_MOUSE_ESCAPE_PX
+                            (cur.0 - ax).abs() <= auto_mouse_escape_px
+                                && (cur.1 - ay).abs() <= auto_mouse_escape_px
                                 && cursor_ready_for_auto(cur, target_region, control_rect)
                         },
                     );
@@ -950,7 +973,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                         native_bridge::update_scroll_hud(&app, snap, None);
                     } else {
                         let step_px =
-                            -((f64::from(target_region.height) * 0.32).clamp(140.0, 260.0) as i32);
+                            -((logical_region_h * 0.32).clamp(140.0, 260.0) as i32);
                         // NEVER pass a cursor warp point: wheel posts cleanly at the user's cursor.
                         if let Err(err) = send_scroll_wheel_pixels(
                             &trigger,
@@ -1149,9 +1172,16 @@ fn cursor_ready_for_auto(pt: (i32, i32), region: RectI32, control_rect: RectI32)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn resolve_screen_for_region(state: &HostState, region: RectI32) -> (RectI32, Option<u32>) {
+fn resolve_screen_for_region(state: &HostState, region: RectI32) -> (RectI32, Option<u32>, f64) {
     let cx = region.x + region.width / 2;
     let cy = region.y + region.height / 2;
+    let coord_scale_of = |scale: f64| -> f64 {
+        if cfg!(target_os = "windows") {
+            scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        }
+    };
     if let Ok(displays) = state.capture_backend().list_displays() {
         if let Some(d) = displays.iter().find(|d| {
             region.x >= d.bounds.x
@@ -1159,7 +1189,7 @@ fn resolve_screen_for_region(state: &HostState, region: RectI32) -> (RectI32, Op
                 && region.right() <= d.bounds.right()
                 && region.bottom() <= d.bounds.bottom()
         }) {
-            return (d.bounds, Some(d.id));
+            return (d.bounds, Some(d.id), coord_scale_of(d.scale_factor));
         }
         if let Some(d) = displays.iter().find(|d| {
             cx >= d.bounds.x
@@ -1167,17 +1197,17 @@ fn resolve_screen_for_region(state: &HostState, region: RectI32) -> (RectI32, Op
                 && cx < d.bounds.right()
                 && cy < d.bounds.bottom()
         }) {
-            return (d.bounds, None);
+            return (d.bounds, None, coord_scale_of(d.scale_factor));
         }
         if let Some(primary) = displays
             .iter()
             .find(|d| d.is_primary)
             .or_else(|| displays.first())
         {
-            return (primary.bounds, None);
+            return (primary.bounds, None, coord_scale_of(primary.scale_factor));
         }
     }
-    (RectI32::new(0, 0, 1440, 900), None)
+    (RectI32::new(0, 0, 1440, 900), None, 1.0)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

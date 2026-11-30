@@ -275,9 +275,13 @@ pub const DEFAULT_SWATCH_COLORS: [ColorRgba; 7] = [
     ColorRgba { r: 0x1A, g: 0x1A, b: 0x1A, a: 0xFF }, // Charcoal
 ];
 
+fn scale_i32(logical: i32, ui_scale: f32) -> i32 {
+    ((logical as f32) * ui_scale).round().max(1.0) as i32
+}
+
 impl ToolbarLayout {
-    /// Computes the floating toolbar and secondary style bar rectangles, automatically
-    /// flipping above or inside the selection when near screen edges.
+    /// Computes the floating toolbar and secondary style bar rectangles at 1.0x logical scale,
+    /// automatically flipping above or inside the selection when near screen edges.
     pub fn compute(
         selection: RectI32,
         screen_bounds: RectI32,
@@ -285,6 +289,29 @@ impl ToolbarLayout {
         can_undo: bool,
         can_redo: bool,
         locale: UiLocale,
+    ) -> Self {
+        Self::compute_scaled(
+            selection,
+            screen_bounds,
+            active_tool,
+            can_undo,
+            can_redo,
+            locale,
+            1.0,
+        )
+    }
+
+    /// Computes the floating toolbar and secondary style bar rectangles scaled by `ui_scale`
+    /// (e.g. `1.0` in macOS logical point space, `2.25` in Windows 225% physical pixel space).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_scaled(
+        selection: RectI32,
+        screen_bounds: RectI32,
+        active_tool: AnnotationTool,
+        can_undo: bool,
+        can_redo: bool,
+        locale: UiLocale,
+        ui_scale: f32,
     ) -> Self {
         let labels = hud_labels(locale);
         let specs: Vec<(ToolbarAction, &str, &'static str, bool, bool, bool)> = vec![
@@ -311,103 +338,155 @@ impl ToolbarLayout {
 
         // 2 visual separators: after StepBadge (idx 10) and after Redo (idx 12).
         let num_buttons = specs.len() as i32;
-        let main_w = BAR_PAD_X * 2 + num_buttons * BTN_SIZE + (num_buttons - 1) * BTN_GAP + SEP_WIDTH * 2;
+        let base_main_w =
+            BAR_PAD_X * 2 + num_buttons * BTN_SIZE + (num_buttons - 1) * BTN_GAP + SEP_WIDTH * 2;
+        let raw_scale = if ui_scale.is_finite() {
+            ui_scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        // Keep the floating bar safely inside narrow displays when high DPI scaling is active.
+        let max_fit_w = (screen_bounds.width - scale_i32(SCREEN_MARGIN, raw_scale) * 2).max(320);
+        let s = if ((base_main_w as f32) * raw_scale) > (max_fit_w as f32) {
+            ((max_fit_w as f32) / (base_main_w as f32)).clamp(0.75, raw_scale)
+        } else {
+            raw_scale
+        };
+
+        let bar_height = scale_i32(BAR_HEIGHT, s);
+        let style_bar_height = scale_i32(STYLE_BAR_HEIGHT, s);
+        let bar_gap = scale_i32(BAR_GAP, s);
+        let style_gap = scale_i32(STYLE_GAP, s);
+        let bar_pad_x = scale_i32(BAR_PAD_X, s);
+        let btn_size = scale_i32(BTN_SIZE, s);
+        let btn_gap = scale_i32(BTN_GAP, s);
+        let sep_width = scale_i32(SEP_WIDTH, s);
+        let screen_margin = scale_i32(SCREEN_MARGIN, s);
+        let inside_pad = scale_i32(12, s);
+
+        let main_w =
+            bar_pad_x * 2 + num_buttons * btn_size + (num_buttons - 1) * btn_gap + sep_width * 2;
         let show_style = !matches!(active_tool, AnnotationTool::Select);
         let total_stack_h = if show_style {
-            BAR_HEIGHT + STYLE_GAP + STYLE_BAR_HEIGHT
+            bar_height + style_gap + style_bar_height
         } else {
-            BAR_HEIGHT
+            bar_height
         };
 
         let screen_right = screen_bounds.x + screen_bounds.width;
         let screen_bottom = screen_bounds.y + screen_bounds.height;
 
-        let below_y = selection.y + selection.height + BAR_GAP;
-        let above_y = selection.y - BAR_GAP - total_stack_h;
+        let below_y = selection.y + selection.height + bar_gap;
+        let above_y = selection.y - bar_gap - total_stack_h;
 
-        let (placement, main_y) = if below_y + total_stack_h <= screen_bottom - SCREEN_MARGIN {
+        let (placement, main_y) = if below_y + total_stack_h <= screen_bottom - screen_margin {
             (ToolbarPlacement::BelowSelection, below_y)
-        } else if above_y >= screen_bounds.y + SCREEN_MARGIN {
+        } else if above_y >= screen_bounds.y + screen_margin {
             let y = if show_style {
-                above_y + STYLE_BAR_HEIGHT + STYLE_GAP
+                above_y + style_bar_height + style_gap
             } else {
                 above_y
             };
             (ToolbarPlacement::AboveSelection, y)
         } else {
-            let inside_bottom = (selection.y + selection.height - 12 - BAR_HEIGHT)
-                .clamp(screen_bounds.y + SCREEN_MARGIN, screen_bottom - SCREEN_MARGIN - BAR_HEIGHT);
+            let inside_bottom = (selection.y + selection.height - inside_pad - bar_height).clamp(
+                screen_bounds.y + screen_margin,
+                screen_bottom - screen_margin - bar_height,
+            );
             (ToolbarPlacement::InsideBottomRight, inside_bottom)
         };
 
         let ideal_x = selection.x + selection.width - main_w;
-        let min_x = screen_bounds.x + SCREEN_MARGIN;
-        let max_x = (screen_right - SCREEN_MARGIN - main_w).max(min_x);
+        let min_x = screen_bounds.x + screen_margin;
+        let max_x = (screen_right - screen_margin - main_w).max(min_x);
         let main_x = ideal_x.clamp(min_x, max_x);
-        let main_bar = RectI32::new(main_x, main_y, main_w, BAR_HEIGHT);
+        let main_bar = RectI32::new(main_x, main_y, main_w, bar_height);
 
         let mut buttons = Vec::with_capacity(specs.len());
-        let mut cursor_x = main_bar.x + BAR_PAD_X;
-        let btn_y = main_bar.y + (BAR_HEIGHT - BTN_SIZE) / 2;
+        let mut cursor_x = main_bar.x + bar_pad_x;
+        let btn_y = main_bar.y + (bar_height - btn_size) / 2;
 
         for (idx, (action, label, shortcut, active, enabled, primary)) in
             specs.into_iter().enumerate()
         {
             if idx == 10 || idx == 12 {
-                cursor_x += SEP_WIDTH;
+                cursor_x += sep_width;
             }
             buttons.push(ToolbarButton {
                 action,
-                rect: RectI32::new(cursor_x, btn_y, BTN_SIZE, BTN_SIZE),
+                rect: RectI32::new(cursor_x, btn_y, btn_size, btn_size),
                 label: label.to_string(),
                 shortcut,
                 active,
                 enabled,
                 primary,
             });
-            cursor_x += BTN_SIZE + BTN_GAP;
+            cursor_x += btn_size + btn_gap;
         }
 
         let (style_bar, style_swatches) = if show_style {
             let style_w = match active_tool {
-                AnnotationTool::Mosaic | AnnotationTool::Blur => 146,
-                _ => 266,
+                AnnotationTool::Mosaic | AnnotationTool::Blur => scale_i32(146, s),
+                _ => scale_i32(266, s),
             };
-            let style_x = main_bar.x.clamp(min_x, (screen_right - SCREEN_MARGIN - style_w).max(min_x));
+            let style_x =
+                main_bar.x.clamp(min_x, (screen_right - screen_margin - style_w).max(min_x));
             let style_y = match placement {
-                ToolbarPlacement::BelowSelection => main_bar.y + BAR_HEIGHT + STYLE_GAP,
+                ToolbarPlacement::BelowSelection => main_bar.y + bar_height + style_gap,
                 ToolbarPlacement::AboveSelection | ToolbarPlacement::InsideBottomRight => {
-                    (main_bar.y - STYLE_GAP - STYLE_BAR_HEIGHT).max(screen_bounds.y + SCREEN_MARGIN)
+                    (main_bar.y - style_gap - style_bar_height).max(screen_bounds.y + screen_margin)
                 }
             };
-            let bar = RectI32::new(style_x, style_y, style_w, STYLE_BAR_HEIGHT);
+            let bar = RectI32::new(style_x, style_y, style_w, style_bar_height);
             let mut swatches = Vec::new();
-            let mut sx = bar.x + 8;
-            let sy = bar.y + 6;
-            let sy_color = bar.y + 7;
+            let mut sx = bar.x + scale_i32(8, s);
+            let sy = bar.y + scale_i32(6, s);
+            let sy_color = bar.y + scale_i32(7, s);
 
             match active_tool {
                 AnnotationTool::Mosaic => {
+                    let chip_w = scale_i32(28, s);
+                    let chip_h = scale_i32(22, s);
+                    let step = scale_i32(34, s);
                     for &block in &[8_u32, 12, 18, 26] {
-                        swatches.push((RectI32::new(sx, sy, 28, 22), StyleOption::MosaicBlockSize(block)));
-                        sx += 34;
+                        swatches.push((
+                            RectI32::new(sx, sy, chip_w, chip_h),
+                            StyleOption::MosaicBlockSize(block),
+                        ));
+                        sx += step;
                     }
                 }
                 AnnotationTool::Blur => {
+                    let chip_w = scale_i32(28, s);
+                    let chip_h = scale_i32(22, s);
+                    let step = scale_i32(34, s);
                     for &sigma in &[2.0_f32, 4.0, 7.0, 12.0] {
-                        swatches.push((RectI32::new(sx, sy, 28, 22), StyleOption::BlurSigma(sigma)));
-                        sx += 34;
+                        swatches.push((
+                            RectI32::new(sx, sy, chip_w, chip_h),
+                            StyleOption::BlurSigma(sigma),
+                        ));
+                        sx += step;
                     }
                 }
                 _ => {
+                    let stroke_sz = scale_i32(22, s);
+                    let stroke_step = scale_i32(26, s);
+                    let color_sz = scale_i32(20, s);
+                    let color_step = scale_i32(24, s);
                     for &w in &[2.0_f32, 4.0, 7.0] {
-                        swatches.push((RectI32::new(sx, sy, 22, 22), StyleOption::StrokeWidth(w)));
-                        sx += 26;
+                        swatches.push((
+                            RectI32::new(sx, sy, stroke_sz, stroke_sz),
+                            StyleOption::StrokeWidth(w),
+                        ));
+                        sx += stroke_step;
                     }
-                    sx += 8;
+                    sx += scale_i32(8, s);
                     for color in DEFAULT_SWATCH_COLORS {
-                        swatches.push((RectI32::new(sx, sy_color, 20, 20), StyleOption::Color(color)));
-                        sx += 24;
+                        swatches.push((
+                            RectI32::new(sx, sy_color, color_sz, color_sz),
+                            StyleOption::Color(color),
+                        ));
+                        sx += color_step;
                     }
                 }
             }
@@ -552,5 +631,71 @@ mod tests {
         let (swatch_rect, expected_opt) = layout.style_swatches[0];
         let style_hit = layout.hit_test_style(PointI32::new(swatch_rect.x + 2, swatch_rect.y + 2));
         assert_eq!(style_hit, Some(expected_opt));
+    }
+
+    #[test]
+    fn toolbar_scaled_225_percent_for_4k_windows_display() {
+        let screen_4k = RectI32::new(0, 0, 3840, 2160);
+        let sel = RectI32::new(720, 420, 1600, 960);
+
+        let unscaled = ToolbarLayout::compute(
+            sel,
+            screen_4k,
+            AnnotationTool::Rect,
+            true,
+            false,
+            UiLocale::ZhCn,
+        );
+        let scaled = ToolbarLayout::compute_scaled(
+            sel,
+            screen_4k,
+            AnnotationTool::Rect,
+            true,
+            false,
+            UiLocale::ZhCn,
+            2.25,
+        );
+
+        assert_eq!(scaled.placement, ToolbarPlacement::BelowSelection);
+        // At 225% DPI, toolbar height & width must scale cleanly (~2.25x), never staying tiny 1x.
+        assert!(
+            scaled.main_bar.height >= (unscaled.main_bar.height as f32 * 2.1) as i32,
+            "expected ~2.25x toolbar height, got {} vs {}",
+            scaled.main_bar.height,
+            unscaled.main_bar.height
+        );
+        assert!(
+            scaled.main_bar.width >= (unscaled.main_bar.width as f32 * 2.1) as i32,
+            "expected ~2.25x toolbar width, got {} vs {}",
+            scaled.main_bar.width,
+            unscaled.main_bar.width
+        );
+        assert!(scaled.main_bar.right() <= screen_4k.right());
+        assert!(scaled.main_bar.bottom() <= screen_4k.bottom());
+        let unscaled_style = unscaled.style_bar.expect("unscaled style bar");
+        let style_bar = scaled.style_bar.expect("style bar shown for Rect tool");
+        assert!(
+            style_bar.height >= (unscaled_style.height as f32 * 2.15) as i32,
+            "expected ~2.25x style bar height, got {} vs {}",
+            style_bar.height,
+            unscaled_style.height
+        );
+        assert!(style_bar.bottom() <= screen_4k.bottom());
+
+        // Hit testing works accurately on scaled button bounds.
+        let copy_btn = scaled
+            .buttons
+            .iter()
+            .find(|b| b.action == ToolbarAction::Copy)
+            .expect("copy button exists");
+        assert!(copy_btn.rect.width >= 60);
+        assert!(copy_btn.rect.height >= 60);
+        assert_eq!(
+            scaled.hit_test(PointI32::new(
+                copy_btn.rect.x + copy_btn.rect.width / 2,
+                copy_btn.rect.y + copy_btn.rect.height / 2,
+            )),
+            Some(ToolbarAction::Copy)
+        );
     }
 }

@@ -688,7 +688,7 @@ impl HostState {
             ThemeSetting::Light => UiTheme::Light,
             ThemeSetting::Dark => UiTheme::Dark,
             ThemeSetting::System => {
-                if crate::tray::is_os_dark_mode() {
+                if crate::tray::is_os_apps_dark_mode() {
                     UiTheme::Dark
                 } else {
                     UiTheme::Light
@@ -832,6 +832,21 @@ fn detect_os_ui_locale() -> UiLocale {
                 if !cleaned.is_empty() {
                     return UiLocale::from_tag(cleaned);
                 }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+
+        let mut buf = [0_u16; 85];
+        // SAFETY: `buf` is a writable UTF-16 buffer of exact capacity `buf.len()` (LOCALE_NAME_MAX_LENGTH = 85).
+        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 1 {
+            let tag = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() {
+                return UiLocale::from_tag(trimmed);
             }
         }
     }

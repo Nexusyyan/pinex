@@ -302,7 +302,7 @@ pub fn send_scroll_wheel_pixels(
                 return Ok(());
             }
             if let (Some((sx, sy)), Some((cx, cy))) = (start_cursor, current_cursor_position())
-                && ((cx - sx).abs() > 42 || (cy - sy).abs() > 42)
+                && ((cx - sx).abs() > 84 || (cy - sy).abs() > 84)
             {
                 return Ok(());
             }

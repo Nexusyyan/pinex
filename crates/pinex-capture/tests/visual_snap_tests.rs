@@ -130,3 +130,76 @@ fn detects_vertical_sidebar_wide_titlebar_tinted_pill_and_bordered_card_quickly(
         "expected wide composer box (~780x100), got {input_rects:?}"
     );
 }
+
+#[test]
+fn windows_4k_225_percent_hidpi_downsamples_and_avoids_micro_fragments() {
+    // Simulate Windows Per-Monitor DPI v2 3840x2160 @ 225% (physical bounds == buffer size).
+    let w = 3840usize;
+    let h = 2160usize;
+    let s = 2.25_f64;
+    let px = |logical: usize| -> usize { ((logical as f64) * s).round() as usize };
+
+    let mut pixels = vec![255u8; w * h * 4];
+    // Top titlebar (0..48 logical) with 1-physical-pixel divider.
+    fill_rect(&mut pixels, w, 0, 0, w, px(48), [245, 246, 248, 255]);
+    fill_rect(&mut pixels, w, 0, px(48), w, px(48) + 2, [216, 220, 226, 255]);
+    // Left sidebar (0..260 logical) with 2px divider.
+    fill_rect(&mut pixels, w, 0, px(48) + 2, px(260), h, [247, 248, 250, 255]);
+    fill_rect(&mut pixels, w, px(260), px(48) + 2, px(260) + 2, h, [216, 220, 226, 255]);
+    // Bordered card inside main pane (360..1240, 200..460 logical) with simulated text glyphs.
+    let card_x0 = px(360);
+    let card_y0 = px(200);
+    let card_x1 = px(1240);
+    let card_y1 = px(460);
+    stroke_rect(&mut pixels, w, card_x0, card_y0, card_x1, card_y1, [212, 216, 224, 255]);
+    stroke_rect(
+        &mut pixels,
+        w,
+        card_x0 + 1,
+        card_y0 + 1,
+        card_x1 - 1,
+        card_y1 - 1,
+        [212, 216, 224, 255],
+    );
+    // Simulate CJK/Latin glyph strokes inside card (~24px physical = ~11px logical).
+    for row in [px(260), px(300), px(340)] {
+        for word in (px(400)..px(1080)).step_by(px(30)) {
+            fill_rect(&mut pixels, w, word, row, word + px(14), row + px(10), [32, 36, 44, 255]);
+        }
+    }
+
+    let buf = RgbaBuffer::from_raw(w as u32, h as u32, pixels).expect("valid 4k rgba");
+    let frame = DisplayFrame {
+        display: DisplayInfo {
+            id: 1,
+            name: r"\\.\DISPLAY1".to_string(),
+            bounds: RectI32::new(0, 0, w as i32, h as i32),
+            scale_factor: s,
+            is_primary: true,
+        },
+        buffer: buf,
+    };
+    let session = CaptureSession::new(vec![frame], Vec::new());
+
+    let t_build = std::time::Instant::now();
+    let index = VisualSnapIndex::from_session(&session);
+    let build_elapsed = t_build.elapsed();
+    let win = RectI32::new(0, 0, w as i32, h as i32);
+
+    // Query over interior text of the card in physical coordinates.
+    let t_query = std::time::Instant::now();
+    let rects = index.query_at(PointI32::new(px(620) as i32, px(304) as i32), win);
+    let query_elapsed = t_query.elapsed();
+
+    // Expect the physical-pixel card (~1980x585), and zero tiny < 30x30 physical glyph fragments.
+    assert!(
+        rects
+            .iter()
+            .any(|r| (1900..=2050).contains(&r.width) && (540..=620).contains(&r.height)),
+        "expected 4K HiDPI bordered card (~1980x585), got {rects:?} (build={build_elapsed:?}, query={query_elapsed:?})"
+    );
+    assert!(
+        rects.iter().all(|r| r.width >= 30 && r.height >= 30),
+        "must not emit micro glyph fragments at 225% DPI, got {rects:?}"
+    );
+}

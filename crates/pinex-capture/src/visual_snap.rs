@@ -20,10 +20,18 @@ const MIN_VERT_RUN: i32 = 18;
 const SURFACE_BG_DIFF: u8 = 9;
 
 /// Per-display 1x logical-resolution visual map with O(1) edge prefix sums.
+///
+/// On macOS, `bounds` is already in logical points so `coord_scale_x == coord_scale_y == 1.0`.
+/// On Per-Monitor-DPI-Aware Windows, `bounds` is in physical pixels while `display.scale_factor`
+/// is e.g. `2.25`; we downsample into a true 1x logical grid (`~1707x960` instead of `3840x2160`)
+/// and map coordinates back via `coord_scale_x / coord_scale_y` so memory drops 5x, build time
+/// drops 5x+, and all UI heuristic thresholds match real logical visual dimensions.
 struct DisplayVisualMap {
     bounds: RectI32,
     w: usize,
     h: usize,
+    coord_scale_x: f64,
+    coord_scale_y: f64,
     rgb: Vec<[u8; 3]>,
     h_edge: Vec<u8>,
     v_edge: Vec<u8>,
@@ -68,18 +76,32 @@ impl VisualSnapIndex {
 impl DisplayVisualMap {
     fn from_frame(frame: &DisplayFrame) -> Option<Self> {
         let bounds = frame.display.bounds;
-        let lw = bounds.width.max(0) as usize;
-        let lh = bounds.height.max(0) as usize;
+        let bw = bounds.width.max(0) as usize;
+        let bh = bounds.height.max(0) as usize;
         let pw = frame.buffer.width() as usize;
         let ph = frame.buffer.height() as usize;
-        if lw < 32 || lh < 32 || pw == 0 || ph == 0 {
+        if bw < 32 || bh < 32 || pw == 0 || ph == 0 {
             return None;
         }
+
+        // Detect physical-pixel bounds (Windows PMv2: buffer ~= bounds while scale_factor > 1.0)
+        // and downsample to true 1x logical grid so heuristics & RAM stay uniform across DPIs.
+        let eff_scale = (pw as f64) / (bw as f64);
+        let ds = if eff_scale < 1.15 && frame.display.scale_factor > 1.05 {
+            frame.display.scale_factor.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let lw = (((bw as f64) / ds).round() as usize).clamp(32, bw);
+        let lh = (((bh as f64) / ds).round() as usize).clamp(32, bh);
+        let coord_scale_x = (bw as f64) / (lw as f64);
+        let coord_scale_y = (bh as f64) / (lh as f64);
 
         let pixels = frame.buffer.pixels();
         let sx = (pw as f64) / (lw as f64);
         let sy = (ph as f64) / (lh as f64);
         let is_retina_2x = pw == lw * 2 && ph == lh * 2;
+        let is_downsampled = pw > lw || ph > lh;
 
         let total = lw * lh;
         let mut rgb = vec![[0u8; 3]; total];
@@ -142,6 +164,72 @@ impl DisplayVisualMap {
                     v_edge[dst_row + x] = ve;
                 }
             }
+        } else if is_downsampled {
+            // General HiDPI fractional downsampling (e.g. 125%, 150%, 175%, 225% on Windows):
+            // precompute X pixel coordinates and preserve 1-physical-pixel hairline dividers.
+            let p_stride = pw * 4;
+            let mut x_map = Vec::with_capacity(lw + 1);
+            for x in 0..=lw {
+                x_map.push((((x as f64) * sx).floor() as usize).min(pw - 1));
+            }
+            for y in 0..lh {
+                let py0 = (((y as f64) * sy).floor() as usize).min(ph - 1);
+                let py1 = ((((y + 1) as f64) * sy).floor() as usize)
+                    .saturating_sub(1)
+                    .clamp(py0, ph - 1);
+                let src_row0 = py0 * p_stride;
+                let src_row1 = py1 * p_stride;
+                let dst_row = y * lw;
+                for x in 0..lw {
+                    let px0 = x_map[x];
+                    let px1 = x_map[x + 1].saturating_sub(1).clamp(px0, pw - 1);
+                    let o00 = src_row0 + px0 * 4;
+                    let c00 = [pixels[o00], pixels[o00 + 1], pixels[o00 + 2]];
+                    rgb[dst_row + x] = c00;
+
+                    let mut he = if y > 0 {
+                        rgb_max_diff(rgb[dst_row - lw + x], c00)
+                    } else {
+                        0
+                    };
+                    if py1 > py0 {
+                        let o01 = src_row1 + px0 * 4;
+                        he = he.max(rgb_max_diff_slice(
+                            &pixels[o00..o00 + 3],
+                            &pixels[o01..o01 + 3],
+                        ));
+                    }
+                    if y > 0 && py0 > 0 {
+                        let prev_o = (py0 - 1) * p_stride + px0 * 4;
+                        he = he.max(rgb_max_diff_slice(
+                            &pixels[prev_o..prev_o + 3],
+                            &pixels[o00..o00 + 3],
+                        ));
+                    }
+                    h_edge[dst_row + x] = he;
+
+                    let mut ve = if x > 0 {
+                        rgb_max_diff(rgb[dst_row + x - 1], c00)
+                    } else {
+                        0
+                    };
+                    if px1 > px0 {
+                        let o10 = src_row0 + px1 * 4;
+                        ve = ve.max(rgb_max_diff_slice(
+                            &pixels[o00..o00 + 3],
+                            &pixels[o10..o10 + 3],
+                        ));
+                    }
+                    if x > 0 && px0 > 0 {
+                        let prev_o = src_row0 + (px0 - 1) * 4;
+                        ve = ve.max(rgb_max_diff_slice(
+                            &pixels[prev_o..prev_o + 3],
+                            &pixels[o00..o00 + 3],
+                        ));
+                    }
+                    v_edge[dst_row + x] = ve;
+                }
+            }
         } else {
             let p_stride = pw * 4;
             for y in 0..lh {
@@ -178,24 +266,34 @@ impl DisplayVisualMap {
             }
         }
 
-        // Build column-major vertical edge prefix sums (stride lh + 1).
+        // Build column-major vertical edge prefix sums (stride lh + 1) using 64-column cache tiles
+        // to avoid L1/TLB thrashing when reading row-major `v_edge`.
         let v_stride = lh + 1;
         let mut v_prefix = vec![0u16; lw * v_stride];
-        for x in 0..lw {
-            let mut acc: u16 = 0;
-            let pcol = x * v_stride;
+        const TILE_COLS: usize = 64;
+        let mut tile_acc = [0u16; TILE_COLS];
+        let mut x_base = 0usize;
+        while x_base < lw {
+            let tile_w = (lw - x_base).min(TILE_COLS);
+            tile_acc[..tile_w].fill(0);
             for y in 0..lh {
-                if v_edge[y * lw + x] >= SOFT_EDGE_THRESH {
-                    acc = acc.saturating_add(1);
+                let erow = y * lw + x_base;
+                for (i, acc) in tile_acc[..tile_w].iter_mut().enumerate() {
+                    if v_edge[erow + i] >= SOFT_EDGE_THRESH {
+                        *acc = acc.saturating_add(1);
+                    }
+                    v_prefix[(x_base + i) * v_stride + y + 1] = *acc;
                 }
-                v_prefix[pcol + y + 1] = acc;
             }
+            x_base += tile_w;
         }
 
         Some(Self {
             bounds,
             w: lw,
             h: lh,
+            coord_scale_x,
+            coord_scale_y,
             rgb,
             h_edge,
             v_edge,
@@ -241,7 +339,9 @@ impl DisplayVisualMap {
 
     fn query_at(&self, pt: PointI32, clip_bounds: RectI32) -> Vec<RectI32> {
         let clamped_clip = clamp_rect(clip_bounds, self.bounds);
-        if clamped_clip.width < MIN_BOX_W || clamped_clip.height < MIN_BOX_H {
+        let min_clip_w = ((f64::from(MIN_BOX_W) * self.coord_scale_x).round() as i32).max(MIN_BOX_W);
+        let min_clip_h = ((f64::from(MIN_BOX_H) * self.coord_scale_y).round() as i32).max(MIN_BOX_H);
+        if clamped_clip.width < min_clip_w || clamped_clip.height < min_clip_h {
             return Vec::new();
         }
         if pt.x < clamped_clip.x
@@ -252,12 +352,24 @@ impl DisplayVisualMap {
             return Vec::new();
         }
 
-        let lx = (pt.x - self.bounds.x) as usize;
-        let ly = (pt.y - self.bounds.y) as usize;
-        let wx0 = (clamped_clip.x - self.bounds.x) as usize;
-        let wy0 = (clamped_clip.y - self.bounds.y) as usize;
-        let wx1 = (clamped_clip.right() - self.bounds.x).min(self.w as i32) as usize;
-        let wy1 = (clamped_clip.bottom() - self.bounds.y).min(self.h as i32) as usize;
+        let lx = (((f64::from(pt.x - self.bounds.x)) / self.coord_scale_x).floor() as usize)
+            .min(self.w - 1);
+        let ly = (((f64::from(pt.y - self.bounds.y)) / self.coord_scale_y).floor() as usize)
+            .min(self.h - 1);
+        let wx0 = (((f64::from(clamped_clip.x - self.bounds.x)) / self.coord_scale_x).floor()
+            as usize)
+            .min(self.w - 1);
+        let wy0 = (((f64::from(clamped_clip.y - self.bounds.y)) / self.coord_scale_y).floor()
+            as usize)
+            .min(self.h - 1);
+        let wx1 = (((f64::from(clamped_clip.right() - self.bounds.x)) / self.coord_scale_x).ceil()
+            as usize)
+            .clamp(wx0 + 1, self.w);
+        let wy1 = (((f64::from(clamped_clip.bottom() - self.bounds.y)) / self.coord_scale_y).ceil()
+            as usize)
+            .clamp(wy0 + 1, self.h);
+        let lx = lx.clamp(wx0, wx1 - 1);
+        let ly = ly.clamp(wy0, wy1 - 1);
         let win_box = LocalBox::new(wx0, wy0, wx1, wy1);
 
         let mut found: Vec<LocalBox> = Vec::with_capacity(12);
@@ -310,38 +422,47 @@ impl DisplayVisualMap {
 
         // Convert to global coordinates, filter noise and window-identical rects, deduplicate, sort.
         let mut results: Vec<RectI32> = Vec::with_capacity(found.len());
+        let same_xy_tol = ((5.0 * self.coord_scale_x.max(self.coord_scale_y)).round() as i32).max(5);
+        let same_wh_tol = ((8.0 * self.coord_scale_x.max(self.coord_scale_y)).round() as i32).max(8);
+        let dup_wh_tol = ((6.0 * self.coord_scale_x.max(self.coord_scale_y)).round() as i32).max(6);
         for b in found {
             if !b.contains(lx, ly) {
                 continue;
             }
-            let rw = b.width() as i32;
-            let rh = b.height() as i32;
-            if rw < MIN_BOX_W || rh < MIN_BOX_H {
+            let rw_logical = b.width() as i32;
+            let rh_logical = b.height() as i32;
+            if rw_logical < MIN_BOX_W || rh_logical < MIN_BOX_H {
                 continue;
             }
-            let global = RectI32::new(
-                self.bounds.x + b.x0 as i32,
-                self.bounds.y + b.y0 as i32,
-                rw,
-                rh,
-            );
+            let gx0 = self.bounds.x + ((b.x0 as f64) * self.coord_scale_x).round() as i32;
+            let gy0 = self.bounds.y + ((b.y0 as f64) * self.coord_scale_y).round() as i32;
+            let gx1 = self.bounds.x + ((b.x1 as f64) * self.coord_scale_x).round() as i32;
+            let gy1 = self.bounds.y + ((b.y1 as f64) * self.coord_scale_y).round() as i32;
+            let global = RectI32::new(gx0, gy0, (gx1 - gx0).max(1), (gy1 - gy0).max(1));
             let clipped = clamp_rect(global, clamped_clip);
-            if clipped.width < MIN_BOX_W || clipped.height < MIN_BOX_H {
+            if clipped.width < min_clip_w || clipped.height < min_clip_h {
+                continue;
+            }
+            if pt.x < clipped.x
+                || pt.y < clipped.y
+                || pt.x >= clipped.right()
+                || pt.y >= clipped.bottom()
+            {
                 continue;
             }
             // Skip rects virtually identical to clip_bounds (already represented by the Window).
-            if (clipped.x - clamped_clip.x).abs() <= 5
-                && (clipped.y - clamped_clip.y).abs() <= 5
-                && (clipped.width - clamped_clip.width).abs() <= 8
-                && (clipped.height - clamped_clip.height).abs() <= 8
+            if (clipped.x - clamped_clip.x).abs() <= same_xy_tol
+                && (clipped.y - clamped_clip.y).abs() <= same_xy_tol
+                && (clipped.width - clamped_clip.width).abs() <= same_wh_tol
+                && (clipped.height - clamped_clip.height).abs() <= same_wh_tol
             {
                 continue;
             }
             let dup = results.iter().any(|e| {
-                (e.x - clipped.x).abs() <= 5
-                    && (e.y - clipped.y).abs() <= 5
-                    && (e.width - clipped.width).abs() <= 6
-                    && (e.height - clipped.height).abs() <= 6
+                (e.x - clipped.x).abs() <= same_xy_tol
+                    && (e.y - clipped.y).abs() <= same_xy_tol
+                    && (e.width - clipped.width).abs() <= dup_wh_tol
+                    && (e.height - clipped.height).abs() <= dup_wh_tol
             });
             if !dup {
                 results.push(clipped);

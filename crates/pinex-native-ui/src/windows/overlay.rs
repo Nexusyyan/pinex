@@ -8,54 +8,55 @@
 
 #![cfg(target_os = "windows")]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
-use pinex_canvas::doc::AnnotationTool;
-use pinex_canvas::render::render_annotated;
+use pinex_canvas::doc::{AnnotationTool, ColorRgba};
+use pinex_canvas::render::render_annotated_with_scales;
 use pinex_capture::{CaptureSession, SnapCandidate, VisualSnapIndex};
 use pinex_core::geometry::{PointI32, RectI32, ResizeHandle};
 use pinex_core::image_buf::RgbaBuffer;
 use tracing::debug;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
-};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
     DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, EndPaint, FF_SWISS, FW_MEDIUM, HDC, HGDIOBJ,
     InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
     VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos, GetParent, GetWindowLongPtrW, GetWindowTextW,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    BringWindowToTop, CS_DBLCLKS, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos, GetForegroundWindow, GetParent,
+    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
     IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFONT,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFONT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::events::{CaptureCommitAction, NativeUiCallback, NativeUiEvent};
 use crate::state::{
     CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,
-    hit_test_resize_handle,
+    hit_test_resize_handle_scaled,
 };
 use crate::toolbar::{HudPalette, UiLocale, UiPlatform, UiTheme};
 use crate::windows::overlay_hud::{
-    OverlayWindowState, build_virtual_backdrop_rgba, paint_overlay_frame,
+    OverlayWindowState, build_virtual_backdrops_bgra, paint_overlay_frame,
 };
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("PinexToolsOverlayHwnd");
@@ -232,16 +233,26 @@ impl OverlayHwnd {
         ensure_overlay_class_registered()?;
 
         let bounds = session.virtual_bounds();
-        let (backdrop_rgba, backdrop_w, backdrop_h) = build_virtual_backdrop_rgba(&session);
+        let (backdrop_bgra, dimmed_bgra, backdrop_w, backdrop_h) =
+            build_virtual_backdrops_bgra(&session);
         let visual_snap = if element_snap {
             Some(VisualSnapIndex::from_session(&session))
         } else {
             None
         };
 
+        let mut cursor = POINT::default();
+        let initial_pt = if unsafe { GetCursorPos(&mut cursor).is_ok() } {
+            PointI32::new(cursor.x, cursor.y)
+        } else {
+            PointI32::new(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+        };
+        let initial_ui_scale = session.ui_scale_for_point(initial_pt) as f32;
+
         let mut controller = CaptureController::new(bounds);
         let candidates = session.snap_candidates().to_vec();
         controller.set_safe_work_areas(pinex_capture::windows::list_work_areas());
+        controller.set_ui_scale(initial_ui_scale);
         controller.begin_session(bounds, candidates, window_snap, element_snap, locale);
         controller.set_scroll_pick_mode(scroll_pick_mode);
 
@@ -255,10 +266,18 @@ impl OverlayHwnd {
             controller,
             session: Some(session),
             visual_snap,
-            backdrop_rgba,
+            backdrop_bgra,
+            dimmed_bgra,
             backdrop_w,
             backdrop_h,
-            scratch_bgra: Vec::new(),
+            dib_surface: None,
+            font_cache: HashMap::new(),
+            prev_clear_rect: None,
+            prev_hud_rects: Vec::new(),
+            prev_had_annotations: false,
+            ann_cache: None,
+            self_invalidated: true,
+            theme,
             palette: HudPalette::for_platform(UiPlatform::Windows, theme),
             edit_hwnd: None,
             edit_font: None,
@@ -266,6 +285,7 @@ impl OverlayHwnd {
             callback,
             hovered_action: None,
             hovered_style_index: None,
+            last_mouse_pos: Some(initial_pt),
             last_uia_owner_pid: 0,
             last_uia_elements: Vec::new(),
             submitted_uia_gen: 0,
@@ -277,12 +297,6 @@ impl OverlayHwnd {
         });
 
         // Seed initial cursor position so window/visual snapping and loupe illuminate immediately.
-        let mut cursor = POINT::default();
-        let initial_pt = if unsafe { GetCursorPos(&mut cursor).is_ok() } {
-            PointI32::new(cursor.x, cursor.y)
-        } else {
-            PointI32::new(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
-        };
         update_hovered_hex_color(&mut state, initial_pt);
         let _ = state.controller.on_mouse_move(initial_pt);
         let (_, init_req) = refresh_visual_and_queue_uia(&mut state, initial_pt);
@@ -335,8 +349,7 @@ impl OverlayHwnd {
 
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetFocus(Some(hwnd));
+            activate_overlay_foreground(hwnd, bounds);
             sync_anim_timer(hwnd, &mut *state_ptr);
         }
 
@@ -417,10 +430,19 @@ unsafe extern "system" fn overlay_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xFFFF) as u32;
+            if active == WA_INACTIVE && state.edit_hwnd.is_none() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            paint_overlay_frame(hdc, state);
+            paint_overlay_frame(hdc, ps.rcPaint, state);
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -439,6 +461,11 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
+            if state.last_mouse_pos == Some(pt) {
+                return LRESULT(0);
+            }
+            state.last_mouse_pos = Some(pt);
+            sync_controller_ui_scale(state, pt);
             if matches!(
                 state.controller.phase(),
                 CapturePhase::HoverSnap | CapturePhase::DragSelecting
@@ -473,6 +500,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_LBUTTONDBLCLK => {
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
+            sync_controller_ui_scale(state, pt);
             if should_double_click_copy(state, pt) {
                 let outcome = state.controller.on_key_down(KeyCode::Enter, Modifiers::default());
                 handle_overlay_outcome(hwnd, state, outcome);
@@ -482,9 +510,15 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             unsafe {
+                if GetForegroundWindow() != hwnd {
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(Some(hwnd));
+                }
                 let _ = SetCapture(hwnd);
             }
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
+            state.last_mouse_pos = Some(pt);
+            sync_controller_ui_scale(state, pt);
             let outcome = state
                 .controller
                 .on_mouse_down(pt, MouseButton::Left, read_modifiers());
@@ -497,7 +531,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let _ = ReleaseCapture();
             }
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
+            state.last_mouse_pos = Some(pt);
+            sync_controller_ui_scale(state, pt);
             let outcome = state.controller.on_mouse_up(pt, MouseButton::Left);
+            sync_controller_ui_scale(state, pt);
             let _ = update_toolbar_hover(state, pt);
             apply_cursor_for_point(state, pt);
             handle_overlay_outcome(hwnd, state, outcome);
@@ -505,6 +542,8 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_RBUTTONDOWN => {
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
+            state.last_mouse_pos = Some(pt);
+            sync_controller_ui_scale(state, pt);
             state.hovered_action = None;
             state.hovered_style_index = None;
             let outcome = state
@@ -551,7 +590,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let fg = COLORREF(
                     u32::from(col.r) | (u32::from(col.g) << 8) | (u32::from(col.b) << 16),
                 );
-                let bg = COLORREF(0x001C_1614); // BGR for #14161C
+                let bg = inline_edit_bg_colorref(state.theme, col);
                 unsafe {
                     let _ = SetTextColor(hdc, fg);
                     let _ = SetBkColor(hdc, bg);
@@ -643,8 +682,82 @@ fn handle_snap_anim_tick(hwnd: HWND, state: &mut OverlayWindowState) {
         stop_anim_timer(hwnd, state);
     }
     if needs_redraw {
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
+        invalidate_overlay(hwnd, state);
+    }
+}
+
+fn invalidate_overlay(hwnd: HWND, state: &mut OverlayWindowState) {
+    state.self_invalidated = true;
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+fn activate_overlay_foreground(hwnd: HWND, bounds: RectI32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            bounds.x,
+            bounds.y,
+            bounds.width.max(1),
+            bounds.height.max(1),
+            SWP_SHOWWINDOW,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = BringWindowToTop(hwnd);
+        if !SetForegroundWindow(hwnd).as_bool() {
+            let fg = GetForegroundWindow();
+            if !fg.is_invalid() && fg != hwnd {
+                let fg_tid = GetWindowThreadProcessId(fg, None);
+                let cur_tid = GetCurrentThreadId();
+                if fg_tid != 0 && fg_tid != cur_tid {
+                    let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = BringWindowToTop(hwnd);
+                    if attached {
+                        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                    }
+                }
+            }
+        }
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+fn sync_controller_ui_scale(state: &mut OverlayWindowState, pt: PointI32) {
+    let Some(session) = state.session.as_ref() else {
+        return;
+    };
+    let scale = if let Some(sel) = state.controller.selection() {
+        session.ui_scale_for_rect(&sel) as f32
+    } else {
+        session.ui_scale_for_point(pt) as f32
+    };
+    state.controller.set_ui_scale(scale);
+}
+
+fn inline_edit_bg_colorref(theme: UiTheme, text_color: ColorRgba) -> COLORREF {
+    let luma = (u32::from(text_color.r) * 299
+        + u32::from(text_color.g) * 587
+        + u32::from(text_color.b) * 114)
+        / 1000;
+    match theme {
+        UiTheme::Dark => {
+            if luma < 45 {
+                // Dark text on dark theme: lift backdrop so text stays legible while typing.
+                COLORREF(0x00F4_F4F4) // BGR for #F4F4F4
+            } else {
+                COLORREF(0x001C_1614) // BGR for #14161C
+            }
+        }
+        UiTheme::Light => {
+            if luma > 210 {
+                // White/very light text on light theme: use dark pill backdrop for contrast.
+                COLORREF(0x0034_2A26) // BGR for #262A34
+            } else {
+                COLORREF(0x00FF_FFFF) // BGR for #FFFFFF
+            }
         }
     }
 }
@@ -735,13 +848,16 @@ fn release_overlay_resources(hwnd: HWND, state: &mut OverlayWindowState) {
         worker.shutdown();
     }
     destroy_inline_edit_resources(state);
+    state.release_gdi_resources();
     state.session = None;
     state.visual_snap = None;
     state.last_uia_elements.clear();
-    state.backdrop_rgba.clear();
-    state.backdrop_rgba.shrink_to_fit();
-    state.scratch_bgra.clear();
-    state.scratch_bgra.shrink_to_fit();
+    state.last_uia_elements.shrink_to_fit();
+    state.backdrop_bgra.clear();
+    state.backdrop_bgra.shrink_to_fit();
+    state.dimmed_bgra.clear();
+    state.dimmed_bgra.shrink_to_fit();
+    state.last_mouse_pos = None;
     state.animated_snap_rect = None;
     state.last_anim_tick = None;
 }
@@ -755,9 +871,7 @@ fn handle_overlay_outcome(
         ControllerOutcome::None => {}
         ControllerOutcome::NeedsRedraw => {
             sync_anim_timer(hwnd, state);
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+            invalidate_overlay(hwnd, state);
         }
         ControllerOutcome::BeginTextInput { anchor } => {
             open_inline_edit_control(hwnd, state, anchor);
@@ -776,9 +890,7 @@ fn handle_overlay_outcome(
                     let _ = SetFocus(Some(hwnd));
                 }
                 state.controller.commit_text_edit(text);
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+                invalidate_overlay(hwnd, state);
             }
         }
         ControllerOutcome::CancelTextInput => {
@@ -787,9 +899,7 @@ fn handle_overlay_outcome(
                 let _ = SetFocus(Some(hwnd));
             }
             state.controller.cancel_text_edit();
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+            invalidate_overlay(hwnd, state);
         }
         ControllerOutcome::CopyHexColor { hex, point } => {
             if let Some(cb) = state.callback.clone() {
@@ -880,7 +990,11 @@ fn open_inline_edit_control(
 ) {
     destroy_inline_edit_resources(state);
     let bounds = state.controller.virtual_bounds();
-    let dpi_scale = pinex_capture::windows::dpi_scale_for_point(anchor);
+    let dpi_scale = state
+        .session
+        .as_ref()
+        .map(|s| s.ui_scale_for_point(anchor))
+        .unwrap_or_else(|| pinex_capture::windows::dpi_scale_for_point(anchor));
     let font_px = ((f64::from(state.controller.tool_style().font_size).clamp(12.0, 48.0))
         * dpi_scale)
         .round() as i32;
@@ -926,7 +1040,12 @@ fn open_inline_edit_control(
             PCWSTR(face.as_ptr()),
         )
     };
-    let bg_brush = unsafe { CreateSolidBrush(COLORREF(0x001C_1614)) };
+    let bg_brush = unsafe {
+        CreateSolidBrush(inline_edit_bg_colorref(
+            state.theme,
+            state.controller.tool_style().color,
+        ))
+    };
     unsafe {
         let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         let orig_proc = SetWindowLongPtrW(
@@ -935,13 +1054,6 @@ fn open_inline_edit_control(
             inline_edit_wnd_proc as *const () as usize as isize,
         );
         SetWindowLongPtrW(edit, GWLP_USERDATA, orig_proc);
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            edit,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            std::ptr::from_ref(&corner).cast::<c_void>(),
-            size_of::<i32>() as u32,
-        );
         let _ = SetWindowPos(
             edit,
             None,
@@ -975,11 +1087,13 @@ fn prepare_committed_event(
 
     let session = state.session.as_ref()?;
     let cropped = session.crop_virtual_rect(&region).ok()?;
-    let scale = session.effective_scale_for_rect(&region) as f32;
+    let coord_scale = session.effective_scale_for_rect(&region) as f32;
+    let style_scale = session.ui_scale_for_rect(&region) as f32;
     let baked: RgbaBuffer = if state.controller.doc().is_empty() {
         cropped
     } else {
-        render_annotated(&cropped, state.controller.doc(), scale).unwrap_or(cropped)
+        render_annotated_with_scales(&cropped, state.controller.doc(), coord_scale, style_scale)
+            .unwrap_or(cropped)
     };
 
     if matches!(action, CaptureCommitAction::Ocr) {
@@ -1019,13 +1133,14 @@ fn fuse_and_apply_dynamic_elements(state: &mut OverlayWindowState, pt: PointI32)
         &[]
     };
 
-    let fused = CaptureController::fuse_sub_elements(
+    let fused = CaptureController::fuse_sub_elements_scaled(
         uia_slice,
         &visual_rects,
         pt,
         &app_name,
         z_order,
         owner_pid,
+        state.controller.ui_scale(),
     );
     state.controller.set_dynamic_elements(fused)
 }
@@ -1136,7 +1251,9 @@ fn apply_cursor_for_point(state: &OverlayWindowState, pt: PointI32) {
             {
                 IDC_HAND
             } else if let Some(sel) = state.controller.selection() {
-                if let Some(handle) = hit_test_resize_handle(sel, pt) {
+                if let Some(handle) =
+                    hit_test_resize_handle_scaled(sel, pt, state.controller.ui_scale())
+                {
                     match handle {
                         ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
                         ResizeHandle::NorthEast | ResizeHandle::SouthWest => IDC_SIZENESW,

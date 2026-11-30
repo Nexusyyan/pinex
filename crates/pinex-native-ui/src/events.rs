@@ -52,6 +52,11 @@ pub enum NativeUiEvent {
     CaptureCancelled,
     PinCreated(PinSummary),
     PinUpdated(PinSummary),
+    PinBoundsChanged {
+        pin_id: PinId,
+        bounds: RectI32,
+        scale: f32,
+    },
     PinClosed {
         pin_id: PinId,
     },

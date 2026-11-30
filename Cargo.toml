@@ -32,3 +32,16 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+# Keep pixel-processing and software-rasterizer crates at opt-level 3 for AVX2/SIMD throughput.
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.pinex-canvas]
+opt-level = 3
+
+[profile.release.package.pinex-capture]
+opt-level = 3
+
+[profile.release.package.pinex-native-ui]
+opt-level = 3

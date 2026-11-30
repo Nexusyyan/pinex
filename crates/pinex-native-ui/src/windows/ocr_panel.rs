@@ -39,8 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_HAND, LoadCursorW, MoveWindow, PostMessageW, RegisterClassW, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOZORDER, SendMessageW, SetCursor, SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CHAR,
-    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WNDPROC, WS_CHILD,
+    WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WNDPROC, WS_CHILD,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -752,6 +752,54 @@ unsafe extern "system" fn ocr_wnd_proc(
         WM_APP_OCR_CLOSE if !ptr.is_null() => unsafe {
             let cb = (*ptr).callback.clone();
             cb(OcrPanelAction::Close);
+            LRESULT(0)
+        },
+        WM_DPICHANGED if !ptr.is_null() => unsafe {
+            let st = &mut *ptr;
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi > 0.0 {
+                st.dpi_scale = (new_dpi / 96.0).clamp(1.0, 4.0);
+                let new_font = create_ui_font(scale_i32(15, st.dpi_scale), FW_NORMAL.0 as i32);
+                if !new_font.is_invalid() {
+                    let _ = SendMessageW(
+                        st.edit_hwnd,
+                        WM_SETFONT,
+                        Some(WPARAM(new_font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                    let old_font = std::mem::replace(&mut st.edit_font, new_font);
+                    if !old_font.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(old_font.0));
+                    }
+                }
+            }
+            if lparam.0 != 0 {
+                let suggested = *(lparam.0 as *const RECT);
+                let sw = (suggested.right - suggested.left).max(200);
+                let sh = (suggested.bottom - suggested.top).max(140);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    sw,
+                    sh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let header_px = scale_i32(HEADER_H, st.dpi_scale);
+                let footer_px = scale_i32(FOOTER_H, st.dpi_scale);
+                let pad_x = scale_i32(14, st.dpi_scale);
+                let pad_y = scale_i32(10, st.dpi_scale);
+                let _ = MoveWindow(
+                    st.edit_hwnd,
+                    pad_x,
+                    header_px + pad_y,
+                    (sw - pad_x * 2).max(80),
+                    (sh - header_px - footer_px - pad_y * 2).max(60),
+                    true,
+                );
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             LRESULT(0)
         },
         WM_PAINT if !ptr.is_null() => unsafe {

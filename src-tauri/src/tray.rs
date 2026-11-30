@@ -135,7 +135,7 @@ pub fn compute_tray_popup_position(
     (x, y)
 }
 
-/// Returns `true` when the OS currently uses dark appearance.
+/// Returns `true` when the OS taskbar / menu bar chrome currently uses dark appearance.
 #[must_use]
 pub fn is_os_dark_mode() -> bool {
     #[cfg(target_os = "macos")]
@@ -154,7 +154,7 @@ pub fn is_os_dark_mode() -> bool {
 
     #[cfg(target_os = "windows")]
     {
-        read_windows_system_dark().unwrap_or(true)
+        read_windows_personalize_dark("SystemUsesLightTheme").unwrap_or(true)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -163,8 +163,28 @@ pub fn is_os_dark_mode() -> bool {
     }
 }
 
+/// Returns `true` when OS application surfaces use dark appearance.
+///
+/// On Windows 10/11 users frequently pair a dark taskbar (`SystemUsesLightTheme = 0`) with light
+/// applications (`AppsUseLightTheme = 1`), so application HUDs and windows query
+/// `AppsUseLightTheme` rather than the taskbar setting.
+#[must_use]
+pub fn is_os_apps_dark_mode() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        read_windows_personalize_dark("AppsUseLightTheme")
+            .or_else(|| read_windows_personalize_dark("SystemUsesLightTheme"))
+            .unwrap_or(true)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        is_os_dark_mode()
+    }
+}
+
 #[cfg(target_os = "windows")]
-fn read_windows_system_dark() -> Option<bool> {
+fn read_windows_personalize_dark(value_name: &str) -> Option<bool> {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
@@ -176,7 +196,10 @@ fn read_windows_system_dark() -> Option<bool> {
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
         .encode_utf16()
         .collect();
-    let val_name: Vec<u16> = "SystemUsesLightTheme\0".encode_utf16().collect();
+    let val_name: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: `subkey` is NUL-terminated UTF-16 and `hkey` receives the opened registry key.

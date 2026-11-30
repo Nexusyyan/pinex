@@ -245,9 +245,19 @@ fn sample_windows_memory() -> ProcessMemory {
         )
     };
     if ok != 0 {
+        // Match macOS `TASK_VM_INFO.phys_footprint` (Activity Monitor) and Windows Task Manager
+        // "Memory (active private working set)" semantics by reporting `PrivateUsage` as the
+        // primary process footprint instead of `WorkingSetSize`, which includes 20+ MB of
+        // OS-shared Win32/GDI/DWM/COM DLL pages mapped across all desktop processes.
+        let private_bytes = counters.PrivateUsage as u64;
+        let working_set = counters.WorkingSetSize as u64;
         ProcessMemory {
-            rss_bytes: counters.WorkingSetSize as u64,
-            virtual_bytes: counters.PrivateUsage as u64,
+            rss_bytes: if private_bytes > 0 {
+                private_bytes
+            } else {
+                working_set
+            },
+            virtual_bytes: working_set.max(private_bytes),
         }
     } else {
         ProcessMemory::default()

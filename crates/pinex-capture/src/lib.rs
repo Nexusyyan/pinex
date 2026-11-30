@@ -196,6 +196,20 @@ impl CaptureSession {
         }
     }
 
+    /// Returns the OS visual DPI scale factor (`display.scale_factor`, e.g. `2.25` at 225% Windows
+    /// scaling or `2.0` on macOS Retina) for the display containing `pt`.
+    pub fn ui_scale_for_point(&self, pt: PointI32) -> f64 {
+        self.frame_at_point(pt)
+            .map_or(1.0, |f| f.display.scale_factor.clamp(1.0, 4.0))
+    }
+
+    /// Returns the OS visual DPI scale factor (`display.scale_factor`) for the display containing
+    /// the center of `rect`.
+    pub fn ui_scale_for_rect(&self, rect: &RectI32) -> f64 {
+        let center = PointI32::new(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        self.ui_scale_for_point(center)
+    }
+
     /// Z-ordered window and optional accessibility element snap candidates.
     pub fn snap_candidates(&self) -> &[SnapCandidate] {
         &self.snap_candidates
@@ -399,6 +413,21 @@ pub trait CaptureBackend: Send + Sync {
         exclude_window_ids: &[u32],
         include_elements: bool,
     ) -> Result<CaptureSession, CaptureError>;
+
+    /// Fast region-only capture skipping window enumeration (used by live scroll-capture loops).
+    fn capture_region_fast(
+        &self,
+        region: RectI32,
+        display_id_hint: Option<u32>,
+        exclude_window_ids: &[u32],
+    ) -> Result<RgbaBuffer, CaptureError> {
+        let session = if let Some(display_id) = display_id_hint {
+            self.capture_display(display_id, exclude_window_ids, false)?
+        } else {
+            self.capture_all_displays(exclude_window_ids, false)?
+        };
+        session.crop_virtual_rect(&region)
+    }
 }
 
 /// Returns the default native capture backend for the current OS.

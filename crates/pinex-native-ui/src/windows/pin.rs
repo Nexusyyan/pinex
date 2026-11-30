@@ -11,7 +11,7 @@ use std::mem::size_of;
 use std::ptr;
 use std::sync::OnceLock;
 
-use pinex_core::geometry::RectI32;
+use pinex_core::geometry::{PointI32, RectI32};
 use pinex_core::image_buf::RgbaBuffer;
 use tracing::debug;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -19,9 +19,12 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreatePen, DIB_RGB_COLORS, DeleteObject,
-    EndPaint, HALFTONE, HGDIOBJ, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    CreateFontW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DeleteObject, DrawTextW, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    EndPaint, FF_SWISS, FW_SEMIBOLD, FillRect, HALFTONE, HGDIOBJ, InvalidateRect, LineTo,
+    MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, SelectObject, SetBkMode,
+    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,9 +38,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCLBUTTONDBLCLK,
-    WM_NCHITTEST, WM_NCRBUTTONUP, WM_NULL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_MOUSEWHEEL, WM_NCLBUTTONDBLCLK, WM_NCHITTEST, WM_NCRBUTTONUP, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -71,8 +75,11 @@ struct PinWindowState {
     base_win_w: i32,
     base_win_h: i32,
     scale: f32,
+    dpi_scale: f32,
     opacity: f32,
     click_through: bool,
+    collapsed: bool,
+    menu_open: bool,
     double_click_closes: bool,
     locale: UiLocale,
     callback: Option<NativeUiCallback>,
@@ -105,6 +112,8 @@ impl PinHwnd {
 
         let init_w = bounds.width.max(32);
         let init_h = bounds.height.max(32);
+        let center = PointI32::new(bounds.x + init_w / 2, bounds.y + init_h / 2);
+        let dpi_scale = pinex_capture::windows::dpi_scale_for_point(center) as f32;
         let state = Box::new(PinWindowState {
             pin_id,
             bgra,
@@ -113,8 +122,11 @@ impl PinHwnd {
             base_win_w: init_w,
             base_win_h: init_h,
             scale: 1.0,
+            dpi_scale,
             opacity: opacity.clamp(MIN_PIN_OPACITY, MAX_PIN_OPACITY),
             click_through: false,
+            collapsed: false,
+            menu_open: false,
             double_click_closes,
             locale,
             callback,
@@ -226,6 +238,47 @@ impl PinHwnd {
         }
     }
 
+    /// Toggles collapsed compact thumbnail-pill mode and resizes the Win32 pin window.
+    pub fn set_collapsed(&mut self, collapsed: bool) {
+        if self.state_ptr.is_null() || self.hwnd.is_invalid() {
+            return;
+        }
+        let state = unsafe { &mut *self.state_ptr };
+        if state.collapsed == collapsed {
+            return;
+        }
+        state.collapsed = collapsed;
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_err() {
+            return;
+        }
+        let s = state.dpi_scale.clamp(1.0, 4.0);
+        let (next_w, next_h) = if collapsed {
+            let full_w = ((state.base_win_w as f32) * state.scale).round().max(32.0) as i32;
+            let pill_min_w = (140.0 * s).round() as i32;
+            let pill_max_w = (240.0 * s).round() as i32;
+            let pill_w = full_w.clamp(pill_min_w, pill_max_w);
+            let pill_h = (34.0 * s).round().max(28.0) as i32;
+            (pill_w, pill_h)
+        } else {
+            let full_w = ((state.base_win_w as f32) * state.scale).round().max(32.0) as i32;
+            let full_h = ((state.base_win_h as f32) * state.scale).round().max(32.0) as i32;
+            (full_w, full_h)
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                wr.left,
+                wr.top,
+                next_w,
+                next_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     /// Updates displayed image bytes and requests a repaint.
     pub fn update_image(&mut self, bounds: RectI32, image: &RgbaBuffer) {
         let next_w = bounds.width.max(32);
@@ -242,6 +295,7 @@ impl PinHwnd {
             state.base_win_w = next_w;
             state.base_win_h = next_h;
             state.scale = 1.0;
+            state.collapsed = false;
         }
         if !self.hwnd.is_invalid() {
             unsafe {
@@ -322,9 +376,43 @@ unsafe extern "system" fn pin_wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_NCHITTEST => LRESULT(HTCAPTION as isize),
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi > 0.0 {
+                state.dpi_scale = (new_dpi / 96.0).clamp(1.0, 4.0);
+            }
+            if lparam.0 != 0 {
+                let suggested = unsafe { *(lparam.0 as *const RECT) };
+                let sw = (suggested.right - suggested.left).max(32);
+                let sh = (suggested.bottom - suggested.top).max(28);
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        sw,
+                        sh,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                emit_pin_bounds_changed(hwnd, state);
+            }
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            emit_pin_bounds_changed(hwnd, state);
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+            let dst_w = (rc.right - rc.left).max(1);
+            let dst_h = (rc.bottom - rc.top).max(1);
+            let s = state.dpi_scale.clamp(1.0, 4.0);
             if !state.bgra.is_empty() && state.width > 0 && state.height > 0 {
                 let bmi = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER {
@@ -338,42 +426,117 @@ unsafe extern "system" fn pin_wnd_proc(
                     },
                     ..Default::default()
                 };
-                let mut rc = RECT::default();
-                let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-                let dst_w = (rc.right - rc.left).max(1);
-                let dst_h = (rc.bottom - rc.top).max(1);
+                if state.collapsed {
+                    unsafe {
+                        let bg_brush = CreateSolidBrush(COLORREF(0x0024_201E));
+                        FillRect(hdc, &rc, bg_brush);
+                        let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+
+                        let pad = (5.0 * s).round().max(3.0) as i32;
+                        let thumb_sz = (dst_h - pad * 2).max(12);
+                        let _ = SetStretchBltMode(hdc, HALFTONE);
+                        let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                        let _ = StretchDIBits(
+                            hdc,
+                            pad,
+                            pad,
+                            thumb_sz,
+                            thumb_sz,
+                            0,
+                            0,
+                            state.width as i32,
+                            state.height as i32,
+                            Some(state.bgra.as_ptr().cast::<c_void>()),
+                            &bmi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+
+                        let label = match state.locale {
+                            UiLocale::ZhCn => {
+                                format!("Pin {}x{}", state.width, state.height)
+                            }
+                            UiLocale::En => format!("Pin {}x{}", state.width, state.height),
+                        };
+                        let font_px = (12.0 * s).round().max(11.0) as i32;
+                        let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+                        let font = CreateFontW(
+                            -font_px,
+                            0,
+                            0,
+                            0,
+                            FW_SEMIBOLD.0 as i32,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS,
+                            CLEARTYPE_QUALITY,
+                            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                            PCWSTR(face.as_ptr()),
+                        );
+                        let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+                        let _ = SetBkMode(hdc, TRANSPARENT);
+                        let _ = SetTextColor(hdc, COLORREF(0x00F4_F4F4));
+                        let mut text_rc = RECT {
+                            left: pad * 2 + thumb_sz,
+                            top: 0,
+                            right: (dst_w - pad).max(pad * 2 + thumb_sz),
+                            bottom: dst_h,
+                        };
+                        let mut wide: Vec<u16> = label.encode_utf16().collect();
+                        let _ = DrawTextW(
+                            hdc,
+                            &mut wide,
+                            &mut text_rc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                        SelectObject(hdc, old_font);
+                        let _ = DeleteObject(HGDIOBJ(font.0));
+                    }
+                } else {
+                    unsafe {
+                        let _ = SetStretchBltMode(hdc, HALFTONE);
+                        let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                        let _ = StretchDIBits(
+                            hdc,
+                            0,
+                            0,
+                            dst_w,
+                            dst_h,
+                            0,
+                            0,
+                            state.width as i32,
+                            state.height as i32,
+                            Some(state.bgra.as_ptr().cast::<c_void>()),
+                            &bmi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                }
                 unsafe {
-                    let _ = SetStretchBltMode(hdc, HALFTONE);
-                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
-                    let _ = StretchDIBits(
-                        hdc,
-                        0,
-                        0,
-                        dst_w,
-                        dst_h,
-                        0,
-                        0,
-                        state.width as i32,
-                        state.height as i32,
-                        Some(state.bgra.as_ptr().cast::<c_void>()),
-                        &bmi,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
-                    );
-                    // Subtle 1px hairline border (cool slate-blue normal / soft amber click-through)
+                    // DPI-scaled subtle border (cool slate-blue normal / soft amber click-through)
                     // pairing cleanly with DWM rounded corners and elevation shadow.
                     let color = if state.click_through {
                         COLORREF(0x0018_9EF5) // BGR for #F59E18
                     } else {
                         COLORREF(0x00D6_A870) // BGR for muted #70A8D6
                     };
-                    let pen = CreatePen(PS_SOLID, 1, color);
+                    let pen_w = (1.0 * s).round().max(1.0) as i32;
+                    let inset = pen_w / 2;
+                    let pen = CreatePen(PS_SOLID, pen_w, color);
                     let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-                    let _ = MoveToEx(hdc, 0, 0, None);
-                    let _ = LineTo(hdc, dst_w - 1, 0);
-                    let _ = LineTo(hdc, dst_w - 1, dst_h - 1);
-                    let _ = LineTo(hdc, 0, dst_h - 1);
-                    let _ = LineTo(hdc, 0, 0);
+                    let _ = MoveToEx(hdc, inset, inset, None);
+                    let _ = LineTo(hdc, (dst_w - 1 - inset).max(inset), inset);
+                    let _ = LineTo(
+                        hdc,
+                        (dst_w - 1 - inset).max(inset),
+                        (dst_h - 1 - inset).max(inset),
+                    );
+                    let _ = LineTo(hdc, inset, (dst_h - 1 - inset).max(inset));
+                    let _ = LineTo(hdc, inset, inset);
                     SelectObject(hdc, old_pen);
                     let _ = DeleteObject(HGDIOBJ(pen.0));
                 }
@@ -399,7 +562,7 @@ unsafe extern "system" fn pin_wnd_proc(
                         action: PinContextAction::SetOpacity(state.opacity),
                     });
                 }
-            } else if wheel_delta.abs() > f32::EPSILON {
+            } else if !state.collapsed && wheel_delta.abs() > f32::EPSILON {
                 let factor = if wheel_delta > 0.0 {
                     1.08_f32.powf(wheel_delta.abs().min(4.0))
                 } else {
@@ -426,6 +589,7 @@ unsafe extern "system" fn pin_wnd_proc(
                         );
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                    emit_pin_bounds_changed(hwnd, state);
                 }
             }
             LRESULT(0)
@@ -444,8 +608,16 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_RBUTTONUP | WM_NCRBUTTONUP | WM_CONTEXTMENU => {
+        WM_RBUTTONUP | WM_NCRBUTTONUP => {
             show_pin_context_menu(hwnd, state);
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            // Only open on keyboard-invoked context menu (`lparam == -1`); mouse right-clicks are
+            // already handled cleanly by `WM_NCRBUTTONUP` / `WM_RBUTTONUP` without double popups.
+            if lparam.0 == -1 {
+                show_pin_context_menu(hwnd, state);
+            }
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -475,10 +647,34 @@ unsafe extern "system" fn pin_wnd_proc(
     }
 }
 
-fn show_pin_context_menu(hwnd: HWND, state: &PinWindowState) {
+fn emit_pin_bounds_changed(hwnd: HWND, state: &PinWindowState) {
+    let mut wr = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() {
+        return;
+    }
+    let bounds = RectI32::new(
+        wr.left,
+        wr.top,
+        (wr.right - wr.left).max(1),
+        (wr.bottom - wr.top).max(1),
+    );
+    if let Some(cb) = &state.callback {
+        cb(NativeUiEvent::PinBoundsChanged {
+            pin_id: state.pin_id,
+            bounds,
+            scale: state.scale,
+        });
+    }
+}
+
+fn show_pin_context_menu(hwnd: HWND, state: &mut PinWindowState) {
+    if state.menu_open {
+        return;
+    }
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
+    state.menu_open = true;
     let labels = hud_labels(state.locale);
 
     let items: &[(u32, Option<&str>)] = &[
@@ -535,6 +731,7 @@ fn show_pin_context_menu(hwnd: HWND, state: &PinWindowState) {
     unsafe {
         let _ = DestroyMenu(menu);
     }
+    state.menu_open = false;
 
     let action = match selected.0 as u32 {
         CMD_COPY => Some(PinContextAction::Copy),

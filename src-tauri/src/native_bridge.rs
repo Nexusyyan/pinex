@@ -706,6 +706,24 @@ pub fn set_all_pin_windows_click_through(app: &AppHandle, enabled: bool) {
     }
 }
 
+/// Synchronizes collapsed thumbnail-bar state for a native pin window.
+pub fn set_pin_window_collapsed(app: &AppHandle, pin_id: PinId, collapsed: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            WIN_PINS.with(|map| {
+                if let Some(hwnd) = map.borrow_mut().get_mut(&pin_id) {
+                    hwnd.set_collapsed(collapsed);
+                }
+            });
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, pin_id, collapsed);
+    }
+}
+
 /// Updates displayed pixels and bounds for an existing native pin window (e.g. after rotate/flip).
 pub fn update_pin_window_image(app: &AppHandle, pin_id: PinId, bounds: RectI32, image: RgbaBuffer) {
     #[cfg(target_os = "macos")]
@@ -798,6 +816,19 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
         }
         NativeUiEvent::PinCreated(_) | NativeUiEvent::PinUpdated(_) => {
             tray::refresh_tray_status(app);
+        }
+        NativeUiEvent::PinBoundsChanged {
+            pin_id,
+            bounds,
+            scale,
+        } => {
+            if let Ok(mut pins) = state.pin_manager.lock()
+                && let Some(pin) = pins.get_mut(pin_id)
+            {
+                pin.bounds = bounds;
+                pin.scale = scale;
+                pin.touch();
+            }
         }
         NativeUiEvent::PinClosed { pin_id } => {
             if let Ok(mut pins) = state.pin_manager.lock() {
@@ -1034,10 +1065,16 @@ fn handle_pin_context_action(
             }
         }
         PinContextAction::ToggleCollapse => {
-            if let Ok(mut pins) = state.pin_manager.lock()
+            let next_collapsed = if let Ok(mut pins) = state.pin_manager.lock()
                 && let Some(pin) = pins.get_mut(pin_id)
             {
                 pin.toggle_collapsed();
+                Some(pin.collapsed)
+            } else {
+                None
+            };
+            if let Some(collapsed) = next_collapsed {
+                set_pin_window_collapsed(app, pin_id, collapsed);
             }
         }
         PinContextAction::Close => {
