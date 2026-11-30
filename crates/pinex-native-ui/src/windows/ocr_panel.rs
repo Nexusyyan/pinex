@@ -1,7 +1,8 @@
 //! Native Windows Win32 zero-WebView floating OCR Result window (`OcrResultHwnd`).
 //!
-//! Displays live OCR/QR recognition status, a native multiline scrollable `EDIT` box for
-//! selecting/editing recognized text, auto-copy confirmation, and Copy All / Close buttons.
+//! Refined Fluent `02-fluent-win11` floating inspector matching the macOS `PinexOcrPanel`:
+//! tonal meta pill badge, borderless recessed multiline `EDIT` canvas, subtle top-right
+//! close button, calm auto-copy caption, and a single Fluent accent Copy All pill.
 
 #![cfg(target_os = "windows")]
 
@@ -23,9 +24,9 @@ use windows::Win32::Graphics::Gdi::{
     CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreateSolidBrush, DIB_RGB_COLORS, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject,
     DrawTextW, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, EndPaint, FF_SWISS,
-    FW_MEDIUM, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetDIBitsToDevice, SetTextColor,
-    TRANSPARENT,
+    FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkColor, SetBkMode,
+    SetDIBitsToDevice, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -45,11 +46,11 @@ use windows::core::{HSTRING, PCWSTR, w};
 use crate::events::{OcrPanelAction, OcrPanelCallback, OcrPanelStatus};
 use crate::toolbar::{HudPalette, UiLocale, UiPlatform, UiTheme};
 
-const PANEL_W: i32 = 396;
-const PANEL_H: i32 = 288;
-const HEADER_H: i32 = 38;
-const FOOTER_H: i32 = 44;
-const BODY_PAD: i32 = 10;
+const PANEL_W: i32 = 368;
+const PANEL_H: i32 = 264;
+const HEADER_H: i32 = 40;
+const FOOTER_H: i32 = 46;
+const BODY_PAD_X: i32 = 12;
 const SCREEN_MARGIN: i32 = 12;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const OCR_CLASS: PCWSTR = w!("PinexOcrResultClass");
@@ -60,7 +61,6 @@ static REGISTER_OCR_CLASS: Once = Once::new();
 enum BtnKind {
     CloseTop,
     CopyAll,
-    CloseBottom,
 }
 
 #[derive(Clone, Copy)]
@@ -81,12 +81,14 @@ impl WinBtn {
 struct OcrHwndState {
     status: OcrPanelStatus,
     palette: HudPalette,
+    dark_mode: bool,
     locale: UiLocale,
     hovered: Option<BtnKind>,
     tracking_leave: bool,
     copied_flash: bool,
     edit_hwnd: HWND,
     edit_font: HFONT,
+    edit_bg_color: ColorRgba,
     edit_bg_brush: HBRUSH,
     callback: OcrPanelCallback,
     scratch_bgra: Vec<u8>,
@@ -110,6 +112,7 @@ impl OcrResultHwnd {
         let hinstance = unsafe { GetModuleHandleW(None) }
             .map_err(|err| format!("GetModuleHandleW failed: {err}"))?;
         let palette = HudPalette::for_platform(UiPlatform::Windows, theme);
+        let dark_mode = theme == UiTheme::Dark;
         let safe_bounds = resolve_work_area(anchor_region, screen_bounds);
         let rect = compute_ocr_panel_rect(anchor_region, safe_bounds);
 
@@ -131,8 +134,8 @@ impl OcrResultHwnd {
         }
         .map_err(|err| format!("CreateWindowExW(ocr) failed: {err}"))?;
 
-        let edit_w = (rect.width - BODY_PAD * 2 - 4).max(80);
-        let edit_h = (rect.height - HEADER_H - FOOTER_H - 16).max(60);
+        let edit_w = (rect.width - BODY_PAD_X * 2 - 12).max(80);
+        let edit_h = (rect.height - HEADER_H - FOOTER_H - 12).max(60);
         let edit_style = WS_CHILD
             | WS_VISIBLE
             | WS_VSCROLL
@@ -145,8 +148,8 @@ impl OcrResultHwnd {
                 w!("EDIT"),
                 w!(""),
                 edit_style,
-                BODY_PAD + 2,
-                HEADER_H + 8,
+                BODY_PAD_X + 6,
+                HEADER_H + 6,
                 edit_w,
                 edit_h,
                 Some(hwnd),
@@ -162,11 +165,16 @@ impl OcrResultHwnd {
             format!("CreateWindowExW(ocr edit) failed: {err}")
         })?;
 
-        let edit_font = create_ui_font(15, false);
+        let edit_font = create_ui_font(15, FW_NORMAL.0 as i32);
+        let edit_bg_color = if dark_mode {
+            ColorRgba::rgba(0x18, 0x1A, 0x1F, 0xFF)
+        } else {
+            ColorRgba::rgba(0xF3, 0xF5, 0xF8, 0xFF)
+        };
         let bg_rgb = COLORREF(
-            u32::from(palette.surface.r)
-                | (u32::from(palette.surface.g) << 8)
-                | (u32::from(palette.surface.b) << 16),
+            u32::from(edit_bg_color.r)
+                | (u32::from(edit_bg_color.g) << 8)
+                | (u32::from(edit_bg_color.b) << 16),
         );
         let edit_bg_brush = unsafe { CreateSolidBrush(bg_rgb) };
         let initial_text = match locale {
@@ -175,19 +183,26 @@ impl OcrResultHwnd {
         };
         let wide_init = HSTRING::from(initial_text);
         unsafe {
-            let _ = SendMessageW(edit_hwnd, WM_SETFONT, Some(WPARAM(edit_font.0 as usize)), Some(LPARAM(1)));
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_SETFONT,
+                Some(WPARAM(edit_font.0 as usize)),
+                Some(LPARAM(1)),
+            );
             let _ = SetWindowTextW(edit_hwnd, &wide_init);
         }
 
         let state = Box::new(OcrHwndState {
             status: OcrPanelStatus::Loading,
             palette,
+            dark_mode,
             locale,
             hovered: None,
             tracking_leave: false,
             copied_flash: false,
             edit_hwnd,
             edit_font,
+            edit_bg_color,
             edit_bg_brush,
             callback,
             scratch_bgra: Vec::new(),
@@ -306,35 +321,26 @@ fn compute_ocr_panel_rect(anchor: RectI32, screen: RectI32) -> RectI32 {
     RectI32::new(x, y, PANEL_W, PANEL_H)
 }
 
-fn chrome_buttons(w: f32, h: f32) -> [WinBtn; 3] {
+fn chrome_buttons(w: f32, h: f32) -> [WinBtn; 2] {
     let close_top = WinBtn {
         kind: BtnKind::CloseTop,
         x: w - 34.0,
-        y: 7.0,
+        y: 8.0,
         w: 24.0,
         h: 24.0,
     };
-    let btn_h = 28.0_f32;
-    let btn_y = h - (FOOTER_H as f32) + ((FOOTER_H as f32) - btn_h) * 0.5;
-    let close_w = 60.0;
-    let copy_w = 88.0;
-    let close_x = w - 10.0 - close_w;
-    let copy_x = close_x - 8.0 - copy_w;
+    let copy_w = 78.0_f32;
+    let copy_h = 26.0_f32;
+    let copy_x = w - (BODY_PAD_X as f32) - copy_w;
+    let copy_y = h - (FOOTER_H as f32) + ((FOOTER_H as f32) - copy_h) * 0.5;
     [
         close_top,
         WinBtn {
             kind: BtnKind::CopyAll,
             x: copy_x,
-            y: btn_y,
+            y: copy_y,
             w: copy_w,
-            h: btn_h,
-        },
-        WinBtn {
-            kind: BtnKind::CloseBottom,
-            x: close_x,
-            y: btn_y,
-            w: close_w,
-            h: btn_h,
+            h: copy_h,
         },
     ]
 }
@@ -369,9 +375,9 @@ unsafe extern "system" fn ocr_wnd_proc(
                     | (u32::from(st.palette.ink.b) << 16),
             );
             let bg = COLORREF(
-                u32::from(st.palette.surface.r)
-                    | (u32::from(st.palette.surface.g) << 8)
-                    | (u32::from(st.palette.surface.b) << 16),
+                u32::from(st.edit_bg_color.r)
+                    | (u32::from(st.edit_bg_color.g) << 8)
+                    | (u32::from(st.edit_bg_color.b) << 16),
             );
             let _ = SetTextColor(hdc, fg);
             let _ = SetBkColor(hdc, bg);
@@ -423,7 +429,10 @@ unsafe extern "system" fn ocr_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let btns = chrome_buttons((rc.right - rc.left).max(1) as f32, (rc.bottom - rc.top).max(1) as f32);
+            let btns = chrome_buttons(
+                (rc.right - rc.left).max(1) as f32,
+                (rc.bottom - rc.top).max(1) as f32,
+            );
             let next_hover = btns.iter().find(|b| b.contains(x, y)).map(|b| b.kind);
             if st.hovered != next_hover {
                 st.hovered = next_hover;
@@ -445,10 +454,13 @@ unsafe extern "system" fn ocr_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let btns = chrome_buttons((rc.right - rc.left).max(1) as f32, (rc.bottom - rc.top).max(1) as f32);
+            let btns = chrome_buttons(
+                (rc.right - rc.left).max(1) as f32,
+                (rc.bottom - rc.top).max(1) as f32,
+            );
             if let Some(btn) = btns.iter().find(|b| b.contains(x, y)) {
                 match btn.kind {
-                    BtnKind::CloseTop | BtnKind::CloseBottom => {
+                    BtnKind::CloseTop => {
                         let cb = st.callback.clone();
                         cb(OcrPanelAction::Close);
                     }
@@ -502,7 +514,7 @@ struct TextRun {
     rect: RectI32,
     color: ColorRgba,
     font_px: i32,
-    semibold: bool,
+    weight: i32,
     centered: bool,
 }
 
@@ -527,47 +539,94 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
         1.0,
     );
 
-    let dot_color = match &st.status {
-        OcrPanelStatus::Loading => ColorRgba::rgba(0xF5, 0x9E, 0x0B, 0xFF),
-        OcrPanelStatus::Ready { .. } => ColorRgba::rgba(0x10, 0xB9, 0x81, 0xFF),
-        OcrPanelStatus::Empty { .. } => ColorRgba::rgba(0x94, 0xA3, 0xB8, 0xFF),
-        OcrPanelStatus::Error(_) => st.palette.danger,
-    };
-    fill_circle(&mut pixmap, 16.0, HEADER_H as f32 * 0.5, 4.0, dot_color);
-
-    let mut sep = PathBuilder::new();
-    sep.move_to(10.0, HEADER_H as f32);
-    sep.line_to((w as f32 - 10.0).max(10.0), HEADER_H as f32);
-    if let Some(p) = sep.finish() {
-        stroke_path(
-            &mut pixmap,
-            &p,
-            ColorRgba::rgba(st.palette.border.r, st.palette.border.g, st.palette.border.b, 140),
-            1.0,
-        );
-    }
+    // Borderless recessed tonal canvas behind the multiline EDIT box.
+    fill_round_rect(
+        &mut pixmap,
+        BODY_PAD_X as f32,
+        HEADER_H as f32,
+        (w as i32 - BODY_PAD_X * 2).max(80) as f32,
+        (h as i32 - HEADER_H - FOOTER_H).max(60) as f32,
+        8.0,
+        st.edit_bg_color,
+    );
 
     let mut texts: Vec<TextRun> = Vec::with_capacity(4);
-    let header_title = format_header_title(&st.status, st.locale, st.copied_flash);
+    let title = match st.locale {
+        UiLocale::ZhCn => "\u{6587}\u{5b57}\u{8bc6}\u{522b}",
+        UiLocale::En => "Text Recognition",
+    };
     texts.push(TextRun {
-        text: header_title,
-        rect: RectI32::new(26, 0, (w as i32 - 66).max(40), HEADER_H),
+        text: title.to_string(),
+        rect: RectI32::new(14, 0, 120, HEADER_H),
         color: st.palette.ink,
-        font_px: 13,
-        semibold: true,
+        font_px: 14,
+        weight: FW_SEMIBOLD.0 as i32,
         centered: false,
     });
 
-    let hint = match st.locale {
-        UiLocale::ZhCn => "\u{53ef}\u{76f4}\u{63a5}\u{9009}\u{4e2d}\u{7f16}\u{8f91} \u{00B7} Esc \u{5173}\u{95ed}",
-        UiLocale::En => "Editable \u{00B7} Esc to close",
+    let badge = format_meta_badge(&st.status, st.locale);
+    let badge_x = if st.locale == UiLocale::ZhCn { 76.0 } else { 132.0 };
+    let badge_w = ((badge.chars().count() as f32) * 7.2 + 16.0).clamp(52.0, 150.0);
+    let pill_bg = if st.dark_mode {
+        ColorRgba::rgba(255, 255, 255, 20)
+    } else {
+        ColorRgba::rgba(0, 0, 0, 14)
+    };
+    fill_round_rect(
+        &mut pixmap,
+        badge_x,
+        (HEADER_H as f32 - 19.0) * 0.5,
+        badge_w,
+        19.0,
+        9.5,
+        pill_bg,
+    );
+    texts.push(TextRun {
+        text: badge,
+        rect: RectI32::new(
+            badge_x as i32,
+            ((HEADER_H - 19) / 2).max(0),
+            badge_w as i32,
+            19,
+        ),
+        color: ColorRgba::rgba(st.palette.ink.r, st.palette.ink.g, st.palette.ink.b, 175),
+        font_px: 11,
+        weight: FW_MEDIUM.0 as i32,
+        centered: true,
+    });
+
+    let (footer_note, footer_color) = match (&st.status, st.copied_flash, st.locale) {
+        (OcrPanelStatus::Ready { .. }, true, UiLocale::ZhCn) => (
+            "\u{2713} \u{5df2}\u{81ea}\u{52a8}\u{590d}\u{5236}\u{5230}\u{526a}\u{8d34}\u{677f}",
+            if st.dark_mode {
+                ColorRgba::rgba(0x34, 0xD3, 0x99, 0xFF)
+            } else {
+                ColorRgba::rgba(0x05, 0x96, 0x69, 0xFF)
+            },
+        ),
+        (OcrPanelStatus::Ready { .. }, true, UiLocale::En) => (
+            "\u{2713} Copied to clipboard",
+            if st.dark_mode {
+                ColorRgba::rgba(0x34, 0xD3, 0x99, 0xFF)
+            } else {
+                ColorRgba::rgba(0x05, 0x96, 0x69, 0xFF)
+            },
+        ),
+        (_, _, UiLocale::ZhCn) => (
+            "\u{6309} Esc \u{5173}\u{95ed}",
+            ColorRgba::rgba(st.palette.ink.r, st.palette.ink.g, st.palette.ink.b, 130),
+        ),
+        (_, _, UiLocale::En) => (
+            "Press Esc to close",
+            ColorRgba::rgba(st.palette.ink.r, st.palette.ink.g, st.palette.ink.b, 130),
+        ),
     };
     texts.push(TextRun {
-        text: hint.to_string(),
-        rect: RectI32::new(12, h as i32 - FOOTER_H, 190, FOOTER_H),
-        color: ColorRgba::rgba(st.palette.ink.r, st.palette.ink.g, st.palette.ink.b, 165),
+        text: footer_note.to_string(),
+        rect: RectI32::new(14, h as i32 - FOOTER_H, 230, FOOTER_H),
+        color: footer_color,
         font_px: 12,
-        semibold: false,
+        weight: FW_NORMAL.0 as i32,
         centered: false,
     });
 
@@ -576,51 +635,67 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
         let hovered = st.hovered == Some(btn.kind);
         match btn.kind {
             BtnKind::CloseTop => {
-                let fg = if hovered {
-                    fill_round_rect(
+                if hovered {
+                    let circle_col = if st.dark_mode {
+                        ColorRgba::rgba(255, 255, 255, 30)
+                    } else {
+                        ColorRgba::rgba(0, 0, 0, 20)
+                    };
+                    fill_circle(
                         &mut pixmap,
-                        btn.x,
-                        btn.y,
-                        btn.w,
-                        btn.h,
-                        5.0,
-                        ColorRgba::rgba(st.palette.danger.r, st.palette.danger.g, st.palette.danger.b, 42),
+                        btn.x + btn.w * 0.5,
+                        btn.y + btn.h * 0.5,
+                        btn.w * 0.5,
+                        circle_col,
                     );
-                    st.palette.danger
-                } else {
+                }
+                let fg = if hovered {
                     st.palette.ink
+                } else {
+                    ColorRgba::rgba(st.palette.ink.r, st.palette.ink.g, st.palette.ink.b, 140)
                 };
                 let cx = btn.x + btn.w * 0.5;
                 let cy = btn.y + btn.h * 0.5;
                 let mut pb = PathBuilder::new();
-                pb.move_to(cx - 4.0, cy - 4.0);
-                pb.line_to(cx + 4.0, cy + 4.0);
-                pb.move_to(cx + 4.0, cy - 4.0);
-                pb.line_to(cx - 4.0, cy + 4.0);
+                pb.move_to(cx - 3.6, cy - 3.6);
+                pb.line_to(cx + 3.6, cy + 3.6);
+                pb.move_to(cx + 3.6, cy - 3.6);
+                pb.line_to(cx - 3.6, cy + 3.6);
                 if let Some(p) = pb.finish() {
-                    stroke_path(&mut pixmap, &p, fg, 1.6);
+                    stroke_path(&mut pixmap, &p, fg, 1.4);
                 }
             }
             BtnKind::CopyAll => {
-                let fill = if !has_text {
-                    st.palette.surface_hover
+                let (fill, fg) = if !has_text {
+                    (
+                        st.palette.surface_hover,
+                        ColorRgba::rgba(st.palette.ink.r, st.palette.ink.g, st.palette.ink.b, 100),
+                    )
                 } else if hovered {
-                    ColorRgba::rgba(0x05, 0x96, 0x69, 0xFF)
+                    (
+                        ColorRgba::rgba(
+                            st.palette.accent.r,
+                            st.palette.accent.g,
+                            st.palette.accent.b,
+                            220,
+                        ),
+                        st.palette.on_accent,
+                    )
                 } else {
-                    ColorRgba::rgba(0x10, 0xB9, 0x81, 0xFF)
+                    (st.palette.accent, st.palette.on_accent)
                 };
-                fill_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, 5.0, fill);
+                fill_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, 6.0, fill);
                 let label = match st.locale {
                     UiLocale::ZhCn => {
                         if st.copied_flash {
-                            "\u{5df2}\u{590d}\u{5236} \u{2713}"
+                            "\u{5df2}\u{590d}\u{5236}"
                         } else {
-                            "\u{590d}\u{5236}\u{5168}\u{90e8}"
+                            "\u{590d}\u{5236}\u{5168}\u{6587}"
                         }
                     }
                     UiLocale::En => {
                         if st.copied_flash {
-                            "Copied \u{2713}"
+                            "Copied"
                         } else {
                             "Copy All"
                         }
@@ -629,32 +704,9 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
                 texts.push(TextRun {
                     text: label.to_string(),
                     rect: RectI32::new(btn.x as i32, btn.y as i32, btn.w as i32, btn.h as i32),
-                    color: if has_text {
-                        ColorRgba::rgba(255, 255, 255, 255)
-                    } else {
-                        st.palette.ink
-                    },
-                    font_px: 13,
-                    semibold: true,
-                    centered: true,
-                });
-            }
-            BtnKind::CloseBottom => {
-                if hovered {
-                    fill_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, 5.0, st.palette.surface_hover);
-                } else {
-                    stroke_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, 5.0, st.palette.border, 1.0);
-                }
-                let label = match st.locale {
-                    UiLocale::ZhCn => "\u{5173}\u{95ed}",
-                    UiLocale::En => "Close",
-                };
-                texts.push(TextRun {
-                    text: label.to_string(),
-                    rect: RectI32::new(btn.x as i32, btn.y as i32, btn.w as i32, btn.h as i32),
-                    color: st.palette.ink,
-                    font_px: 13,
-                    semibold: true,
+                    color: fg,
+                    font_px: 12,
+                    weight: FW_SEMIBOLD.0 as i32,
                     centered: true,
                 });
             }
@@ -664,12 +716,10 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
     present_pixmap(hdc, pixmap.data(), w, h, &texts, &mut st.scratch_bgra);
 }
 
-fn format_header_title(status: &OcrPanelStatus, locale: UiLocale, copied_flash: bool) -> String {
+fn format_meta_badge(status: &OcrPanelStatus, locale: UiLocale) -> String {
     match (status, locale) {
-        (OcrPanelStatus::Loading, UiLocale::ZhCn) => {
-            "OCR \u{6587}\u{5b57}\u{8bc6}\u{522b} \u{00B7} \u{8bc6}\u{522b}\u{4e2d}...".to_string()
-        }
-        (OcrPanelStatus::Loading, UiLocale::En) => "OCR \u{00B7} Recognizing...".to_string(),
+        (OcrPanelStatus::Loading, UiLocale::ZhCn) => "\u{8bc6}\u{522b}\u{4e2d}...".to_string(),
+        (OcrPanelStatus::Loading, UiLocale::En) => "Scanning...".to_string(),
         (
             OcrPanelStatus::Ready {
                 line_count,
@@ -679,38 +729,33 @@ fn format_header_title(status: &OcrPanelStatus, locale: UiLocale, copied_flash: 
             },
             UiLocale::ZhCn,
         ) => {
-            let suffix = if copied_flash {
-                "\u{5df2}\u{590d}\u{5236}"
-            } else {
-                "\u{5df2}\u{5b8c}\u{6210}"
-            };
             if *qr_count > 0 && *line_count == 0 {
-                format!("OCR \u{00B7} {qr_count}\u{4e2a}\u{4e8c}\u{7ef4}\u{7801} \u{00B7} {suffix} ({elapsed_ms}ms)")
+                format!("{qr_count} QR \u{00B7} {elapsed_ms}ms")
+            } else if *qr_count > 0 {
+                format!("{line_count}\u{884c} + {qr_count}QR \u{00B7} {elapsed_ms}ms")
             } else {
-                format!("OCR \u{00B7} {line_count}\u{884c} \u{00B7} {suffix} ({elapsed_ms}ms)")
+                format!("{line_count}\u{884c} \u{00B7} {elapsed_ms}ms")
             }
         }
         (
             OcrPanelStatus::Ready {
                 line_count,
+                qr_count,
                 elapsed_ms,
                 ..
             },
             UiLocale::En,
         ) => {
-            let suffix = if copied_flash { "Copied" } else { "Done" };
-            format!("OCR \u{00B7} {line_count} lines \u{00B7} {suffix} ({elapsed_ms}ms)")
+            if *qr_count > 0 && *line_count == 0 {
+                format!("{qr_count} QR \u{00B7} {elapsed_ms}ms")
+            } else {
+                format!("{line_count} lines \u{00B7} {elapsed_ms}ms")
+            }
         }
-        (OcrPanelStatus::Empty { elapsed_ms }, UiLocale::ZhCn) => {
-            format!("OCR \u{00B7} \u{672a}\u{8bc6}\u{522b}\u{5230}\u{6587}\u{5b57} ({elapsed_ms}ms)")
-        }
-        (OcrPanelStatus::Empty { elapsed_ms }, UiLocale::En) => {
-            format!("OCR \u{00B7} No text found ({elapsed_ms}ms)")
-        }
-        (OcrPanelStatus::Error(_), UiLocale::ZhCn) => {
-            "OCR \u{00B7} \u{8bc6}\u{522b}\u{5931}\u{8d25}".to_string()
-        }
-        (OcrPanelStatus::Error(_), UiLocale::En) => "OCR \u{00B7} Failed".to_string(),
+        (OcrPanelStatus::Empty { .. }, UiLocale::ZhCn) => "\u{65e0}\u{6587}\u{5b57}".to_string(),
+        (OcrPanelStatus::Empty { .. }, UiLocale::En) => "Empty".to_string(),
+        (OcrPanelStatus::Error(_), UiLocale::ZhCn) => "\u{5931}\u{8d25}".to_string(),
+        (OcrPanelStatus::Error(_), UiLocale::En) => "Error".to_string(),
     }
 }
 
@@ -777,7 +822,7 @@ fn present_pixmap(
         );
         let _ = SetBkMode(mem_dc, TRANSPARENT);
         for item in texts {
-            let font = create_ui_font(item.font_px, item.semibold);
+            let font = create_ui_font(item.font_px, item.weight);
             let old_font = SelectObject(mem_dc, HGDIOBJ(font.0));
             let colorref = COLORREF(
                 u32::from(item.color.r)
@@ -807,12 +852,7 @@ fn present_pixmap(
     }
 }
 
-fn create_ui_font(pixel_height: i32, semibold: bool) -> HFONT {
-    let weight = if semibold {
-        FW_SEMIBOLD.0 as i32
-    } else {
-        FW_MEDIUM.0 as i32
-    };
+fn create_ui_font(pixel_height: i32, weight: i32) -> HFONT {
     let mut face = [0u16; 32];
     for (dst, ch) in face
         .iter_mut()

@@ -201,52 +201,67 @@ pub fn send_scroll_wheel_pixels(
             ));
         }
 
-        // Use discrete Line units (matching physical mouse wheels) split into gentle micro-ticks
-        // with a NULL event source so AppKit, Safari, Chromium, and Electron views all scroll
-        // reliably without HID source-state suppression or cursor warping.
-        let total_lines = (delta_pixels / 28).clamp(-12, 12);
-        let total_lines = if total_lines == 0 {
-            delta_pixels.signum().saturating_mul(3)
-        } else {
-            total_lines
-        };
-        let step_sign = total_lines.signum();
-        let abs_lines = total_lines.unsigned_abs();
-        let ticks = (abs_lines / 2).clamp(2, 3) as i32;
-        let base_per_tick = (abs_lines as i32 / ticks).max(1) * step_sign;
-        let remainder = total_lines - base_per_tick * ticks;
+        // Smooth ease-in-out continuous pixel glide (~14 micro-ticks at ~14ms / 70fps) so pages
+        // scroll fluidly like a gentle trackpad gesture instead of abrupt line jumps.
+        // Never warps the cursor; aborts immediately on Escape or deliberate cursor movement.
+        let total_px = delta_pixels.clamp(-320, 320);
+        let steps: usize = if total_px.unsigned_abs() >= 120 { 14 } else { 10 };
+        let start_cursor = current_cursor_position();
         let wheel_count = match direction {
             ScrollDirection::Vertical => 1,
             ScrollDirection::Horizontal => 2,
         };
 
-        for i in 0..ticks {
+        let mut weights = [0.0_f64; 14];
+        let mut weight_sum = 0.0_f64;
+        for (i, w) in weights.iter_mut().take(steps).enumerate() {
+            let t = (i as f64 + 0.5) / (steps as f64);
+            let s = (std::f64::consts::PI * t).sin();
+            *w = s * s;
+            weight_sum += *w;
+        }
+
+        let mut emitted_px: i32 = 0;
+        let mut accum_f: f64 = 0.0;
+        for (i, &w) in weights.iter().take(steps).enumerate() {
             if is_escape_key_pressed() {
                 return Ok(());
             }
-            let tick_lines = if i + 1 == ticks {
-                base_per_tick + remainder
+            if let (Some((sx, sy)), Some((cx, cy))) = (start_cursor, current_cursor_position())
+                && ((cx - sx).abs() > 42 || (cy - sy).abs() > 42)
+            {
+                return Ok(());
+            }
+            let tick_px = if i + 1 == steps {
+                total_px - emitted_px
             } else {
-                base_per_tick
+                accum_f += (f64::from(total_px) * w) / weight_sum;
+                let target_cum = accum_f.round() as i32;
+                target_cum - emitted_px
             };
-            let (wheel1, wheel2) = match direction {
-                ScrollDirection::Vertical => (tick_lines, 0),
-                ScrollDirection::Horizontal => (0, tick_lines),
-            };
-            let event = CGEvent::new_scroll_wheel_event2(
-                None,
-                CGScrollEventUnit::Line,
-                wheel_count,
-                wheel1,
-                wheel2,
-                0,
-            )
-            .ok_or_else(|| {
-                ScrollError::PlatformInput("CGEventCreateScrollWheelEvent2 returned null".to_string())
-            })?;
-            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
-            if i + 1 < ticks {
-                std::thread::sleep(Duration::from_millis(20));
+            emitted_px += tick_px;
+            if tick_px != 0 {
+                let (wheel1, wheel2) = match direction {
+                    ScrollDirection::Vertical => (tick_px, 0),
+                    ScrollDirection::Horizontal => (0, tick_px),
+                };
+                let event = CGEvent::new_scroll_wheel_event2(
+                    None,
+                    CGScrollEventUnit::Pixel,
+                    wheel_count,
+                    wheel1,
+                    wheel2,
+                    0,
+                )
+                .ok_or_else(|| {
+                    ScrollError::PlatformInput(
+                        "CGEventCreateScrollWheelEvent2 returned null".to_string(),
+                    )
+                })?;
+                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+            }
+            if i + 1 < steps {
+                std::thread::sleep(Duration::from_millis(14));
             }
         }
         Ok(())
@@ -260,31 +275,68 @@ pub fn send_scroll_wheel_pixels(
         };
 
         const WHEEL_DELTA: i32 = 120;
-        let lines = (delta_pixels / 36).clamp(-8, 8);
-        let lines = if lines == 0 { delta_pixels.signum() } else { lines };
+        let total_wheel = ((delta_pixels * WHEEL_DELTA) / 36).clamp(-WHEEL_DELTA * 8, WHEEL_DELTA * 8);
+        let total_wheel = if total_wheel == 0 {
+            delta_pixels.signum() * WHEEL_DELTA
+        } else {
+            total_wheel
+        };
         let flags = match direction {
             ScrollDirection::Vertical => MOUSEEVENTF_WHEEL,
             ScrollDirection::Horizontal => MOUSEEVENTF_HWHEEL,
         };
-        let wheel_amount = lines.saturating_mul(WHEEL_DELTA) as u32;
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: wheel_amount,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-        if sent == 0 {
-            return Err(ScrollError::PlatformInput(
-                "Win32 SendInput rejected scroll wheel event".to_string(),
-            ));
+        let steps: usize = 8;
+        let start_cursor = current_cursor_position();
+        let mut weights = [0.0_f64; 8];
+        let mut weight_sum = 0.0_f64;
+        for (i, w) in weights.iter_mut().enumerate() {
+            let t = (i as f64 + 0.5) / (steps as f64);
+            let s = (std::f64::consts::PI * t).sin();
+            *w = s * s;
+            weight_sum += *w;
+        }
+        let mut emitted: i32 = 0;
+        let mut accum_f: f64 = 0.0;
+        for (i, &w) in weights.iter().enumerate() {
+            if is_escape_key_pressed() {
+                return Ok(());
+            }
+            if let (Some((sx, sy)), Some((cx, cy))) = (start_cursor, current_cursor_position())
+                && ((cx - sx).abs() > 42 || (cy - sy).abs() > 42)
+            {
+                return Ok(());
+            }
+            let tick = if i + 1 == steps {
+                total_wheel - emitted
+            } else {
+                accum_f += (f64::from(total_wheel) * w) / weight_sum;
+                (accum_f.round() as i32) - emitted
+            };
+            emitted += tick;
+            if tick != 0 {
+                let input = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: tick as u32,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+                if sent == 0 {
+                    return Err(ScrollError::PlatformInput(
+                        "Win32 SendInput rejected scroll wheel event".to_string(),
+                    ));
+                }
+            }
+            if i + 1 < steps {
+                std::thread::sleep(Duration::from_millis(18));
+            }
         }
         Ok(())
     }

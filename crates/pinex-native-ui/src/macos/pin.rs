@@ -359,10 +359,10 @@ impl PinexPinPanel {
             image_layer.setContentsGravity(unsafe { kCAGravityResize });
             image_layer.setMinificationFilter(unsafe { kCAFilterLinear });
             image_layer.setMagnificationFilter(unsafe { kCAFilterLinear });
-            image_layer.setCornerRadius(4.0);
+            image_layer.setCornerRadius(5.0);
             image_layer.setMasksToBounds(true);
-            image_layer.setBorderWidth(2.0);
-            let pin_border = NSColor::colorWithRed_green_blue_alpha(0.22, 0.74, 0.98, 0.92);
+            image_layer.setBorderWidth(1.0);
+            let pin_border = NSColor::colorWithRed_green_blue_alpha(0.45, 0.74, 0.96, 0.56);
             image_layer.setBorderColor(Some(&pin_border.CGColor()));
             if let Some(cg_img) = rgba_buffer_to_cg_image(image, true) {
                 let obj: &AnyObject = unsafe {
@@ -424,11 +424,21 @@ impl PinexPinPanel {
         autoreleasepool(|_| {
             self.content_view.ivars().state.borrow_mut().click_through = enabled;
             self.panel.setIgnoresMouseEvents(enabled);
-            let border_color = if enabled {
-                NSColor::colorWithRed_green_blue_alpha(0.96, 0.62, 0.04, 0.95)
+            let (border_w, border_color) = if enabled {
+                (
+                    1.5,
+                    NSColor::colorWithRed_green_blue_alpha(0.96, 0.62, 0.04, 0.85),
+                )
             } else {
-                NSColor::colorWithRed_green_blue_alpha(0.22, 0.74, 0.98, 0.92)
+                (
+                    1.0,
+                    NSColor::colorWithRed_green_blue_alpha(0.45, 0.74, 0.96, 0.56),
+                )
             };
+            self.content_view
+                .ivars()
+                .image_layer
+                .setBorderWidth(border_w);
             self.content_view
                 .ivars()
                 .image_layer

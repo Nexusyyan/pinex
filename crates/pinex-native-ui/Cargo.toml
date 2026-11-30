@@ -34,6 +34,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSMenu",
     "NSMenuItem",
     "NSPanel",
+    "NSParagraphStyle",
     "NSResponder",
     "NSScreen",
     "NSScrollView",

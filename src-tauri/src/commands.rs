@@ -779,11 +779,11 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                         control.update_snapshot(snap.clone());
                         native_bridge::update_scroll_hud(&app, snap, None);
 
-                        // Fire the first scroll tick immediately once Frame 0 is already captured
+                        // Fire the first smooth scroll glide immediately once Frame 0 is captured
                         // so the very next capture observes fresh scrolled pixels.
                         if stats.frames_stitched >= 1 && !is_escape_key_pressed() {
-                            let step_px = -((f64::from(target_region.height) * 0.36)
-                                .clamp(112.0, 240.0) as i32);
+                            let step_px = -((f64::from(target_region.height) * 0.32)
+                                .clamp(140.0, 260.0) as i32);
                             if let Err(err) = send_scroll_wheel_pixels(
                                 &trigger,
                                 ScrollDirection::Vertical,
@@ -810,7 +810,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                                 native_bridge::update_scroll_hud(&app, err_snap, None);
                             } else {
                                 auto_steps_sent = auto_steps_sent.saturating_add(1);
-                                sleep_interruptible(&control, &state, 340);
+                                sleep_interruptible(&control, &state, 130);
                                 continue;
                             }
                         }
@@ -950,7 +950,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                         native_bridge::update_scroll_hud(&app, snap, None);
                     } else {
                         let step_px =
-                            -((f64::from(target_region.height) * 0.36).clamp(112.0, 240.0) as i32);
+                            -((f64::from(target_region.height) * 0.32).clamp(140.0, 260.0) as i32);
                         // NEVER pass a cursor warp point: wheel posts cleanly at the user's cursor.
                         if let Err(err) = send_scroll_wheel_pixels(
                             &trigger,
@@ -1028,7 +1028,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
         }
 
         let delay_ms = if control.auto_scroll.load(Ordering::Acquire) && !waiting_for_cursor {
-            340
+            130
         } else {
             55
         };

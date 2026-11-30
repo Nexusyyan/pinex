@@ -336,20 +336,20 @@ unsafe extern "system" fn pin_wnd_proc(
                         DIB_RGB_COLORS,
                         SRCCOPY,
                     );
-                    // Crisp 2px accent border (sky-blue normal / amber click-through) so floating
-                    // pinned screenshots stand out clearly against underlying windows.
+                    // Subtle 1px hairline border (cool slate-blue normal / soft amber click-through)
+                    // pairing cleanly with DWM rounded corners and elevation shadow.
                     let color = if state.click_through {
-                        COLORREF(0x000A_9EF5) // BGR for #F59E0A
+                        COLORREF(0x0018_9EF5) // BGR for #F59E18
                     } else {
-                        COLORREF(0x00FA_BD38) // BGR for #38BDFA
+                        COLORREF(0x00D6_A870) // BGR for muted #70A8D6
                     };
-                    let pen = CreatePen(PS_SOLID, 2, color);
+                    let pen = CreatePen(PS_SOLID, 1, color);
                     let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-                    let _ = MoveToEx(hdc, 1, 1, None);
-                    let _ = LineTo(hdc, dst_w - 2, 1);
-                    let _ = LineTo(hdc, dst_w - 2, dst_h - 2);
-                    let _ = LineTo(hdc, 1, dst_h - 2);
-                    let _ = LineTo(hdc, 1, 1);
+                    let _ = MoveToEx(hdc, 0, 0, None);
+                    let _ = LineTo(hdc, dst_w - 1, 0);
+                    let _ = LineTo(hdc, dst_w - 1, dst_h - 1);
+                    let _ = LineTo(hdc, 0, dst_h - 1);
+                    let _ = LineTo(hdc, 0, 0);
                     SelectObject(hdc, old_pen);
                     let _ = DeleteObject(HGDIOBJ(pen.0));
                 }

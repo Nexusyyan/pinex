@@ -1,8 +1,8 @@
 //! Native macOS zero-WebView floating OCR Result panel (`PinexOcrPanel`).
 //!
-//! Displays live OCR/QR recognition status, selectable & editable recognized text inside a
-//! scrollable `NSTextView` (with native Cmd+A/C/X/V and Esc shortcuts even in Accessory mode),
-//! auto-copy confirmation, and Copy All / Close buttons with 0 MB idle residual RAM once closed.
+//! Refined frosted-vibrancy floating inspector (`12pt` corner radius, borderless tonal
+//! text canvas, `13pt` regular typography with generous `5pt` line spacing, native
+//! Cmd+A/C/X/V & Esc shortcuts, and a single `DESIGN.md` accent Copy action).
 
 #![cfg(target_os = "macos")]
 
@@ -14,10 +14,11 @@ use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSBackingStoreType, NSBezierPath, NSBorderType, NSColor, NSCursor, NSEvent,
     NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightMedium,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSLineCapStyle, NSPanel, NSScreen,
-    NSScrollView, NSStringDrawing, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSLineCapStyle,
+    NSMutableParagraphStyle, NSPanel, NSScreen, NSScrollView, NSStringDrawing, NSTextView,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGSize};
 use objc2_foundation::{MainThreadMarker, NSDictionary, NSPoint, NSRect, NSSize, NSString};
@@ -29,11 +30,12 @@ use crate::macos::overlay_hud::{ns_color, ns_color_with_alpha};
 use crate::macos::{cg_rect_to_appkit_rect, primary_display_height, visible_work_area_for_rect};
 use crate::toolbar::{HudPalette, UiLocale, UiPlatform, UiTheme};
 
-const PANEL_W: i32 = 396;
-const PANEL_H: i32 = 288;
-const HEADER_H: f64 = 38.0;
-const FOOTER_H: f64 = 44.0;
-const BODY_PAD: f64 = 10.0;
+const PANEL_W: i32 = 368;
+const PANEL_H: i32 = 264;
+const HEADER_H: f64 = 40.0;
+const FOOTER_H: f64 = 46.0;
+const BODY_PAD_X: f64 = 12.0;
+const CARD_RADIUS: CGFloat = 12.0;
 const SCREEN_MARGIN: i32 = 12;
 
 define_class!(
@@ -86,7 +88,9 @@ define_class!(
                     let lower = chars.to_string().to_lowercase();
                     match lower.as_str() {
                         "c" => {
-                            let _: () = unsafe { msg_send![self, copy: std::ptr::null::<AnyObject>()] };
+                            let _: () = unsafe {
+                                msg_send![self, copy: std::ptr::null::<AnyObject>()]
+                            };
                             return true;
                         }
                         "a" => {
@@ -96,11 +100,15 @@ define_class!(
                             return true;
                         }
                         "x" => {
-                            let _: () = unsafe { msg_send![self, cut: std::ptr::null::<AnyObject>()] };
+                            let _: () = unsafe {
+                                msg_send![self, cut: std::ptr::null::<AnyObject>()]
+                            };
                             return true;
                         }
                         "v" => {
-                            let _: () = unsafe { msg_send![self, paste: std::ptr::null::<AnyObject>()] };
+                            let _: () = unsafe {
+                                msg_send![self, paste: std::ptr::null::<AnyObject>()]
+                            };
                             return true;
                         }
                         _ => {}
@@ -135,7 +143,6 @@ impl PinexOcrTextView {
 enum ChromeBtnKind {
     CloseTop,
     CopyAll,
-    CloseBottom,
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +163,7 @@ impl ChromeBtn {
 struct OcrChromeState {
     status: OcrPanelStatus,
     palette: HudPalette,
+    dark_mode: bool,
     locale: UiLocale,
     hovered: Option<ChromeBtnKind>,
     copied_flash: bool,
@@ -226,7 +234,7 @@ define_class!(
                 let btns = chrome_buttons(self.bounds());
                 if let Some(btn) = btns.iter().find(|b| b.contains(local.x, local.y)) {
                     match btn.kind {
-                        ChromeBtnKind::CloseTop | ChromeBtnKind::CloseBottom => {
+                        ChromeBtnKind::CloseTop => {
                             let cb = self.ivars().state.borrow().callback.clone();
                             cb(OcrPanelAction::Close);
                         }
@@ -316,6 +324,7 @@ impl PinexOcrPanel {
         autoreleasepool(|_| {
             let primary_h = primary_display_height(mtm);
             let palette = HudPalette::for_platform(UiPlatform::MacOs, theme);
+            let dark_mode = theme == UiTheme::Dark;
             let safe_bounds = visible_work_area_for_rect(mtm, anchor_region, screen_bounds);
             let panel_cg = compute_ocr_panel_rect(anchor_region, safe_bounds);
             let panel_rect = cg_rect_to_appkit_rect(panel_cg, primary_h);
@@ -344,41 +353,30 @@ impl PinexOcrPanel {
 
             let local = NSRect::new(NSPoint::new(0.0, 0.0), panel_rect.size);
             let effect = NSVisualEffectView::initWithFrame(mtm.alloc(), local);
-            effect.setMaterial(NSVisualEffectMaterial::HUDWindow);
+            effect.setMaterial(if dark_mode {
+                NSVisualEffectMaterial::HUDWindow
+            } else {
+                NSVisualEffectMaterial::Popover
+            });
             effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
             effect.setState(NSVisualEffectState::Active);
             effect.setWantsLayer(true);
             if let Some(layer) = effect.layer() {
-                layer.setCornerRadius(8.0);
+                layer.setCornerRadius(CARD_RADIUS);
                 layer.setMasksToBounds(true);
             }
 
-            let scroll_rect = NSRect::new(
-                NSPoint::new(BODY_PAD, HEADER_H + 6.0),
-                NSSize::new(
-                    (local.size.width - BODY_PAD * 2.0).max(80.0),
-                    (local.size.height - HEADER_H - FOOTER_H - 12.0).max(60.0),
-                ),
-            );
+            let scroll_rect = body_well_rect(local);
             let text_frame = NSRect::new(NSPoint::new(0.0, 0.0), scroll_rect.size);
             let text_view = PinexOcrTextView::new(mtm, text_frame, callback.clone());
-            text_view.setEditable(true);
-            text_view.setSelectable(true);
-            text_view.setDrawsBackground(false);
-            text_view.setHorizontallyResizable(false);
-            text_view.setVerticallyResizable(true);
-            text_view.setTextContainerInset(NSSize::new(8.0, 8.0));
-            text_view.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
-                NSFontWeightMedium
-            })));
-            let ink = ns_color(palette.ink);
-            text_view.setTextColor(Some(&ink));
-            text_view.setInsertionPointColor(Some(&ink));
+            configure_text_view(&text_view, palette);
+
             let initial_placeholder = match locale {
                 UiLocale::ZhCn => "\u{6b63}\u{5728}\u{8bc6}\u{522b}\u{6587}\u{5b57}...",
                 UiLocale::En => "Recognizing text...",
             };
             text_view.setString(&NSString::from_str(initial_placeholder));
+            text_view.setTextColor(Some(&ns_color_with_alpha(palette.ink, 0.55)));
 
             let scroll_view = NSScrollView::initWithFrame(mtm.alloc(), scroll_rect);
             scroll_view.setBorderType(NSBorderType::NoBorder);
@@ -392,6 +390,7 @@ impl PinexOcrPanel {
                 OcrChromeState {
                     status: OcrPanelStatus::Loading,
                     palette,
+                    dark_mode,
                     locale,
                     hovered: None,
                     copied_flash: false,
@@ -420,37 +419,45 @@ impl PinexOcrPanel {
     /// Updates the panel with completed OCR/QR recognition status and recognized text.
     pub fn set_status(&self, status: OcrPanelStatus) {
         autoreleasepool(|_| {
-            let (body_text, palette) = {
+            let (body_text, muted_body, palette) = {
                 let mut st = self.chrome_view.ivars().state.borrow_mut();
                 st.copied_flash = matches!(status, OcrPanelStatus::Ready { copied: true, .. });
                 let locale = st.locale;
                 let palette = st.palette;
-                let body = match &status {
-                    OcrPanelStatus::Loading => match locale {
-                        UiLocale::ZhCn => "\u{6b63}\u{5728}\u{8bc6}\u{522b}\u{6587}\u{5b57}...".to_string(),
-                        UiLocale::En => "Recognizing text...".to_string(),
-                    },
-                    OcrPanelStatus::Ready { text, .. } => text.clone(),
-                    OcrPanelStatus::Empty { .. } => match locale {
-                        UiLocale::ZhCn => "\u{672a}\u{8bc6}\u{522b}\u{5230}\u{6587}\u{5b57}\u{6216}\u{4e8c}\u{7ef4}\u{7801}\u{3002}\n\u{8bf7}\u{5c1d}\u{8bd5}\u{653e}\u{5927}\u{622a}\u{56fe}\u{533a}\u{57df}\u{6216}\u{786e}\u{8ba4}\u{6587}\u{5b57}\u{6e05}\u{6670}\u{3002}".to_string(),
-                        UiLocale::En => "No text or QR code detected in the selected region.".to_string(),
-                    },
-                    OcrPanelStatus::Error(msg) => match locale {
-                        UiLocale::ZhCn => format!("\u{8bc6}\u{522b}\u{5931}\u{8d25}\u{ff1a}{msg}"),
-                        UiLocale::En => format!("OCR failed: {msg}"),
-                    },
+                let (body, muted) = match &status {
+                    OcrPanelStatus::Loading => (
+                        match locale {
+                            UiLocale::ZhCn => "\u{6b63}\u{5728}\u{8bc6}\u{522b}\u{6587}\u{5b57}...".to_string(),
+                            UiLocale::En => "Recognizing text...".to_string(),
+                        },
+                        true,
+                    ),
+                    OcrPanelStatus::Ready { text, .. } => (text.clone(), false),
+                    OcrPanelStatus::Empty { .. } => (
+                        match locale {
+                            UiLocale::ZhCn => "\u{672a}\u{8bc6}\u{522b}\u{5230}\u{6587}\u{5b57}\u{6216}\u{4e8c}\u{7ef4}\u{7801}\u{3002}\n\u{53ef}\u{5c1d}\u{8bd5}\u{653e}\u{5927}\u{9009}\u{533a}\u{540e}\u{91cd}\u{8bd5}\u{3002}".to_string(),
+                            UiLocale::En => "No text or QR code detected.".to_string(),
+                        },
+                        true,
+                    ),
+                    OcrPanelStatus::Error(msg) => (
+                        match locale {
+                            UiLocale::ZhCn => format!("\u{8bc6}\u{522b}\u{5931}\u{8d25}\u{ff1a}{msg}"),
+                            UiLocale::En => format!("OCR failed: {msg}"),
+                        },
+                        true,
+                    ),
                 };
                 st.status = status;
-                (body, palette)
+                (body, muted, palette)
             };
 
             self.text_view.setString(&NSString::from_str(&body_text));
-            let ink = ns_color(palette.ink);
-            self.text_view.setTextColor(Some(&ink));
-            self.text_view
-                .setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
-                    NSFontWeightMedium
-                })));
+            configure_text_view(&self.text_view, palette);
+            if muted_body {
+                self.text_view
+                    .setTextColor(Some(&ns_color_with_alpha(palette.ink, 0.56)));
+            }
             let _ = self.panel.makeFirstResponder(Some(&self.text_view));
             self.chrome_view.setNeedsDisplay(true);
         });
@@ -472,6 +479,35 @@ impl Drop for PinexOcrPanel {
     }
 }
 
+fn configure_text_view(text_view: &PinexOcrTextView, palette: HudPalette) {
+    text_view.setEditable(true);
+    text_view.setSelectable(true);
+    text_view.setDrawsBackground(false);
+    text_view.setHorizontallyResizable(false);
+    text_view.setVerticallyResizable(true);
+    text_view.setTextContainerInset(NSSize::new(11.0, 10.0));
+
+    let para = NSMutableParagraphStyle::new();
+    para.setLineSpacing(5.0);
+    text_view.setDefaultParagraphStyle(Some(&para));
+
+    let font = NSFont::systemFontOfSize_weight(13.0, unsafe { NSFontWeightRegular });
+    text_view.setFont(Some(&font));
+    let ink = ns_color(palette.ink);
+    text_view.setTextColor(Some(&ink));
+    text_view.setInsertionPointColor(Some(&ns_color(palette.accent)));
+}
+
+fn body_well_rect(bounds: NSRect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(BODY_PAD_X, HEADER_H),
+        NSSize::new(
+            (bounds.size.width - BODY_PAD_X * 2.0).max(80.0),
+            (bounds.size.height - HEADER_H - FOOTER_H).max(60.0),
+        ),
+    )
+}
+
 fn compute_ocr_panel_rect(anchor: RectI32, screen: RectI32) -> RectI32 {
     let min_x = screen.x + SCREEN_MARGIN;
     let max_x = (screen.right() - SCREEN_MARGIN - PANEL_W).max(min_x);
@@ -491,169 +527,199 @@ fn compute_ocr_panel_rect(anchor: RectI32, screen: RectI32) -> RectI32 {
     RectI32::new(x, y, PANEL_W, PANEL_H)
 }
 
-fn chrome_buttons(bounds: NSRect) -> [ChromeBtn; 3] {
+fn chrome_buttons(bounds: NSRect) -> [ChromeBtn; 2] {
     let w = bounds.size.width;
     let h = bounds.size.height;
     let close_top = ChromeBtn {
         kind: ChromeBtnKind::CloseTop,
         x: w - 34.0,
-        y: 7.0,
+        y: 8.0,
         w: 24.0,
         h: 24.0,
     };
-    let btn_h = 28.0;
-    let btn_y = h - FOOTER_H + (FOOTER_H - btn_h) * 0.5;
-    let close_w = 60.0;
-    let copy_w = 88.0;
-    let close_x = w - 10.0 - close_w;
-    let copy_x = close_x - 8.0 - copy_w;
+    let copy_w = 78.0;
+    let copy_h = 26.0;
+    let copy_x = w - BODY_PAD_X - copy_w;
+    let copy_y = h - FOOTER_H + (FOOTER_H - copy_h) * 0.5;
     [
         close_top,
         ChromeBtn {
             kind: ChromeBtnKind::CopyAll,
             x: copy_x,
-            y: btn_y,
+            y: copy_y,
             w: copy_w,
-            h: btn_h,
-        },
-        ChromeBtn {
-            kind: ChromeBtnKind::CloseBottom,
-            x: close_x,
-            y: btn_y,
-            w: close_w,
-            h: btn_h,
+            h: copy_h,
         },
     ]
 }
 
 fn draw_ocr_chrome(st: &OcrChromeState, bounds: NSRect) {
-    let radius: CGFloat = 8.0;
-    let bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
-    ns_color(st.palette.surface).setFill();
+    // Translucent frosted veil over NSVisualEffectView so macOS vibrancy breathes cleanly.
+    let bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        bounds,
+        CARD_RADIUS,
+        CARD_RADIUS,
+    );
+    let surface_alpha = if st.dark_mode { 0.72 } else { 0.78 };
+    ns_color_with_alpha(st.palette.surface, surface_alpha).setFill();
     bg.fill();
 
-    // Header status dot + live status text.
-    let dot_color = match &st.status {
-        OcrPanelStatus::Loading => ColorRgba::rgba(0xF5, 0x9E, 0x0B, 0xFF),
-        OcrPanelStatus::Ready { .. } => ColorRgba::rgba(0x10, 0xB9, 0x81, 0xFF),
-        OcrPanelStatus::Empty { .. } => ColorRgba::rgba(0x94, 0xA3, 0xB8, 0xFF),
-        OcrPanelStatus::Error(_) => st.palette.danger,
+    // Header: crisp title + subtle tonal meta pill badge (no harsh dividers or garish dots).
+    let title = match st.locale {
+        UiLocale::ZhCn => "\u{6587}\u{5b57}\u{8bc6}\u{522b}",
+        UiLocale::En => "Text Recognition",
     };
-    let dot = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-        NSPoint::new(12.0, (HEADER_H - 8.0) * 0.5),
-        NSSize::new(8.0, 8.0),
-    ));
-    ns_color(dot_color).setFill();
-    dot.fill();
-
-    let header_title = format_header_title(&st.status, st.locale, st.copied_flash);
-    let title_font = NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightSemibold });
+    let title_font = NSFont::systemFontOfSize_weight(12.5, unsafe { NSFontWeightSemibold });
     let ink = ns_color(st.palette.ink);
-    let tsz = measure_text(&header_title, &title_font, &ink);
+    let tsz = measure_text(title, &title_font, &ink);
     draw_text_at(
-        &header_title,
-        26.0,
+        title,
+        14.0,
         (HEADER_H - tsz.height) * 0.5,
         &title_font,
         &ink,
     );
 
-    // Subtle header divider.
-    ns_color_with_alpha(st.palette.border, 0.55).setStroke();
-    let sep_top = NSBezierPath::bezierPath();
-    sep_top.setLineWidth(0.75);
-    sep_top.moveToPoint(NSPoint::new(10.0, HEADER_H));
-    sep_top.lineToPoint(NSPoint::new(bounds.size.width - 10.0, HEADER_H));
-    sep_top.stroke();
-
-    // Inner text well background.
-    let well_rect = NSRect::new(
-        NSPoint::new(BODY_PAD, HEADER_H + 6.0),
-        NSSize::new(
-            (bounds.size.width - BODY_PAD * 2.0).max(80.0),
-            (bounds.size.height - HEADER_H - FOOTER_H - 12.0).max(60.0),
-        ),
-    );
-    let well = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(well_rect, 6.0, 6.0);
-    ns_color_with_alpha(st.palette.surface_hover, 0.45).setFill();
-    well.fill();
-    ns_color_with_alpha(st.palette.border, 0.45).setStroke();
-    well.setLineWidth(0.75);
-    well.stroke();
-
-    // Footer hint text.
-    let hint = match st.locale {
-        UiLocale::ZhCn => "\u{53ef}\u{76f4}\u{63a5}\u{9009}\u{4e2d}\u{7f16}\u{8f91} \u{00B7} Esc \u{5173}\u{95ed}",
-        UiLocale::En => "Editable \u{00B7} Esc to close",
+    let badge_text = format_meta_badge(&st.status, st.locale);
+    let badge_font = NSFont::systemFontOfSize_weight(10.5, unsafe { NSFontWeightMedium });
+    let badge_fg = match &st.status {
+        OcrPanelStatus::Error(_) => ns_color(st.palette.danger),
+        _ => ns_color_with_alpha(st.palette.ink, 0.65),
     };
-    let hint_font = NSFont::systemFontOfSize_weight(11.0, unsafe { NSFontWeightMedium });
-    let hint_fg = ns_color_with_alpha(st.palette.ink, 0.62);
-    let hsz = measure_text(hint, &hint_font, &hint_fg);
+    let bsz = measure_text(&badge_text, &badge_font, &badge_fg);
+    let pill_h = 18.0;
+    let pill_w = bsz.width + 12.0;
+    let pill_x = 14.0 + tsz.width + 8.0;
+    let pill_y = (HEADER_H - pill_h) * 0.5;
+    let meta_pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        NSRect::new(NSPoint::new(pill_x, pill_y), NSSize::new(pill_w, pill_h)),
+        9.0,
+        9.0,
+    );
+    if st.dark_mode {
+        NSColor::colorWithRed_green_blue_alpha(1.0, 1.0, 1.0, 0.08).setFill();
+    } else {
+        NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.055).setFill();
+    }
+    meta_pill.fill();
     draw_text_at(
-        hint,
-        12.0,
-        bounds.size.height - FOOTER_H + (FOOTER_H - hsz.height) * 0.5,
-        &hint_font,
-        &hint_fg,
+        &badge_text,
+        pill_x + 6.0,
+        pill_y + (pill_h - bsz.height) * 0.5,
+        &badge_font,
+        &badge_fg,
     );
 
-    // Chrome buttons (top close X, bottom Copy All + Close).
+    // Borderless recessed tonal canvas for the selectable text view.
+    let well_rect = body_well_rect(bounds);
+    let well = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(well_rect, 8.0, 8.0);
+    if st.dark_mode {
+        NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.24).setFill();
+    } else {
+        NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.04).setFill();
+    }
+    well.fill();
+
+    // Calm footer status caption on the left.
+    let (footer_note, footer_color) = match (&st.status, st.copied_flash, st.locale) {
+        (OcrPanelStatus::Ready { .. }, true, UiLocale::ZhCn) => (
+            "\u{2713} \u{5df2}\u{81ea}\u{52a8}\u{590d}\u{5236}\u{5230}\u{526a}\u{8d34}\u{677f}",
+            if st.dark_mode {
+                ns_color(ColorRgba::rgba(0x34, 0xD3, 0x99, 0xFF))
+            } else {
+                ns_color(ColorRgba::rgba(0x05, 0x96, 0x69, 0xFF))
+            },
+        ),
+        (OcrPanelStatus::Ready { .. }, true, UiLocale::En) => (
+            "\u{2713} Copied to clipboard",
+            if st.dark_mode {
+                ns_color(ColorRgba::rgba(0x34, 0xD3, 0x99, 0xFF))
+            } else {
+                ns_color(ColorRgba::rgba(0x05, 0x96, 0x69, 0xFF))
+            },
+        ),
+        (_, _, UiLocale::ZhCn) => (
+            "\u{6309} Esc \u{5173}\u{95ed}",
+            ns_color_with_alpha(st.palette.ink, 0.48),
+        ),
+        (_, _, UiLocale::En) => ("Press Esc to close", ns_color_with_alpha(st.palette.ink, 0.48)),
+    };
+    let note_font = NSFont::systemFontOfSize_weight(11.0, unsafe { NSFontWeightRegular });
+    let nsz = measure_text(footer_note, &note_font, &footer_color);
+    draw_text_at(
+        footer_note,
+        14.0,
+        bounds.size.height - FOOTER_H + (FOOTER_H - nsz.height) * 0.5,
+        &note_font,
+        &footer_color,
+    );
+
+    // Top-right circular close button + single compact Fluent accent Copy button.
     let btns = chrome_buttons(bounds);
     let btn_font = NSFont::systemFontOfSize_weight(11.5, unsafe { NSFontWeightSemibold });
     let has_text = matches!(st.status, OcrPanelStatus::Ready { .. });
 
     for btn in btns {
         let rect = NSRect::new(NSPoint::new(btn.x, btn.y), NSSize::new(btn.w, btn.h));
-        let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 5.0, 5.0);
         let hovered = st.hovered == Some(btn.kind);
 
         match btn.kind {
             ChromeBtnKind::CloseTop => {
+                if hovered {
+                    let circle = NSBezierPath::bezierPathWithOvalInRect(rect);
+                    if st.dark_mode {
+                        NSColor::colorWithRed_green_blue_alpha(1.0, 1.0, 1.0, 0.12).setFill();
+                    } else {
+                        NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.08).setFill();
+                    }
+                    circle.fill();
+                }
                 let fg = if hovered {
-                    ns_color_with_alpha(st.palette.danger, 0.16).setFill();
-                    pill.fill();
-                    ns_color(st.palette.danger)
+                    ns_color(st.palette.ink)
                 } else {
-                    ns_color_with_alpha(st.palette.ink, 0.72)
+                    ns_color_with_alpha(st.palette.ink, 0.52)
                 };
                 let cx = btn.x + btn.w * 0.5;
                 let cy = btn.y + btn.h * 0.5;
                 fg.setStroke();
                 let xp = NSBezierPath::bezierPath();
-                xp.setLineWidth(1.6);
+                xp.setLineWidth(1.4);
                 xp.setLineCapStyle(NSLineCapStyle::Round);
-                xp.moveToPoint(NSPoint::new(cx - 4.0, cy - 4.0));
-                xp.lineToPoint(NSPoint::new(cx + 4.0, cy + 4.0));
-                xp.moveToPoint(NSPoint::new(cx + 4.0, cy - 4.0));
-                xp.lineToPoint(NSPoint::new(cx - 4.0, cy + 4.0));
+                xp.moveToPoint(NSPoint::new(cx - 3.6, cy - 3.6));
+                xp.lineToPoint(NSPoint::new(cx + 3.6, cy + 3.6));
+                xp.moveToPoint(NSPoint::new(cx + 3.6, cy - 3.6));
+                xp.lineToPoint(NSPoint::new(cx - 3.6, cy + 3.6));
                 xp.stroke();
             }
             ChromeBtnKind::CopyAll => {
-                let fill = if !has_text {
-                    ns_color_with_alpha(st.palette.surface_hover, 0.55)
+                let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 6.0, 6.0);
+                let (fill, fg) = if !has_text {
+                    (
+                        ns_color_with_alpha(st.palette.ink, 0.08),
+                        ns_color_with_alpha(st.palette.ink, 0.36),
+                    )
                 } else if hovered {
-                    ns_color(ColorRgba::rgba(0x05, 0x96, 0x69, 0xFF))
+                    (
+                        ns_color_with_alpha(st.palette.accent, 0.86),
+                        ns_color(st.palette.on_accent),
+                    )
                 } else {
-                    ns_color(ColorRgba::rgba(0x10, 0xB9, 0x81, 0xFF))
+                    (ns_color(st.palette.accent), ns_color(st.palette.on_accent))
                 };
                 fill.setFill();
                 pill.fill();
-                let fg = if has_text {
-                    NSColor::whiteColor()
-                } else {
-                    ns_color_with_alpha(st.palette.ink, 0.42)
-                };
+
                 let label = match st.locale {
                     UiLocale::ZhCn => {
                         if st.copied_flash {
-                            "\u{5df2}\u{590d}\u{5236} \u{2713}"
+                            "\u{5df2}\u{590d}\u{5236}"
                         } else {
-                            "\u{590d}\u{5236}\u{5168}\u{90e8}"
+                            "\u{590d}\u{5236}\u{5168}\u{6587}"
                         }
                     }
                     UiLocale::En => {
                         if st.copied_flash {
-                            "Copied \u{2713}"
+                            "Copied"
                         } else {
                             "Copy All"
                         }
@@ -668,32 +734,10 @@ fn draw_ocr_chrome(st: &OcrChromeState, bounds: NSRect) {
                     &fg,
                 );
             }
-            ChromeBtnKind::CloseBottom => {
-                if hovered {
-                    ns_color(st.palette.surface_hover).setFill();
-                    pill.fill();
-                } else {
-                    ns_color_with_alpha(st.palette.border, 0.55).setStroke();
-                    pill.setLineWidth(0.9);
-                    pill.stroke();
-                }
-                let label = match st.locale {
-                    UiLocale::ZhCn => "\u{5173}\u{95ed}",
-                    UiLocale::En => "Close",
-                };
-                let sz = measure_text(label, &btn_font, &ink);
-                draw_text_at(
-                    label,
-                    btn.x + (btn.w - sz.width) * 0.5,
-                    btn.y + (btn.h - sz.height) * 0.5,
-                    &btn_font,
-                    &ink,
-                );
-            }
         }
     }
 
-    // Outer card border.
+    // Specular 0.75pt hairline rim framing the floating glass card.
     let border_rect = NSRect::new(
         NSPoint::new(0.5, 0.5),
         NSSize::new(
@@ -701,19 +745,24 @@ fn draw_ocr_chrome(st: &OcrChromeState, bounds: NSRect) {
             (bounds.size.height - 1.0).max(1.0),
         ),
     );
-    let border =
-        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(border_rect, radius, radius);
-    ns_color(st.palette.border).setStroke();
-    border.setLineWidth(1.0);
+    let border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        border_rect,
+        CARD_RADIUS - 0.5,
+        CARD_RADIUS - 0.5,
+    );
+    if st.dark_mode {
+        NSColor::colorWithRed_green_blue_alpha(1.0, 1.0, 1.0, 0.15).setStroke();
+    } else {
+        NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.11).setStroke();
+    }
+    border.setLineWidth(0.75);
     border.stroke();
 }
 
-fn format_header_title(status: &OcrPanelStatus, locale: UiLocale, copied_flash: bool) -> String {
+fn format_meta_badge(status: &OcrPanelStatus, locale: UiLocale) -> String {
     match (status, locale) {
-        (OcrPanelStatus::Loading, UiLocale::ZhCn) => {
-            "OCR \u{6587}\u{5b57}\u{8bc6}\u{522b} \u{00B7} \u{8bc6}\u{522b}\u{4e2d}...".to_string()
-        }
-        (OcrPanelStatus::Loading, UiLocale::En) => "OCR \u{00B7} Recognizing...".to_string(),
+        (OcrPanelStatus::Loading, UiLocale::ZhCn) => "\u{8bc6}\u{522b}\u{4e2d}...".to_string(),
+        (OcrPanelStatus::Loading, UiLocale::En) => "Scanning...".to_string(),
         (
             OcrPanelStatus::Ready {
                 line_count,
@@ -723,19 +772,12 @@ fn format_header_title(status: &OcrPanelStatus, locale: UiLocale, copied_flash: 
             },
             UiLocale::ZhCn,
         ) => {
-            let suffix = if copied_flash {
-                "\u{5df2}\u{590d}\u{5236}"
-            } else {
-                "\u{5df2}\u{5b8c}\u{6210}"
-            };
             if *qr_count > 0 && *line_count == 0 {
-                format!("OCR \u{00B7} {qr_count}\u{4e2a}\u{4e8c}\u{7ef4}\u{7801} \u{00B7} {suffix} ({elapsed_ms}ms)")
+                format!("{qr_count} QR \u{00B7} {elapsed_ms}ms")
             } else if *qr_count > 0 {
-                format!(
-                    "OCR \u{00B7} {line_count}\u{884c}+{qr_count}QR \u{00B7} {suffix} ({elapsed_ms}ms)"
-                )
+                format!("{line_count}\u{884c} + {qr_count}QR \u{00B7} {elapsed_ms}ms")
             } else {
-                format!("OCR \u{00B7} {line_count}\u{884c} \u{00B7} {suffix} ({elapsed_ms}ms)")
+                format!("{line_count}\u{884c} \u{00B7} {elapsed_ms}ms")
             }
         }
         (
@@ -747,23 +789,16 @@ fn format_header_title(status: &OcrPanelStatus, locale: UiLocale, copied_flash: 
             },
             UiLocale::En,
         ) => {
-            let suffix = if copied_flash { "Copied" } else { "Done" };
             if *qr_count > 0 && *line_count == 0 {
-                format!("OCR \u{00B7} {qr_count} QR \u{00B7} {suffix} ({elapsed_ms}ms)")
+                format!("{qr_count} QR \u{00B7} {elapsed_ms}ms")
             } else {
-                format!("OCR \u{00B7} {line_count} lines \u{00B7} {suffix} ({elapsed_ms}ms)")
+                format!("{line_count} lines \u{00B7} {elapsed_ms}ms")
             }
         }
-        (OcrPanelStatus::Empty { elapsed_ms }, UiLocale::ZhCn) => {
-            format!("OCR \u{00B7} \u{672a}\u{8bc6}\u{522b}\u{5230}\u{6587}\u{5b57} ({elapsed_ms}ms)")
-        }
-        (OcrPanelStatus::Empty { elapsed_ms }, UiLocale::En) => {
-            format!("OCR \u{00B7} No text found ({elapsed_ms}ms)")
-        }
-        (OcrPanelStatus::Error(_), UiLocale::ZhCn) => {
-            "OCR \u{00B7} \u{8bc6}\u{522b}\u{5931}\u{8d25}".to_string()
-        }
-        (OcrPanelStatus::Error(_), UiLocale::En) => "OCR \u{00B7} Failed".to_string(),
+        (OcrPanelStatus::Empty { .. }, UiLocale::ZhCn) => "\u{65e0}\u{6587}\u{5b57}".to_string(),
+        (OcrPanelStatus::Empty { .. }, UiLocale::En) => "Empty".to_string(),
+        (OcrPanelStatus::Error(_), UiLocale::ZhCn) => "\u{5931}\u{8d25}".to_string(),
+        (OcrPanelStatus::Error(_), UiLocale::En) => "Error".to_string(),
     }
 }
 
@@ -792,7 +827,7 @@ fn draw_text_at(text: &str, x: f64, y: f64, font: &NSFont, color: &NSColor) {
     }
 }
 
-/// Offscreen 2x Retina rendering verification helper for `PinexOcrChromeView`.
+/// Offscreen 2x Retina rendering verification helper for `PinexOcrChromeView` (Dark + Light).
 #[doc(hidden)]
 pub fn verify_ocr_panel_offscreen(mtm: MainThreadMarker, dump_dir: Option<&std::path::Path>) {
     use std::ffi::c_void;
@@ -812,99 +847,101 @@ pub fn verify_ocr_panel_offscreen(mtm: MainThreadMarker, dump_dir: Option<&std::
         NSPoint::new(0.0, 0.0),
         NSSize::new(f64::from(w_pt), f64::from(h_pt)),
     );
-    let scroll_rect = NSRect::new(
-        NSPoint::new(BODY_PAD, HEADER_H + 6.0),
-        NSSize::new(
-            (frame.size.width - BODY_PAD * 2.0).max(80.0),
-            (frame.size.height - HEADER_H - FOOTER_H - 12.0).max(60.0),
-        ),
-    );
-    let cb: OcrPanelCallback = Arc::new(|_| {});
-    let palette = HudPalette::for_platform(UiPlatform::MacOs, UiTheme::Dark);
-    let text_view = PinexOcrTextView::new(
-        mtm,
-        NSRect::new(NSPoint::new(0.0, 0.0), scroll_rect.size),
-        cb.clone(),
-    );
-    text_view.setEditable(true);
-    text_view.setSelectable(true);
-    text_view.setDrawsBackground(false);
-    text_view.setTextContainerInset(NSSize::new(8.0, 8.0));
-    text_view.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
-        NSFontWeightMedium
-    })));
-    let ink = ns_color(palette.ink);
-    text_view.setTextColor(Some(&ink));
-    text_view.setString(&NSString::from_str(
-        "Pinex OCR \u{6587}\u{5b57}\u{8bc6}\u{522b}\u{7ed3}\u{679c}\nLine 2: Hello macOS Vision 2026\n[QR] https://github.com/Nexusyyan/pinex",
-    ));
 
-    let scroll_view = NSScrollView::initWithFrame(mtm.alloc(), scroll_rect);
-    scroll_view.setBorderType(NSBorderType::NoBorder);
-    scroll_view.setDrawsBackground(false);
-    scroll_view.setHasVerticalScroller(true);
-    scroll_view.setDocumentView(Some(&text_view));
+    for (theme, filename) in [
+        (UiTheme::Dark, "ocr_panel_dark.png"),
+        (UiTheme::Light, "ocr_panel_light.png"),
+    ] {
+        let scroll_rect = body_well_rect(frame);
+        let cb: OcrPanelCallback = Arc::new(|_| {});
+        let palette = HudPalette::for_platform(UiPlatform::MacOs, theme);
+        let text_view = PinexOcrTextView::new(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), scroll_rect.size),
+            cb.clone(),
+        );
+        configure_text_view(&text_view, palette);
+        text_view.setString(&NSString::from_str(
+            "Pinex \u{6587}\u{5b57}\u{8bc6}\u{522b}\u{793a}\u{4f8b}\u{6587}\u{672c}\nApple Vision \u{672c}\u{5730}\u{79bb}\u{7ebf}\u{8bc6}\u{522b}\u{ff0c}\u{96f6} WebView \u{5e38}\u{9a7b}\u{5185}\u{5b58}\u{3002}\nhttps://github.com/Nexusyyan/pinex",
+        ));
 
-    let chrome = PinexOcrChromeView::new(
-        mtm,
-        frame,
-        OcrChromeState {
-            status: OcrPanelStatus::Ready {
-                text: text_view.string().to_string(),
-                line_count: 2,
-                qr_count: 1,
-                elapsed_ms: 215,
-                copied: true,
+        let scroll_view = NSScrollView::initWithFrame(mtm.alloc(), scroll_rect);
+        scroll_view.setBorderType(NSBorderType::NoBorder);
+        scroll_view.setDrawsBackground(false);
+        scroll_view.setHasVerticalScroller(true);
+        scroll_view.setDocumentView(Some(&text_view));
+
+        let chrome = PinexOcrChromeView::new(
+            mtm,
+            frame,
+            OcrChromeState {
+                status: OcrPanelStatus::Ready {
+                    text: text_view.string().to_string(),
+                    line_count: 3,
+                    qr_count: 0,
+                    elapsed_ms: 192,
+                    copied: true,
+                },
+                palette,
+                dark_mode: theme == UiTheme::Dark,
+                locale: UiLocale::ZhCn,
+                hovered: None,
+                copied_flash: true,
+                callback: cb,
             },
-            palette,
-            locale: UiLocale::ZhCn,
-            hovered: None,
-            copied_flash: true,
-            callback: cb,
-        },
-        text_view,
-    );
-    chrome.addSubview(&scroll_view);
+            text_view,
+        );
+        chrome.addSubview(&scroll_view);
 
-    let scale = 2usize;
-    let px_w = (w_pt as usize) * scale;
-    let px_h = (h_pt as usize) * scale;
-    let bytes_per_row = px_w * 4;
-    let mut pixels = vec![0u8; px_h * bytes_per_row];
-    let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-        .or_else(CGColorSpace::new_device_rgb)
-        .expect("sRGB color space");
-    let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
-    let cg_ctx = unsafe {
-        CGBitmapContextCreate(
-            pixels.as_mut_ptr().cast::<c_void>(),
-            px_w,
-            px_h,
-            8,
-            bytes_per_row,
-            Some(&color_space),
-            bitmap_info,
-        )
-    }
-    .expect("bitmap context");
-    CGContext::scale_ctm(Some(&cg_ctx), scale as f64, scale as f64);
-    let ns_ctx = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg_ctx, false);
-    chrome.displayRectIgnoringOpacity_inContext(chrome.bounds(), &ns_ctx);
-    drop(ns_ctx);
-    drop(cg_ctx);
+        let scale = 2usize;
+        let px_w = (w_pt as usize) * scale;
+        let px_h = (h_pt as usize) * scale;
+        let bytes_per_row = px_w * 4;
+        let mut pixels = vec![0u8; px_h * bytes_per_row];
+        let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+            .or_else(CGColorSpace::new_device_rgb)
+            .expect("sRGB color space");
+        let bitmap_info =
+            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+        let cg_ctx = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast::<c_void>(),
+                px_w,
+                px_h,
+                8,
+                bytes_per_row,
+                Some(&color_space),
+                bitmap_info,
+            )
+        }
+        .expect("bitmap context");
+        CGContext::scale_ctm(Some(&cg_ctx), scale as f64, scale as f64);
+        let ns_ctx = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg_ctx, false);
+        chrome.displayRectIgnoringOpacity_inContext(chrome.bounds(), &ns_ctx);
+        drop(ns_ctx);
+        drop(cg_ctx);
 
-    let rendered =
-        RgbaBuffer::from_raw(px_w as u32, px_h as u32, pixels).expect("rendered OCR RGBA");
-    if let Some(dir) = dump_dir {
-        let _ = std::fs::create_dir_all(dir);
-        let png = rendered.encode_png().expect("encode OCR QA png");
-        std::fs::write(dir.join("ocr_panel_ready.png"), png).expect("write OCR QA png");
+        let rendered =
+            RgbaBuffer::from_raw(px_w as u32, px_h as u32, pixels).expect("rendered OCR RGBA");
+        if let Some(dir) = dump_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let png = rendered.encode_png().expect("encode OCR QA png");
+            std::fs::write(dir.join(filename), png).expect("write OCR QA png");
+        }
+        // Copy pill is at x=[278..356]pt -> [556..712]px, y=[228..254]pt -> [456..508]px.
+        let copy_px = rendered.get_pixel(572, 466).expect("copy button pixel");
+        if theme == UiTheme::Dark {
+            // macOS Dark accent (`#0A84FF`)
+            assert!(
+                copy_px[2] > 200 && copy_px[1] > 110,
+                "dark OCR Copy pill must render macOS accent blue, got {copy_px:?}"
+            );
+        } else {
+            // macOS Light accent (`#007AFF`)
+            assert!(
+                copy_px[2] > 200 && copy_px[0] < 40,
+                "light OCR Copy pill must render macOS accent blue, got {copy_px:?}"
+            );
+        }
     }
-    // Verify emerald primary Copy All button background is visibly painted in the footer.
-    // Copy button is at x=[230..318]pt -> [460..636]px, y=[252..280]pt -> [504..560]px.
-    let copy_btn_px = rendered.get_pixel(476, 514).expect("copy button pixel");
-    assert!(
-        copy_btn_px[1] > 140 && copy_btn_px[0] < 80,
-        "OCR panel Copy All primary pill must render emerald, got {copy_btn_px:?}"
-    );
 }

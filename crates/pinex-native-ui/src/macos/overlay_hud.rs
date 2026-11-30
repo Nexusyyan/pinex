@@ -160,86 +160,50 @@ pub(crate) fn draw_overlay_surface(state: &OverlayRuntimeState, view_bounds: NSR
             NSGraphicsContext::restoreGraphicsState_class();
         }
 
-        // Prominent high-contrast selection/snap border: dark outer halo + 2.5pt vivid accent
-        // stroke + crisp white inner edge so the frame stands out on light, dark, and colored UIs.
+        // Clean, crisp 2.0pt luminous accent border with a whisper-subtle outer shadow halo
+        // (clear on both light and dark surfaces without heavy double/triple-border clutter).
         if sw > 0.0 && sh > 0.0 {
-            NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.62).setStroke();
+            if *state.controller.phase() == CapturePhase::HoverSnap {
+                ns_color_with_alpha(state.palette.selection_border, 0.05).setFill();
+                NSBezierPath::fillRect(NSRect::new(NSPoint::new(sx, sy), NSSize::new(sw, sh)));
+            }
+
+            NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.34).setStroke();
             let outer = NSBezierPath::bezierPathWithRect(NSRect::new(
-                NSPoint::new(sx - 1.5, sy - 1.5),
-                NSSize::new(sw + 3.0, sh + 3.0),
+                NSPoint::new(sx - 1.0, sy - 1.0),
+                NSSize::new(sw + 2.0, sh + 2.0),
             ));
-            outer.setLineWidth(2.0);
+            outer.setLineWidth(1.0);
             outer.stroke();
 
             ns_color(state.palette.selection_border).setStroke();
             let border = NSBezierPath::bezierPathWithRect(NSRect::new(
-                NSPoint::new(sx, sy),
-                NSSize::new(sw.max(1.0), sh.max(1.0)),
+                NSPoint::new(sx + 0.5, sy + 0.5),
+                NSSize::new((sw - 1.0).max(1.0), (sh - 1.0).max(1.0)),
             ));
-            border.setLineWidth(2.5);
+            border.setLineWidth(2.0);
             border.stroke();
-
-            if sw >= 8.0 && sh >= 8.0 {
-                NSColor::colorWithRed_green_blue_alpha(1.0, 1.0, 1.0, 0.65).setStroke();
-                let inner = NSBezierPath::bezierPathWithRect(NSRect::new(
-                    NSPoint::new(sx + 1.5, sy + 1.5),
-                    NSSize::new((sw - 3.0).max(1.0), (sh - 3.0).max(1.0)),
-                ));
-                inner.setLineWidth(0.9);
-                inner.stroke();
-            }
-
-            // Crisp corner L-brackets during HoverSnap so snapped window/element bounds pop out.
-            if *state.controller.phase() == CapturePhase::HoverSnap && sw >= 24.0 && sh >= 24.0 {
-                let corner = 14.0_f64.min(sw * 0.25).min(sh * 0.25);
-                let draw_brackets = |width: f64| {
-                    let bp = NSBezierPath::bezierPath();
-                    bp.setLineWidth(width);
-                    bp.setLineCapStyle(NSLineCapStyle::Round);
-                    bp.setLineJoinStyle(NSLineJoinStyle::Round);
-                    // Top-left
-                    bp.moveToPoint(NSPoint::new(sx, sy + corner));
-                    bp.lineToPoint(NSPoint::new(sx, sy));
-                    bp.lineToPoint(NSPoint::new(sx + corner, sy));
-                    // Top-right
-                    bp.moveToPoint(NSPoint::new(sx + sw - corner, sy));
-                    bp.lineToPoint(NSPoint::new(sx + sw, sy));
-                    bp.lineToPoint(NSPoint::new(sx + sw, sy + corner));
-                    // Bottom-left
-                    bp.moveToPoint(NSPoint::new(sx, sy + sh - corner));
-                    bp.lineToPoint(NSPoint::new(sx, sy + sh));
-                    bp.lineToPoint(NSPoint::new(sx + corner, sy + sh));
-                    // Bottom-right
-                    bp.moveToPoint(NSPoint::new(sx + sw - corner, sy + sh));
-                    bp.lineToPoint(NSPoint::new(sx + sw, sy + sh));
-                    bp.lineToPoint(NSPoint::new(sx + sw, sy + sh - corner));
-                    bp.stroke();
-                };
-                NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.55).setStroke();
-                draw_brackets(4.8);
-                NSColor::whiteColor().setStroke();
-                draw_brackets(2.6);
-            }
 
             // Dimension badge (W x H in true captured pixels).
             draw_dimension_badge(state, sel, sx, sy, view_bounds);
         }
 
-        // 8 crisp circular resize handles in Annotating phase.
+        // 8 refined circular resize handles in Annotating phase.
         if *state.controller.phase() == CapturePhase::Annotating && sw >= 16.0 && sh >= 16.0 {
             for (_, center) in resize_handle_centers(sel) {
-                let hx = f64::from(center.x - vb.x) - 4.75;
-                let hy = f64::from(center.y - vb.y) - 4.75;
-                let shadow_rect = NSRect::new(NSPoint::new(hx - 1.0, hy - 1.0), NSSize::new(11.5, 11.5));
-                NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.35).setFill();
+                let hx = f64::from(center.x - vb.x) - 3.75;
+                let hy = f64::from(center.y - vb.y) - 3.75;
+                let shadow_rect =
+                    NSRect::new(NSPoint::new(hx - 0.75, hy - 0.75), NSSize::new(9.0, 9.0));
+                NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.22).setFill();
                 NSBezierPath::bezierPathWithOvalInRect(shadow_rect).fill();
 
-                let handle_rect = NSRect::new(NSPoint::new(hx, hy), NSSize::new(9.5, 9.5));
+                let handle_rect = NSRect::new(NSPoint::new(hx, hy), NSSize::new(7.5, 7.5));
                 let dot = NSBezierPath::bezierPathWithOvalInRect(handle_rect);
                 NSColor::whiteColor().setFill();
                 dot.fill();
                 ns_color(state.palette.selection_border).setStroke();
-                dot.setLineWidth(2.0);
+                dot.setLineWidth(1.5);
                 dot.stroke();
             }
         }
