@@ -2955,7 +2955,7 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "pinex"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "objc2",
  "pinex-canvas",
@@ -2980,7 +2980,7 @@ dependencies = [
 
 [[package]]
 name = "pinex-canvas"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cosmic-text",
  "pinex-core",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "pinex-capture"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "block2",
  "libc",
@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "pinex-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "image",
  "libc",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "pinex-native-ui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -3048,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "pinex-ocr"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "image",
  "objc2",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "pinex-record"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "block2",
  "dispatch2",
@@ -3087,7 +3087,7 @@ dependencies = [
 
 [[package]]
 name = "pinex-scroll"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "image",
  "objc2-core-graphics",

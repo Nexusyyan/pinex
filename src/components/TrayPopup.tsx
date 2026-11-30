@@ -443,7 +443,7 @@ export function TrayPopup() {
                 {t("tray.updateBadge", { version: status.available_update_version })}
               </span>
             ) : (
-              <span className="tray-nav-right">v{status?.platform.app_version ?? "0.1.1"}</span>
+              <span className="tray-nav-right">v{status?.platform.app_version ?? "0.1.2"}</span>
             )}
           </button>
         </div>
