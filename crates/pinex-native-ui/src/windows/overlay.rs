@@ -20,25 +20,31 @@ use pinex_capture::{CaptureSession, SnapCandidate, VisualSnapIndex};
 use pinex_core::geometry::{PointI32, RectI32, ResizeHandle};
 use pinex_core::image_buf::RgbaBuffer;
 use tracing::debug;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, EndPaint, FF_SWISS, FW_MEDIUM, HDC, HGDIOBJ,
+    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SetBkColor, SetTextColor,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
     VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, GetWindowTextW, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
-    WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CS_DBLCLKS, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
+    GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos, GetParent, GetWindowLongPtrW, GetWindowTextW,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFONT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -54,10 +60,13 @@ use crate::windows::overlay_hud::{
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("PinexToolsOverlayHwnd");
 const SNAP_ANIM_TIMER_ID: usize = 0x501E;
+const WM_APP_COMMIT_TEXT: u32 = WM_APP + 1;
+const WM_APP_CANCEL_TEXT: u32 = WM_APP + 2;
 static OVERLAY_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
 pub(crate) struct UiaQueryReq {
     pub generation: u64,
+    pub window_handle: u64,
     pub owner_pid: i32,
     pub pt: PointI32,
     pub bounds: RectI32,
@@ -96,6 +105,8 @@ impl AsyncUiaWorker {
         let _ = thread::Builder::new()
             .name("pinex-uia-snap".to_string())
             .spawn(move || {
+                // Initialize COM MTA + IUIAutomation once for the lifetime of this overlay session.
+                let uia_session = pinex_capture::windows::UiaSnapSession::new();
                 let (lock, cvar) = &*worker_shared;
                 loop {
                     let req = {
@@ -116,11 +127,17 @@ impl AsyncUiaWorker {
                     let Some(req) = req else {
                         continue;
                     };
-                    let rects = pinex_capture::windows::hit_test_uia_hierarchy(
-                        req.owner_pid,
-                        req.pt,
-                        req.bounds,
-                    );
+                    let rects = uia_session
+                        .as_ref()
+                        .map(|sess| {
+                            sess.hit_test_window_hierarchy(
+                                req.window_handle,
+                                req.owner_pid,
+                                req.pt,
+                                req.bounds,
+                            )
+                        })
+                        .unwrap_or_default();
                     let elements = rects
                         .into_iter()
                         .map(|(bounds, title)| SnapCandidate {
@@ -130,6 +147,7 @@ impl AsyncUiaWorker {
                             z_order: req.z_order,
                             is_element: true,
                             owner_pid: req.owner_pid,
+                            window_handle: 0,
                         })
                         .collect();
                     if let Ok(mut guard) = lock.lock() {
@@ -243,6 +261,8 @@ impl OverlayHwnd {
             scratch_bgra: Vec::new(),
             palette: HudPalette::for_platform(UiPlatform::Windows, theme),
             edit_hwnd: None,
+            edit_font: None,
+            edit_bg_brush: None,
             callback,
             hovered_action: None,
             hovered_style_index: None,
@@ -516,6 +536,30 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_COMMIT_TEXT => {
+            handle_overlay_outcome(hwnd, state, ControllerOutcome::CommitTextInput);
+            LRESULT(0)
+        }
+        WM_APP_CANCEL_TEXT => {
+            handle_overlay_outcome(hwnd, state, ControllerOutcome::CancelTextInput);
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            if let Some(brush) = state.edit_bg_brush {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let col = state.controller.tool_style().color;
+                let fg = COLORREF(
+                    u32::from(col.r) | (u32::from(col.g) << 8) | (u32::from(col.b) << 16),
+                );
+                let bg = COLORREF(0x001C_1614); // BGR for #14161C
+                unsafe {
+                    let _ = SetTextColor(hdc, fg);
+                    let _ = SetBkColor(hdc, bg);
+                }
+                return LRESULT(brush.0 as isize);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_DESTROY => {
             release_overlay_resources(hwnd, state);
             LRESULT(0)
@@ -667,16 +711,30 @@ fn stop_anim_timer(hwnd: HWND, state: &mut OverlayWindowState) {
     state.timer_active = false;
 }
 
-fn release_overlay_resources(hwnd: HWND, state: &mut OverlayWindowState) {
-    stop_anim_timer(hwnd, state);
-    if let Some(worker) = state.uia_worker.take() {
-        worker.shutdown();
-    }
+fn destroy_inline_edit_resources(state: &mut OverlayWindowState) {
     if let Some(edit) = state.edit_hwnd.take() {
         unsafe {
             let _ = DestroyWindow(edit);
         }
     }
+    if let Some(font) = state.edit_font.take() {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+    }
+    if let Some(brush) = state.edit_bg_brush.take() {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    }
+}
+
+fn release_overlay_resources(hwnd: HWND, state: &mut OverlayWindowState) {
+    stop_anim_timer(hwnd, state);
+    if let Some(worker) = state.uia_worker.take() {
+        worker.shutdown();
+    }
+    destroy_inline_edit_resources(state);
     state.session = None;
     state.visual_snap = None;
     state.last_uia_elements.clear();
@@ -705,7 +763,7 @@ fn handle_overlay_outcome(
             open_inline_edit_control(hwnd, state, anchor);
         }
         ControllerOutcome::CommitTextInput => {
-            if let Some(edit) = state.edit_hwnd.take() {
+            if let Some(edit) = state.edit_hwnd {
                 let mut buf = [0_u16; 1024];
                 let len = unsafe { GetWindowTextW(edit, &mut buf) };
                 let text = if len > 0 {
@@ -713,8 +771,8 @@ fn handle_overlay_outcome(
                 } else {
                     String::new()
                 };
+                destroy_inline_edit_resources(state);
                 unsafe {
-                    let _ = DestroyWindow(edit);
                     let _ = SetFocus(Some(hwnd));
                 }
                 state.controller.commit_text_edit(text);
@@ -724,11 +782,9 @@ fn handle_overlay_outcome(
             }
         }
         ControllerOutcome::CancelTextInput => {
-            if let Some(edit) = state.edit_hwnd.take() {
-                unsafe {
-                    let _ = DestroyWindow(edit);
-                    let _ = SetFocus(Some(hwnd));
-                }
+            destroy_inline_edit_resources(state);
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
             }
             state.controller.cancel_text_edit();
             unsafe {
@@ -766,29 +822,83 @@ fn handle_overlay_outcome(
     }
 }
 
+unsafe extern "system" fn inline_edit_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig_raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    let orig: WNDPROC = if orig_raw != 0 {
+        Some(unsafe {
+            std::mem::transmute::<
+                isize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(orig_raw)
+        })
+    } else {
+        None
+    };
+
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_RETURN.0 {
+                if let Ok(parent) = unsafe { GetParent(hwnd) } {
+                    unsafe {
+                        let _ = PostMessageW(Some(parent), WM_APP_COMMIT_TEXT, WPARAM(0), LPARAM(0));
+                    }
+                }
+                return LRESULT(0);
+            }
+            if vk == VK_ESCAPE.0 {
+                if let Ok(parent) = unsafe { GetParent(hwnd) } {
+                    unsafe {
+                        let _ = PostMessageW(Some(parent), WM_APP_CANCEL_TEXT, WPARAM(0), LPARAM(0));
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            let ch = wparam.0 as u32;
+            // Suppress single-line EDIT beep on Enter/Escape.
+            if ch == 13 || ch == 27 {
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+
+    unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+}
+
 fn open_inline_edit_control(
     parent: HWND,
     state: &mut OverlayWindowState,
     anchor: PointI32,
 ) {
-    if let Some(prev) = state.edit_hwnd.take() {
-        unsafe {
-            let _ = DestroyWindow(prev);
-        }
-    }
+    destroy_inline_edit_resources(state);
     let bounds = state.controller.virtual_bounds();
-    let x = anchor.x - bounds.x;
-    let y = anchor.y - bounds.y;
+    let dpi_scale = pinex_capture::windows::dpi_scale_for_point(anchor);
+    let font_px = ((f64::from(state.controller.tool_style().font_size).clamp(12.0, 48.0))
+        * dpi_scale)
+        .round() as i32;
+    let edit_w = (260.0 * dpi_scale).round() as i32;
+    let edit_h =
+        (font_px + (12.0 * dpi_scale).round() as i32).max((30.0 * dpi_scale).round() as i32);
+    let x = (anchor.x - bounds.x).clamp(0, (bounds.width - edit_w).max(0));
+    let y = (anchor.y - bounds.y).clamp(0, (bounds.height - edit_h).max(0));
     let Ok(edit) = (unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
             w!(""),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | (ES_AUTOHSCROLL as u32)),
             x,
             y,
-            240,
-            28,
+            edit_w,
+            edit_h,
             Some(parent),
             None,
             None,
@@ -797,7 +907,34 @@ fn open_inline_edit_control(
     }) else {
         return;
     };
+    let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+    let font = unsafe {
+        CreateFontW(
+            -font_px,
+            0,
+            0,
+            0,
+            FW_MEDIUM.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            PCWSTR(face.as_ptr()),
+        )
+    };
+    let bg_brush = unsafe { CreateSolidBrush(COLORREF(0x001C_1614)) };
     unsafe {
+        let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        let orig_proc = SetWindowLongPtrW(
+            edit,
+            GWLP_WNDPROC,
+            inline_edit_wnd_proc as *const () as usize as isize,
+        );
+        SetWindowLongPtrW(edit, GWLP_USERDATA, orig_proc);
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             edit,
@@ -805,10 +942,20 @@ fn open_inline_edit_control(
             std::ptr::from_ref(&corner).cast::<c_void>(),
             size_of::<i32>() as u32,
         );
-        let _ = SetWindowPos(edit, None, x, y, 240, 28, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            edit,
+            None,
+            x,
+            y,
+            edit_w,
+            edit_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         let _ = SetFocus(Some(edit));
     }
     state.edit_hwnd = Some(edit);
+    state.edit_font = Some(font);
+    state.edit_bg_brush = Some(bg_brush);
 }
 
 fn prepare_committed_event(
@@ -894,10 +1041,10 @@ fn refresh_visual_and_queue_uia(
         return (false, None);
     }
 
-    let Some((owner_pid, surface_bounds, app_name, z_order)) = state
+    let Some((window_handle, owner_pid, surface_bounds, app_name, z_order)) = state
         .controller
         .topmost_surface_at(pt)
-        .map(|w| (w.owner_pid, w.bounds, w.app_name.clone(), w.z_order))
+        .map(|w| (w.window_handle, w.owner_pid, w.bounds, w.app_name.clone(), w.z_order))
     else {
         state.last_uia_elements.clear();
         state.last_uia_owner_pid = 0;
@@ -910,10 +1057,11 @@ fn refresh_visual_and_queue_uia(
     }
 
     let updated = fuse_and_apply_dynamic_elements(state, pt);
-    let req = if owner_pid > 0 {
+    let req = if owner_pid > 0 && window_handle != 0 {
         state.submitted_uia_gen = state.submitted_uia_gen.wrapping_add(1);
         Some(UiaQueryReq {
             generation: state.submitted_uia_gen,
+            window_handle,
             owner_pid,
             pt,
             bounds: surface_bounds,

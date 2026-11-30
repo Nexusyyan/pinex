@@ -7,16 +7,21 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC,
+    HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFSinkWriter, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Video, MFShutdown, MFStartup,
-    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    IMFAttributes, IMFSinkWriter, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Video, MFShutdown,
+    MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
@@ -32,6 +37,9 @@ pub fn record_windows(
     config: &RecordConfig,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<RingMetrics, RecordError> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let region = resolve_windows_region(config.region);
     // H.264 requires even dimensions.
     let width = (region.width & !1).max(2);
@@ -52,12 +60,13 @@ pub fn record_windows(
     let capture_thread = thread::Builder::new()
         .name("pinex-win-capture".to_string())
         .spawn(move || -> Result<(), RecordError> {
+            let mut capturer = GdiFrameCapturer::new(capture_region)?;
             let interval = Duration::from_nanos(1_000_000_000 / (fps as u64));
             let started = Instant::now();
 
             while !capture_stop.load(Ordering::Relaxed) && started.elapsed() < max_duration {
                 let tick = Instant::now();
-                if let Ok(rgba) = capture_region_rgba_gdi(capture_region) {
+                if let Ok(rgba) = capturer.capture_rgba() {
                     let frame = RecordedFrame {
                         width: capture_region.width,
                         height: capture_region.height,
@@ -103,74 +112,122 @@ fn resolve_windows_region(region: Option<RecordRegion>) -> RecordRegion {
     }
 }
 
-fn capture_region_rgba_gdi(region: RecordRegion) -> Result<Vec<u8>, RecordError> {
-    unsafe {
-        let screen_dc = GetDC(Some(HWND::default()));
-        if screen_dc.is_invalid() {
-            return Err(RecordError::Capture("GetDC failed".to_string()));
-        }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        let bitmap = CreateCompatibleBitmap(screen_dc, region.width as i32, region.height as i32);
-        let old = SelectObject(mem_dc, bitmap.into());
+/// Persistent RAII GDI capturer reusing one DC and HBITMAP across the entire recording session
+/// to eliminate 30-60x/sec GDI kernel object allocation churn while capturing layered windows.
+struct GdiFrameCapturer {
+    region: RecordRegion,
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    prev_obj: HGDIOBJ,
+    bmi: BITMAPINFO,
+}
 
-        let blit_ok = BitBlt(
-            mem_dc,
-            0,
-            0,
-            region.width as i32,
-            region.height as i32,
-            Some(screen_dc),
-            region.x,
-            region.y,
-            SRCCOPY,
-        )
-        .is_ok();
-
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: region.width as i32,
-                biHeight: -(region.height as i32), // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+impl GdiFrameCapturer {
+    fn new(region: RecordRegion) -> Result<Self, RecordError> {
+        unsafe {
+            let screen_dc = GetDC(Some(HWND::default()));
+            if screen_dc.is_invalid() {
+                return Err(RecordError::Capture("GetDC failed".to_string()));
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(Some(HWND::default()), screen_dc);
+                return Err(RecordError::Capture("CreateCompatibleDC failed".to_string()));
+            }
+            let bitmap =
+                CreateCompatibleBitmap(screen_dc, region.width as i32, region.height as i32);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(Some(HWND::default()), screen_dc);
+                return Err(RecordError::Capture(
+                    "CreateCompatibleBitmap failed".to_string(),
+                ));
+            }
+            let prev_obj = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: region.width as i32,
+                    biHeight: -(region.height as i32), // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut buf = vec![0u8; (region.width as usize) * (region.height as usize) * 4];
-        let lines = if blit_ok {
-            GetDIBits(
+            };
+            Ok(Self {
+                region,
+                screen_dc,
                 mem_dc,
                 bitmap,
+                prev_obj,
+                bmi,
+            })
+        }
+    }
+
+    fn capture_rgba(&mut self) -> Result<Vec<u8>, RecordError> {
+        unsafe {
+            let blit_ok = BitBlt(
+                self.mem_dc,
                 0,
-                region.height,
-                Some(buf.as_mut_ptr().cast()),
-                &mut bmi,
-                DIB_RGB_COLORS,
+                0,
+                self.region.width as i32,
+                self.region.height as i32,
+                Some(self.screen_dc),
+                self.region.x,
+                self.region.y,
+                SRCCOPY | CAPTUREBLT,
             )
-        } else {
-            0
-        };
+            .is_ok();
+            if !blit_ok {
+                return Err(RecordError::Capture("GDI BitBlt failed".to_string()));
+            }
 
-        SelectObject(mem_dc, old);
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(Some(HWND::default()), screen_dc);
+            let mut buf = vec![0u8; (self.region.width as usize) * (self.region.height as usize) * 4];
+            let lines = GetDIBits(
+                self.mem_dc,
+                self.bitmap,
+                0,
+                self.region.height,
+                Some(buf.as_mut_ptr().cast()),
+                &mut self.bmi,
+                DIB_RGB_COLORS,
+            );
+            if lines == 0 {
+                return Err(RecordError::Capture(
+                    "GDI GetDIBits failed to capture frame".to_string(),
+                ));
+            }
 
-        if lines == 0 {
-            return Err(RecordError::Capture(
-                "GDI BitBlt/GetDIBits failed to capture frame".to_string(),
-            ));
+            // Convert BGRA to RGBA with opaque alpha.
+            for px in buf.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            Ok(buf)
         }
+    }
+}
 
-        // Convert BGRA to RGBA with opaque alpha.
-        for px in buf.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            px[3] = 255;
+impl Drop for GdiFrameCapturer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.prev_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.prev_obj);
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+            if !self.screen_dc.is_invalid() {
+                let _ = ReleaseDC(Some(HWND::default()), self.screen_dc);
+            }
         }
-        Ok(buf)
     }
 }
 
@@ -224,9 +281,19 @@ fn encode_mp4_media_foundation(
 
         let result = (|| -> Result<(), RecordError> {
             let url = HSTRING::from(output_path.as_os_str());
-            let writer: IMFSinkWriter = MFCreateSinkWriterFromURL(&url, None, None).map_err(|err| {
-                RecordError::Mp4Encode(format!("MFCreateSinkWriterFromURL failed: {err}"))
-            })?;
+            let mut attrs: Option<IMFAttributes> = None;
+            let _ = MFCreateAttributes(&mut attrs, 1);
+            if let Some(a) = attrs.as_ref() {
+                let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            }
+            let writer: IMFSinkWriter =
+                MFCreateSinkWriterFromURL(&url, None, attrs.as_ref()).map_err(|err| {
+                    RecordError::Mp4Encode(format!("MFCreateSinkWriterFromURL failed: {err}"))
+                })?;
+
+            // Scale H.264 bitrate cleanly with area and framerate (2..16 Mbps).
+            let bitrate = ((u64::from(width) * u64::from(height) * u64::from(fps)) / 8)
+                .clamp(2_000_000, 16_000_000) as u32;
 
             let out_type = MFCreateMediaType()
                 .map_err(|err| RecordError::Mp4Encode(format!("MFCreateMediaType out: {err}")))?;
@@ -237,7 +304,7 @@ fn encode_mp4_media_foundation(
                 .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
                 .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
             out_type
-                .SetUINT32(&MF_MT_AVG_BITRATE, 4_000_000)
+                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
                 .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
             out_type
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
@@ -247,6 +314,9 @@ fn encode_mp4_media_foundation(
                 .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
             out_type
                 .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+            out_type
+                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
 
             let stream_index = writer
@@ -269,6 +339,9 @@ fn encode_mp4_media_foundation(
                 .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
             in_type
                 .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+            in_type
+                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
 
             writer
@@ -346,9 +419,11 @@ fn encode_mp4_media_foundation(
                 }
             }
 
-            writer
-                .Finalize()
-                .map_err(|err| RecordError::Mp4Encode(format!("Finalize failed: {err}")))?;
+            if sample_index > 0 {
+                writer
+                    .Finalize()
+                    .map_err(|err| RecordError::Mp4Encode(format!("Finalize failed: {err}")))?;
+            }
             Ok(())
         })();
 

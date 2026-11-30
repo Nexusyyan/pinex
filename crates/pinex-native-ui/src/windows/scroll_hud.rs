@@ -14,7 +14,7 @@ use std::mem::size_of;
 use std::sync::Once;
 
 use pinex_canvas::doc::ColorRgba;
-use pinex_core::geometry::RectI32;
+use pinex_core::geometry::{PointI32, RectI32};
 use pinex_core::image_buf::RgbaBuffer;
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
@@ -59,6 +59,14 @@ const SCREEN_MARGIN: i32 = 10;
 const COLORKEY_MAGENTA: u32 = 0x00FF_00FF;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+fn scale_i32(logical: i32, dpi_scale: f32) -> i32 {
+    ((logical as f32) * dpi_scale).round().max(1.0) as i32
+}
+
+fn scale_f32(logical: f32, dpi_scale: f32) -> f32 {
+    logical * dpi_scale
+}
+
 const FRAME_CLASS: PCWSTR = w!("PinexScrollBorderClass");
 const CONTROL_CLASS: PCWSTR = w!("PinexScrollControlClass");
 const PREVIEW_CLASS: PCWSTR = w!("PinexScrollPreviewClass");
@@ -85,6 +93,7 @@ struct ControlHwndState {
     snapshot: ScrollHudSnapshot,
     palette: HudPalette,
     locale: UiLocale,
+    dpi_scale: f32,
     hovered: Option<ScrollHudAction>,
     tracking_leave: bool,
     callback: ScrollHudCallback,
@@ -96,6 +105,7 @@ struct PreviewHwndState {
     stitched_height: u32,
     frames_stitched: u32,
     locale: UiLocale,
+    dpi_scale: f32,
     preview_rgba: Option<RgbaBuffer>,
     scratch_bgra: Vec<u8>,
 }
@@ -123,13 +133,19 @@ impl ScrollHudHwnd {
             .map_err(|err| format!("GetModuleHandleW failed: {err}"))?;
         let palette = HudPalette::for_platform(UiPlatform::Windows, theme);
         let safe_bounds = resolve_work_area_for_rect(region, screen_bounds);
+        let region_center = PointI32::new(
+            region.x + region.width / 2,
+            region.y + region.height / 2,
+        );
+        let dpi_scale = pinex_capture::windows::dpi_scale_for_point(region_center) as f32;
+        let outset = scale_i32(FRAME_OUTSET, dpi_scale);
 
-        // 1. Click-through emerald border framed 6px outside the scroll capture region.
+        // 1. Click-through emerald border framed outside the scroll capture region.
         let border_rect = RectI32::new(
-            region.x - FRAME_OUTSET,
-            region.y - FRAME_OUTSET,
-            (region.width + FRAME_OUTSET * 2).max(16),
-            (region.height + FRAME_OUTSET * 2).max(16),
+            region.x - outset,
+            region.y - outset,
+            (region.width + outset * 2).max(16),
+            (region.height + outset * 2).max(16),
         );
         let frame_hwnd = unsafe {
             CreateWindowExW(
@@ -164,7 +180,7 @@ impl ScrollHudHwnd {
         }
 
         // 2. Non-activating Fluent control pill anchored inside monitor work area (above Taskbar).
-        let ctrl_rect = compute_control_rect(region, safe_bounds);
+        let ctrl_rect = compute_control_rect(region, safe_bounds, dpi_scale);
         let control_hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -191,6 +207,7 @@ impl ScrollHudHwnd {
             snapshot: initial.clone(),
             palette,
             locale,
+            dpi_scale,
             hovered: None,
             tracking_leave: false,
             callback,
@@ -204,7 +221,7 @@ impl ScrollHudHwnd {
         }
 
         // 3. Click-through live side preview strip beside the scroll region (above Taskbar).
-        let prev_rect = compute_preview_rect(region, safe_bounds, ctrl_rect);
+        let prev_rect = compute_preview_rect(region, safe_bounds, ctrl_rect, dpi_scale);
         let preview_hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
@@ -233,6 +250,7 @@ impl ScrollHudHwnd {
             stitched_height: initial.stitched_height,
             frames_stitched: initial.frames_stitched,
             locale,
+            dpi_scale,
             preview_rgba: None,
             scratch_bgra: Vec::new(),
         });
@@ -380,60 +398,76 @@ fn resolve_work_area_for_rect(region: RectI32, fallback: RectI32) -> RectI32 {
         .unwrap_or(fallback)
 }
 
-fn compute_control_rect(region: RectI32, screen: RectI32) -> RectI32 {
-    let min_x = screen.x + SCREEN_MARGIN;
-    let max_x = (screen.right() - SCREEN_MARGIN - CONTROL_W).max(min_x);
-    let x = (region.x + (region.width - CONTROL_W) / 2).clamp(min_x, max_x);
+fn compute_control_rect(region: RectI32, screen: RectI32, dpi_scale: f32) -> RectI32 {
+    let margin = scale_i32(SCREEN_MARGIN, dpi_scale);
+    let ctrl_w = scale_i32(CONTROL_W, dpi_scale).min((screen.width - margin * 2).max(280));
+    let ctrl_h = scale_i32(CONTROL_H, dpi_scale);
+    let gap = scale_i32(12, dpi_scale);
+    let min_x = screen.x + margin;
+    let max_x = (screen.right() - margin - ctrl_w).max(min_x);
+    let x = (region.x + (region.width - ctrl_w) / 2).clamp(min_x, max_x);
 
-    let below_y = region.bottom() + 12;
-    let above_y = region.y - 12 - CONTROL_H;
-    let y = if below_y + CONTROL_H <= screen.bottom() - SCREEN_MARGIN {
+    let below_y = region.bottom() + gap;
+    let above_y = region.y - gap - ctrl_h;
+    let y = if below_y + ctrl_h <= screen.bottom() - margin {
         below_y
-    } else if above_y >= screen.y + SCREEN_MARGIN {
+    } else if above_y >= screen.y + margin {
         above_y
     } else {
-        (screen.bottom() - SCREEN_MARGIN - CONTROL_H).max(screen.y + SCREEN_MARGIN)
+        (screen.bottom() - margin - ctrl_h).max(screen.y + margin)
     };
-    RectI32::new(x, y, CONTROL_W, CONTROL_H)
+    RectI32::new(x, y, ctrl_w, ctrl_h)
 }
 
-fn compute_preview_rect(region: RectI32, screen: RectI32, ctrl_rect: RectI32) -> RectI32 {
-    let max_h = (screen.height - SCREEN_MARGIN * 2).max(160);
-    let mut h = region.height.clamp(200, 540).min(max_h);
-    let right_x = region.right() + 12;
-    let left_x = region.x - 12 - PREVIEW_W;
-    let x = if right_x + PREVIEW_W <= screen.right() - SCREEN_MARGIN {
+fn compute_preview_rect(
+    region: RectI32,
+    screen: RectI32,
+    ctrl_rect: RectI32,
+    dpi_scale: f32,
+) -> RectI32 {
+    let margin = scale_i32(SCREEN_MARGIN, dpi_scale);
+    let prev_w = scale_i32(PREVIEW_W, dpi_scale);
+    let gap = scale_i32(12, dpi_scale);
+    let pad = scale_i32(8, dpi_scale);
+    let max_h = (screen.height - margin * 2).max(scale_i32(160, dpi_scale));
+    let mut h = region
+        .height
+        .clamp(scale_i32(200, dpi_scale), scale_i32(540, dpi_scale))
+        .min(max_h);
+    let right_x = region.right() + gap;
+    let left_x = region.x - gap - prev_w;
+    let x = if right_x + prev_w <= screen.right() - margin {
         right_x
-    } else if left_x >= screen.x + SCREEN_MARGIN {
+    } else if left_x >= screen.x + margin {
         left_x
     } else {
-        (screen.right() - SCREEN_MARGIN - PREVIEW_W).max(screen.x + SCREEN_MARGIN)
+        (screen.right() - margin - prev_w).max(screen.x + margin)
     };
-    let max_y = (screen.bottom() - SCREEN_MARGIN - h).max(screen.y + SCREEN_MARGIN);
-    let mut y = region.y.clamp(screen.y + SCREEN_MARGIN, max_y);
-    let horiz_overlap = x < ctrl_rect.right() + 8 && x + PREVIEW_W > ctrl_rect.x - 8;
-    let vert_overlap = y < ctrl_rect.bottom() + 8 && y + h > ctrl_rect.y - 8;
+    let max_y = (screen.bottom() - margin - h).max(screen.y + margin);
+    let mut y = region.y.clamp(screen.y + margin, max_y);
+    let horiz_overlap = x < ctrl_rect.right() + pad && x + prev_w > ctrl_rect.x - pad;
+    let vert_overlap = y < ctrl_rect.bottom() + pad && y + h > ctrl_rect.y - pad;
     if horiz_overlap && vert_overlap {
-        let above_space = ctrl_rect.y - 8 - (screen.y + SCREEN_MARGIN);
-        if above_space >= 150 {
+        let above_space = ctrl_rect.y - pad - (screen.y + margin);
+        if above_space >= scale_i32(150, dpi_scale) {
             h = h.min(above_space);
-            y = (ctrl_rect.y - 8 - h).max(screen.y + SCREEN_MARGIN);
+            y = (ctrl_rect.y - pad - h).max(screen.y + margin);
         }
     }
-    RectI32::new(x, y, PREVIEW_W, h)
+    RectI32::new(x, y, prev_w, h)
 }
 
-fn control_buttons(total_w: f32) -> [HudBtn; 5] {
-    let h = 28.0_f32;
-    let y = (CONTROL_H as f32 - h) * 0.5;
-    let gap = 5.0_f32;
-    let pad_r = 8.0_f32;
+fn control_buttons(total_w: f32, total_h: f32, dpi_scale: f32) -> [HudBtn; 5] {
+    let h = scale_f32(28.0, dpi_scale);
+    let y = (total_h - h) * 0.5;
+    let gap = scale_f32(5.0, dpi_scale);
+    let pad_r = scale_f32(8.0, dpi_scale);
 
-    let copy_w = 34.0;
-    let cancel_w = 28.0;
-    let save_w = 46.0;
-    let pin_w = 46.0;
-    let auto_w = 50.0;
+    let copy_w = scale_f32(34.0, dpi_scale);
+    let cancel_w = scale_f32(28.0, dpi_scale);
+    let save_w = scale_f32(46.0, dpi_scale);
+    let pin_w = scale_f32(46.0, dpi_scale);
+    let auto_w = scale_f32(50.0, dpi_scale);
 
     let copy_x = total_w - pad_r - copy_w;
     let cancel_x = copy_x - gap - cancel_w;
@@ -606,7 +640,8 @@ unsafe extern "system" fn control_wnd_proc(
             let mut rc = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut rc) };
             let w = (rc.right - rc.left).max(1) as f32;
-            let next_hover = control_buttons(w)
+            let h = (rc.bottom - rc.top).max(1) as f32;
+            let next_hover = control_buttons(w, h, st.dpi_scale)
                 .iter()
                 .find(|b| b.contains(x, y))
                 .map(|b| b.action);
@@ -634,7 +669,11 @@ unsafe extern "system" fn control_wnd_proc(
             let mut rc = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut rc) };
             let w = (rc.right - rc.left).max(1) as f32;
-            if let Some(btn) = control_buttons(w).iter().find(|b| b.contains(x, y)) {
+            let h = (rc.bottom - rc.top).max(1) as f32;
+            if let Some(btn) = control_buttons(w, h, st.dpi_scale)
+                .iter()
+                .find(|b| b.contains(x, y))
+            {
                 let cb = st.callback.clone();
                 cb(btn.action);
             }
@@ -733,6 +772,7 @@ fn paint_control_bar(hdc: HDC, st: &mut ControlHwndState, w: u32, h: u32) {
     let Some(mut pixmap) = Pixmap::new(w, h) else {
         return;
     };
+    let s = st.dpi_scale;
     let mut texts: Vec<TextRun> = Vec::with_capacity(6);
 
     // Opaque Fluent card background + border.
@@ -744,9 +784,9 @@ fn paint_control_bar(hdc: HDC, st: &mut ControlHwndState, w: u32, h: u32) {
         0.5,
         (w as f32 - 1.0).max(1.0),
         (h as f32 - 1.0).max(1.0),
-        8.0,
+        scale_f32(8.0, s),
         st.palette.border,
-        1.0,
+        scale_f32(1.0, s).max(1.0),
     );
 
     // Left emerald/accent live status dot.
@@ -755,19 +795,28 @@ fn paint_control_bar(hdc: HDC, st: &mut ControlHwndState, w: u32, h: u32) {
     } else {
         ColorRgba::rgba(0x10, 0xB9, 0x81, 0xFF)
     };
-    fill_circle(&mut pixmap, 16.0, h as f32 * 0.5, 4.0, dot_color);
+    fill_circle(
+        &mut pixmap,
+        scale_f32(16.0, s),
+        h as f32 * 0.5,
+        scale_f32(4.0, s),
+        dot_color,
+    );
 
-    let buttons = control_buttons(w as f32);
-    let status_max_w = (buttons[0].x as i32 - 30).max(40);
+    let buttons = control_buttons(w as f32, h as f32, s);
+    let status_x = scale_i32(26, s);
+    let status_max_w = (buttons[0].x as i32 - scale_i32(30, s)).max(40);
     texts.push(TextRun {
         text: format_status_text(&st.snapshot, st.locale),
-        rect: RectI32::new(26, 0, status_max_w, h as i32),
+        rect: RectI32::new(status_x, 0, status_max_w, h as i32),
         color: st.palette.ink,
-        font_px: 13,
+        font_px: scale_i32(13, s),
         semibold: false,
         centered: false,
     });
 
+    let btn_r = scale_f32(5.0, s);
+    let btn_stroke = scale_f32(1.0, s).max(1.0);
     for btn in &buttons {
         let hovered = st.hovered == Some(btn.action);
         if btn.primary {
@@ -776,15 +825,20 @@ fn paint_control_bar(hdc: HDC, st: &mut ControlHwndState, w: u32, h: u32) {
             } else {
                 ColorRgba::rgba(0x10, 0xB9, 0x81, 0xFF)
             };
-            fill_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, 5.0, fill);
+            fill_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, btn_r, fill);
             let cx = btn.x + btn.w * 0.5;
             let cy = btn.y + btn.h * 0.5;
             let mut pb = PathBuilder::new();
-            pb.move_to(cx - 5.2, cy + 0.5);
-            pb.line_to(cx - 1.4, cy + 4.3);
-            pb.line_to(cx + 5.6, cy - 4.0);
+            pb.move_to(cx - scale_f32(5.2, s), cy + scale_f32(0.5, s));
+            pb.line_to(cx - scale_f32(1.4, s), cy + scale_f32(4.3, s));
+            pb.line_to(cx + scale_f32(5.6, s), cy - scale_f32(4.0, s));
             if let Some(path) = pb.finish() {
-                stroke_path(&mut pixmap, &path, ColorRgba::rgba(255, 255, 255, 255), 2.0);
+                stroke_path(
+                    &mut pixmap,
+                    &path,
+                    ColorRgba::rgba(255, 255, 255, 255),
+                    scale_f32(2.0, s),
+                );
             }
             continue;
         }
@@ -797,7 +851,7 @@ fn paint_control_bar(hdc: HDC, st: &mut ControlHwndState, w: u32, h: u32) {
                     btn.y,
                     btn.w,
                     btn.h,
-                    5.0,
+                    btn_r,
                     ColorRgba::rgba(st.palette.danger.r, st.palette.danger.g, st.palette.danger.b, 42),
                 );
                 st.palette.danger
@@ -806,23 +860,32 @@ fn paint_control_bar(hdc: HDC, st: &mut ControlHwndState, w: u32, h: u32) {
             };
             let cx = btn.x + btn.w * 0.5;
             let cy = btn.y + btn.h * 0.5;
+            let arm = scale_f32(4.5, s);
             let mut pb = PathBuilder::new();
-            pb.move_to(cx - 4.5, cy - 4.5);
-            pb.line_to(cx + 4.5, cy + 4.5);
-            pb.move_to(cx + 4.5, cy - 4.5);
-            pb.line_to(cx - 4.5, cy + 4.5);
+            pb.move_to(cx - arm, cy - arm);
+            pb.line_to(cx + arm, cy + arm);
+            pb.move_to(cx + arm, cy - arm);
+            pb.line_to(cx - arm, cy + arm);
             if let Some(path) = pb.finish() {
-                stroke_path(&mut pixmap, &path, fg, 1.7);
+                stroke_path(&mut pixmap, &path, fg, scale_f32(1.7, s));
             }
             continue;
         }
 
         let is_active = btn.action == ScrollHudAction::ToggleAuto && st.snapshot.auto_scroll;
         let fg = if is_active {
-            fill_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, 5.0, st.palette.accent);
+            fill_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, btn_r, st.palette.accent);
             st.palette.on_accent
         } else if hovered {
-            fill_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, 5.0, st.palette.surface_hover);
+            fill_round_rect(
+                &mut pixmap,
+                btn.x,
+                btn.y,
+                btn.w,
+                btn.h,
+                btn_r,
+                st.palette.surface_hover,
+            );
             st.palette.ink
         } else {
             stroke_round_rect(
@@ -831,9 +894,9 @@ fn paint_control_bar(hdc: HDC, st: &mut ControlHwndState, w: u32, h: u32) {
                 btn.y + 0.5,
                 (btn.w - 1.0).max(1.0),
                 (btn.h - 1.0).max(1.0),
-                5.0,
+                btn_r,
                 ColorRgba::rgba(st.palette.border.r, st.palette.border.g, st.palette.border.b, 140),
-                1.0,
+                btn_stroke,
             );
             st.palette.ink
         };
@@ -863,7 +926,7 @@ fn paint_control_bar(hdc: HDC, st: &mut ControlHwndState, w: u32, h: u32) {
             text: label.to_string(),
             rect: RectI32::new(btn.x as i32, btn.y as i32, btn.w as i32, btn.h as i32),
             color: fg,
-            font_px: 13,
+            font_px: scale_i32(13, s),
             semibold: true,
             centered: true,
         });
@@ -876,6 +939,9 @@ fn paint_preview_strip(hdc: HDC, st: &mut PreviewHwndState, w: u32, h: u32) {
     let Some(mut pixmap) = Pixmap::new(w, h) else {
         return;
     };
+    let s = st.dpi_scale;
+    let header_px = scale_i32(PREVIEW_HEADER_H, s);
+    let pad = scale_i32(6, s);
     pixmap.fill(to_skia_color(ColorRgba::rgba(0x17, 0x1A, 0x1F, 0xFF)));
     stroke_round_rect(
         &mut pixmap,
@@ -883,31 +949,36 @@ fn paint_preview_strip(hdc: HDC, st: &mut PreviewHwndState, w: u32, h: u32) {
         0.5,
         (w as f32 - 1.0).max(1.0),
         (h as f32 - 1.0).max(1.0),
-        8.0,
+        scale_f32(8.0, s),
         ColorRgba::rgba(255, 255, 255, 42),
-        1.0,
+        scale_f32(1.0, s).max(1.0),
     );
 
     // Header divider.
     let mut sep = PathBuilder::new();
-    sep.move_to(6.0, PREVIEW_HEADER_H as f32);
-    sep.line_to((w as f32 - 6.0).max(6.0), PREVIEW_HEADER_H as f32);
+    sep.move_to(pad as f32, header_px as f32);
+    sep.line_to((w as f32 - pad as f32).max(pad as f32), header_px as f32);
     if let Some(path) = sep.finish() {
-        stroke_path(&mut pixmap, &path, ColorRgba::rgba(255, 255, 255, 32), 1.0);
+        stroke_path(
+            &mut pixmap,
+            &path,
+            ColorRgba::rgba(255, 255, 255, 32),
+            scale_f32(1.0, s).max(1.0),
+        );
     }
 
     // Dark inner well framing the live full-width preview strip.
-    let body_x = 6_u32;
-    let body_y = (PREVIEW_HEADER_H + 6) as u32;
-    let avail_w = (w as i32 - 12).max(1) as f32;
-    let avail_h = (h as i32 - PREVIEW_HEADER_H - 12).max(1) as f32;
+    let body_x = pad as u32;
+    let body_y = (header_px + pad) as u32;
+    let avail_w = (w as i32 - pad * 2).max(1) as f32;
+    let avail_h = (h as i32 - header_px - pad * 2).max(1) as f32;
     fill_round_rect(
         &mut pixmap,
         body_x as f32,
         body_y as f32,
         avail_w,
         avail_h,
-        4.0,
+        scale_f32(4.0, s),
         ColorRgba::rgba(0x0B, 0x0D, 0x12, 0xFF),
     );
 
@@ -1004,7 +1075,7 @@ fn paint_preview_strip(hdc: HDC, st: &mut PreviewHwndState, w: u32, h: u32) {
             text: hint.to_string(),
             rect: RectI32::new(body_x as i32, body_y as i32, avail_w as i32, avail_h as i32),
             color: ColorRgba::rgba(158, 168, 184, 215),
-            font_px: 12,
+            font_px: scale_i32(12, s),
             semibold: false,
             centered: true,
         });
@@ -1028,9 +1099,9 @@ fn paint_preview_strip(hdc: HDC, st: &mut PreviewHwndState, w: u32, h: u32) {
     };
     texts.push(TextRun {
         text: title,
-        rect: RectI32::new(4, 0, (w as i32 - 8).max(1), PREVIEW_HEADER_H),
+        rect: RectI32::new(4, 0, (w as i32 - 8).max(1), header_px),
         color: ColorRgba::rgba(245, 247, 250, 245),
-        font_px: 12,
+        font_px: scale_i32(12, s),
         semibold: true,
         centered: true,
     });

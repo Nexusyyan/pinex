@@ -2,6 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    pinex_capture::windows::ensure_per_monitor_dpi_aware();
+
     let args: Vec<String> = std::env::args().collect();
     match pinex_lib::cli::parse_launch_mode(&args) {
         pinex_lib::cli::LaunchMode::OcrWorker { idle_ttl_secs } => {

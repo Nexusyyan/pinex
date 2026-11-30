@@ -227,7 +227,7 @@ pub fn encode_dibv5(image: &RgbaBuffer) -> Vec<u8> {
     out
 }
 
-/// Decodes a 32-bit uncompressed Windows `CF_DIB` or `CF_DIBV5` byte block into an [`RgbaBuffer`].
+/// Decodes a 24-bit or 32-bit uncompressed Windows `CF_DIB` or `CF_DIBV5` byte block into an [`RgbaBuffer`].
 pub fn decode_dibv5(bytes: &[u8]) -> CoreResult<RgbaBuffer> {
     if bytes.len() < 40 {
         return Err(CoreError::ImageDecode("DIB header shorter than 40 bytes".to_string()));
@@ -246,12 +246,12 @@ pub fn decode_dibv5(bytes: &[u8]) -> CoreResult<RgbaBuffer> {
             "invalid DIB dimensions {raw_w}x{raw_h}"
         )));
     }
-    if bit_count != 32 {
+    if bit_count != 32 && bit_count != 24 {
         return Err(CoreError::ImageDecode(format!(
-            "unsupported DIB bit depth {bit_count} (expected 32)"
+            "unsupported DIB bit depth {bit_count} (expected 24 or 32)"
         )));
     }
-    if compression != 0 && compression != 3 {
+    if compression != 0 && !(bit_count == 32 && compression == 3) {
         return Err(CoreError::ImageDecode(format!(
             "unsupported DIB compression {compression}"
         )));
@@ -267,32 +267,56 @@ pub fn decode_dibv5(bytes: &[u8]) -> CoreResult<RgbaBuffer> {
     } else {
         header_size
     };
-    let expected_pixels = (width as usize) * (height as usize) * 4;
-    if bytes.len() < pixel_offset + expected_pixels {
+    let dst_row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| CoreError::ImageDecode("DIB row overflow".to_string()))?;
+    let expected_out = dst_row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| CoreError::ImageDecode("DIB buffer overflow".to_string()))?;
+
+    let src_row_bytes = if bit_count == 32 {
+        dst_row_bytes
+    } else {
+        // 24-bit DIB rows are 4-byte aligned.
+        ((width as usize) * 3 + 3) & !3
+    };
+    let expected_src = src_row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| CoreError::ImageDecode("DIB source overflow".to_string()))?;
+    if bytes.len() < pixel_offset.saturating_add(expected_src) {
         return Err(CoreError::ImageDecode("truncated DIB pixel payload".to_string()));
     }
 
-    let pixel_data = &bytes[pixel_offset..pixel_offset + expected_pixels];
-    let row_bytes = (width as usize) * 4;
-    let mut out = vec![0u8; expected_pixels];
+    let pixel_data = &bytes[pixel_offset..pixel_offset + expected_src];
+    let mut out = vec![0u8; expected_out];
     for dst_y in 0..(height as usize) {
         let src_y = if top_down {
             dst_y
         } else {
             (height as usize) - 1 - dst_y
         };
-        let src_row = &pixel_data[src_y * row_bytes..(src_y + 1) * row_bytes];
-        let dst_row = &mut out[dst_y * row_bytes..(dst_y + 1) * row_bytes];
-        for (src_px, dst_px) in src_row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-        {
-            dst_px[0] = src_px[2]; // R
-            dst_px[1] = src_px[1]; // G
-            dst_px[2] = src_px[0]; // B
-            dst_px[3] = src_px[3]; // A
+        let src_row = &pixel_data[src_y * src_row_bytes..(src_y + 1) * src_row_bytes];
+        let dst_row = &mut out[dst_y * dst_row_bytes..(dst_y + 1) * dst_row_bytes];
+        if bit_count == 32 {
+            for (src_px, dst_px) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst_px[0] = src_px[2]; // R
+                dst_px[1] = src_px[1]; // G
+                dst_px[2] = src_px[0]; // B
+                dst_px[3] = src_px[3]; // A
+            }
+        } else {
+            for (x, dst_px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let s = x * 3;
+                dst_px[0] = src_row[s + 2]; // R
+                dst_px[1] = src_row[s + 1]; // G
+                dst_px[2] = src_row[s]; // B
+                dst_px[3] = 255; // Opaque alpha for 24-bit BGR DIB
+            }
         }
     }
 
@@ -403,12 +427,20 @@ mod windows {
 
     impl ClipboardGuard {
         fn open() -> CoreResult<Self> {
-            // SAFETY: Opening the global desktop clipboard with NULL hwnd.
-            let ok = unsafe { OpenClipboard(ptr::null_mut()) };
-            if ok == 0 {
-                return Err(CoreError::Clipboard("OpenClipboard failed".to_string()));
+            // Retry briefly when clipboard managers (Palex, Win+V, Ditto) hold a transient lock.
+            for attempt in 0..10 {
+                // SAFETY: Opening the global desktop clipboard with NULL hwnd.
+                let ok = unsafe { OpenClipboard(ptr::null_mut()) };
+                if ok != 0 {
+                    return Ok(Self);
+                }
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
             }
-            Ok(Self)
+            Err(CoreError::Clipboard(
+                "OpenClipboard failed after retries".to_string(),
+            ))
         }
     }
 
@@ -573,5 +605,30 @@ mod tests {
         assert_eq!(dib.len(), 124 + 4 * 3 * 4);
         let decoded = decode_dibv5(&dib).unwrap();
         assert_eq!(decoded, img);
+    }
+
+    #[test]
+    fn dib_decode_supports_24bit_padded_rows() {
+        // 3x2 24-bit bottom-up BGR DIB: each row is 9 bytes padded to 12 bytes.
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        dib.extend_from_slice(&3i32.to_le_bytes()); // biWidth
+        dib.extend_from_slice(&2i32.to_le_bytes()); // biHeight (bottom-up)
+        dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+        dib.extend_from_slice(&24u16.to_le_bytes()); // biBitCount
+        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib.extend_from_slice(&[0u8; 20]); // rest of BITMAPINFOHEADER
+        // Bottom row (y=1): blue, green, red + 3 pad bytes
+        dib.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+        // Top row (y=0): white, black, yellow + 3 pad bytes
+        dib.extend_from_slice(&[255, 255, 255, 0, 0, 0, 0, 255, 255, 0, 0, 0]);
+
+        let decoded = decode_dibv5(&dib).expect("24-bit DIB decodes");
+        assert_eq!(decoded.width(), 3);
+        assert_eq!(decoded.height(), 2);
+        assert_eq!(decoded.get_pixel(0, 0), Some([255, 255, 255, 255]));
+        assert_eq!(decoded.get_pixel(2, 0), Some([255, 255, 0, 255]));
+        assert_eq!(decoded.get_pixel(0, 1), Some([0, 0, 255, 255]));
+        assert_eq!(decoded.get_pixel(2, 1), Some([255, 0, 0, 255]));
     }
 }

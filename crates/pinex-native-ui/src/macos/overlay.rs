@@ -271,6 +271,7 @@ impl AsyncAxWorker {
                             z_order: req.z_order,
                             is_element: true,
                             owner_pid: req.owner_pid,
+                            window_handle: 0,
                         })
                         .collect();
                     if let Ok(mut guard) = lock.lock() {

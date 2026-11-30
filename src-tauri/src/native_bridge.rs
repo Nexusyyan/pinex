@@ -527,7 +527,6 @@ pub fn open_pin_window(
 
     #[cfg(target_os = "windows")]
     {
-        let _ = double_click_closes;
         app.run_on_main_thread(move || {
             WIN_PINS.with(|map| {
                 match pinex_native_ui::windows::PinHwnd::create(
@@ -536,6 +535,7 @@ pub fn open_pin_window(
                     &image,
                     opacity,
                     locale,
+                    double_click_closes,
                     Some(callback),
                 ) {
                     Ok(hwnd) => {

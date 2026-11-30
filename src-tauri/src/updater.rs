@@ -225,8 +225,11 @@ pub fn open_releases_page() -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::process::Command::new("cmd")
             .args(["/C", "start", "", RELEASES_PAGE_URL])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|err| format!("failed to open releases page: {err}"))?;
         Ok(())

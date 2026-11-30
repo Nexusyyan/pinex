@@ -188,6 +188,7 @@ fn default_mock_candidates() -> Vec<SnapCandidate> {
             z_order: 0,
             is_element: false,
             owner_pid: 1001,
+            window_handle: 0,
         },
         SnapCandidate {
             bounds: RectI32::new(110, 96, 220, 560),
@@ -196,6 +197,7 @@ fn default_mock_candidates() -> Vec<SnapCandidate> {
             z_order: 0,
             is_element: true,
             owner_pid: 1001,
+            window_handle: 0,
         },
         SnapCandidate {
             bounds: RectI32::new(340, 120, 680, 520),
@@ -204,6 +206,7 @@ fn default_mock_candidates() -> Vec<SnapCandidate> {
             z_order: 0,
             is_element: true,
             owner_pid: 1001,
+            window_handle: 0,
         },
         SnapCandidate {
             bounds: RectI32::new(820, 180, 980, 720),
@@ -212,6 +215,7 @@ fn default_mock_candidates() -> Vec<SnapCandidate> {
             z_order: 1,
             is_element: false,
             owner_pid: 1002,
+            window_handle: 0,
         },
         SnapCandidate {
             bounds: RectI32::new(200, 540, 760, 440),
@@ -220,6 +224,7 @@ fn default_mock_candidates() -> Vec<SnapCandidate> {
             z_order: 2,
             is_element: false,
             owner_pid: 1003,
+            window_handle: 0,
         },
     ]
 }

@@ -50,6 +50,8 @@ pub(crate) struct OverlayWindowState {
     pub scratch_bgra: Vec<u8>,
     pub palette: HudPalette,
     pub edit_hwnd: Option<windows::Win32::Foundation::HWND>,
+    pub edit_font: Option<HFONT>,
+    pub edit_bg_brush: Option<windows::Win32::Graphics::Gdi::HBRUSH>,
     pub callback: Option<crate::events::NativeUiCallback>,
     pub hovered_action: Option<ToolbarAction>,
     pub hovered_style_index: Option<usize>,

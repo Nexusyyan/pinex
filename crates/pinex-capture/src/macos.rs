@@ -633,6 +633,7 @@ impl CaptureBackend for MacOsCaptureBackend {
                     z_order,
                     is_element: false,
                     owner_pid,
+                    window_handle: 0,
                 });
                 z_order += 1;
             }
@@ -647,6 +648,7 @@ impl CaptureBackend for MacOsCaptureBackend {
                         z_order: i32::MAX - 1024 + (idx as i32),
                         is_element: false,
                         owner_pid: 0,
+                        window_handle: 0,
                     });
                 }
             }

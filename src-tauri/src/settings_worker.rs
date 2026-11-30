@@ -1231,7 +1231,17 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
 
             #[cfg(not(target_os = "macos"))]
             {
-                builder = builder.decorations(false).shadow(true);
+                let dark_bg = match initial_cfg.core.theme {
+                    ThemeSetting::Dark => true,
+                    ThemeSetting::Light => false,
+                    ThemeSetting::System => tray::is_os_dark_mode(),
+                };
+                let bg = if dark_bg {
+                    tauri::window::Color(0x20, 0x20, 0x20, 0xFF)
+                } else {
+                    tauri::window::Color(0xF3, 0xF3, 0xF3, 0xFF)
+                };
+                builder = builder.decorations(false).shadow(true).background_color(bg);
             }
 
             let window = builder

@@ -67,6 +67,9 @@ pub struct SnapCandidate {
     pub is_element: bool,
     #[serde(default)]
     pub owner_pid: i32,
+    /// Native OS window handle/number (`HWND` on Windows, `0` when unused or for sub-elements).
+    #[serde(default)]
+    pub window_handle: u64,
 }
 
 impl SnapCandidate {
@@ -479,6 +482,71 @@ fn rect_intersection(a: &RectI32, b: &RectI32) -> Option<RectI32> {
     }
 }
 
+/// Cross-platform pure filter for Windows `EnumWindows` snap candidates.
+///
+/// Excludes Pinex's own windows, invisible/0-alpha layered overlays, click-through
+/// transparent overlays, and Windows 10/11 desktop/shell ghost host windows while
+/// keeping real user apps, dialogs, floating tools, and the bounded Windows Taskbar.
+#[must_use]
+pub fn should_include_windows_window_candidate(
+    app_name: &str,
+    class_name: &str,
+    title: &str,
+    bounds: RectI32,
+    is_layered_transparent: bool,
+    layered_alpha: Option<u8>,
+) -> bool {
+    if bounds.width < 24 || bounds.height < 24 {
+        return false;
+    }
+    if is_layered_transparent {
+        return false;
+    }
+    if let Some(alpha) = layered_alpha
+        && alpha <= 10
+    {
+        return false;
+    }
+
+    let app_lc = app_name.trim().to_ascii_lowercase();
+    if app_lc == "pinex.exe"
+        || app_lc == "textinputhost.exe"
+        || app_lc == "inputapp.exe"
+        || app_lc == "searchhost.exe"
+        || app_lc == "startmenuexperiencehost.exe"
+        || app_lc == "shellexperiencehost.exe"
+        || app_lc == "lockapp.exe"
+        || app_lc == "screenclippinghost.exe"
+        || app_lc == "nvidia overlay.exe"
+        || app_lc == "nvidia share.exe"
+        || app_lc == "gamebar.exe"
+    {
+        return false;
+    }
+
+    if class_name == "Progman"
+        || class_name == "WorkerW"
+        || class_name == "Shell_SecondaryTrayWnd"
+        || class_name == "EdgeUiInputTopWndClass"
+        || class_name == "ApplicationFrameInputSinkWindow"
+        || class_name == "ForegroundStaging"
+        || class_name == "MultitaskingViewFrame"
+        || class_name == "Windows.UI.Core.CoreWindow" && title.trim().is_empty()
+    {
+        return false;
+    }
+
+    // Keep bounded Taskbar (`Shell_TrayWnd`), but exclude untitled explorer desktop helpers.
+    if title.trim().is_empty()
+        && app_lc == "explorer.exe"
+        && class_name != "Shell_TrayWnd"
+    {
+        return false;
+    }
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,6 +659,70 @@ mod tests {
                 permission: "screen_recording",
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn windows_window_filter_skips_ghost_overlays_and_keeps_real_windows_and_taskbar() {
+        let normal = RectI32::new(100, 100, 1280, 800);
+        assert!(should_include_windows_window_candidate(
+            "Code.exe",
+            "Chrome_WidgetWin_1",
+            "pinex - Visual Studio Code",
+            normal,
+            false,
+            None,
+        ));
+        // Bounded taskbar is snap-able.
+        assert!(should_include_windows_window_candidate(
+            "explorer.exe",
+            "Shell_TrayWnd",
+            "",
+            RectI32::new(0, 1032, 1920, 48),
+            false,
+            None,
+        ));
+        // Click-through layered overlays and 0-alpha ghosts must be excluded.
+        assert!(!should_include_windows_window_candidate(
+            "Overlay.exe",
+            "CustomOverlay",
+            "HUD",
+            normal,
+            true,
+            Some(255),
+        ));
+        assert!(!should_include_windows_window_candidate(
+            "Ghost.exe",
+            "GhostWnd",
+            "Hidden",
+            normal,
+            false,
+            Some(0),
+        ));
+        // Windows shell ghosts and desktop backdrops must be excluded.
+        assert!(!should_include_windows_window_candidate(
+            "TextInputHost.exe",
+            "Windows.UI.Core.CoreWindow",
+            "Windows Input Experience",
+            RectI32::new(0, 0, 1920, 1080),
+            false,
+            None,
+        ));
+        assert!(!should_include_windows_window_candidate(
+            "explorer.exe",
+            "WorkerW",
+            "",
+            RectI32::new(0, 0, 1920, 1080),
+            false,
+            None,
+        ));
+        assert!(!should_include_windows_window_candidate(
+            "pinex.exe",
+            "PinexToolsOverlayHwnd",
+            "pinex",
+            RectI32::new(0, 0, 1920, 1080),
+            false,
+            None,
         ));
     }
 }

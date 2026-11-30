@@ -297,6 +297,7 @@ impl CaptureController {
                     z_order,
                     is_element: true,
                     owner_pid,
+                    window_handle: 0,
                 });
             }
         }
@@ -1225,6 +1226,7 @@ mod tests {
                 z_order: 0,
                 is_element: false,
                 owner_pid: 42,
+                window_handle: 0,
             },
             SnapCandidate {
                 bounds: RectI32::new(120, 120, 200, 500),
@@ -1233,6 +1235,7 @@ mod tests {
                 z_order: 0,
                 is_element: true,
                 owner_pid: 42,
+                window_handle: 0,
             },
         ]
     }
@@ -1399,6 +1402,7 @@ mod tests {
             z_order: 0,
             is_element: true,
             owner_pid: 1001,
+            window_handle: 0,
         }];
         let visual = vec![
             RectI32::new(128, 160, 180, 42), // tighter pill inside sidebar
@@ -1472,6 +1476,7 @@ mod tests {
                 z_order: 0,
                 is_element: true,
                 owner_pid: 99,
+                window_handle: 0,
             })
             .collect();
         let compacted = CaptureController::fuse_sub_elements(

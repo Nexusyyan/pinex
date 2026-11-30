@@ -20,25 +20,29 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreatePen, DIB_RGB_COLORS, DeleteObject,
-    EndPaint, HGDIOBJ, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    SelectObject, StretchDIBits,
+    EndPaint, HALFTONE, HGDIOBJ, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowLongW,
-    HTCAPTION, IDC_ARROW, LWA_ALPHA, LoadCursorW, MF_SEPARATOR, MF_STRING, RegisterClassExW,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    GetWindowLongW, GetWindowRect, HTCAPTION, IDC_ARROW, LWA_ALPHA, LoadCursorW, MF_SEPARATOR,
+    MF_STRING, PostMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCLBUTTONDBLCLK,
+    WM_NCHITTEST, WM_NCRBUTTONUP, WM_NULL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::events::{NativeUiCallback, NativeUiEvent, PinContextAction};
-use crate::pin_manager::PinId;
+use crate::pin_manager::{MAX_PIN_OPACITY, MAX_PIN_SCALE, MIN_PIN_OPACITY, MIN_PIN_SCALE, PinId};
 use crate::toolbar::{UiLocale, hud_labels};
 
 const PIN_CLASS_NAME: PCWSTR = w!("PinexToolsPinHwnd");
@@ -49,7 +53,8 @@ const CMD_SAVE: u32 = 1002;
 const CMD_ANNOTATE: u32 = 1003;
 const CMD_OCR: u32 = 1004;
 const CMD_OPACITY_100: u32 = 1005;
-const CMD_OPACITY_70: u32 = 1006;
+const CMD_OPACITY_75: u32 = 1006;
+const CMD_OPACITY_50: u32 = 1014;
 const CMD_CLICK_THROUGH: u32 = 1007;
 const CMD_ROTATE_CW: u32 = 1008;
 const CMD_FLIP_H: u32 = 1009;
@@ -63,8 +68,12 @@ struct PinWindowState {
     bgra: Vec<u8>,
     width: u32,
     height: u32,
+    base_win_w: i32,
+    base_win_h: i32,
+    scale: f32,
     opacity: f32,
     click_through: bool,
+    double_click_closes: bool,
     locale: UiLocale,
     callback: Option<NativeUiCallback>,
 }
@@ -84,6 +93,7 @@ impl PinHwnd {
         image: &RgbaBuffer,
         opacity: f32,
         locale: UiLocale,
+        double_click_closes: bool,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
         ensure_pin_class_registered()?;
@@ -93,13 +103,19 @@ impl PinHwnd {
             px.swap(0, 2);
         }
 
+        let init_w = bounds.width.max(32);
+        let init_h = bounds.height.max(32);
         let state = Box::new(PinWindowState {
             pin_id,
             bgra,
             width: image.width(),
             height: image.height(),
-            opacity: opacity.clamp(0.15, 1.0),
+            base_win_w: init_w,
+            base_win_h: init_h,
+            scale: 1.0,
+            opacity: opacity.clamp(MIN_PIN_OPACITY, MAX_PIN_OPACITY),
             click_through: false,
+            double_click_closes,
             locale,
             callback,
         });
@@ -212,6 +228,8 @@ impl PinHwnd {
 
     /// Updates displayed image bytes and requests a repaint.
     pub fn update_image(&mut self, bounds: RectI32, image: &RgbaBuffer) {
+        let next_w = bounds.width.max(32);
+        let next_h = bounds.height.max(32);
         if !self.state_ptr.is_null() {
             let state = unsafe { &mut *self.state_ptr };
             let mut bgra = image.pixels().to_vec();
@@ -221,6 +239,9 @@ impl PinHwnd {
             state.bgra = bgra;
             state.width = image.width();
             state.height = image.height();
+            state.base_win_w = next_w;
+            state.base_win_h = next_h;
+            state.scale = 1.0;
         }
         if !self.hwnd.is_invalid() {
             unsafe {
@@ -229,8 +250,8 @@ impl PinHwnd {
                     None,
                     bounds.x,
                     bounds.y,
-                    bounds.width.max(32),
-                    bounds.height.max(32),
+                    next_w,
+                    next_h,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -271,6 +292,7 @@ fn ensure_pin_class_registered() -> Result<(), String> {
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(pin_wnd_proc),
         hInstance: hinstance.into(),
         hCursor: cursor,
@@ -321,6 +343,8 @@ unsafe extern "system" fn pin_wnd_proc(
                 let dst_w = (rc.right - rc.left).max(1);
                 let dst_h = (rc.bottom - rc.top).max(1);
                 unsafe {
+                    let _ = SetStretchBltMode(hdc, HALFTONE);
+                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
                     let _ = StretchDIBits(
                         hdc,
                         0,
@@ -363,7 +387,8 @@ unsafe extern "system" fn pin_wnd_proc(
             let wheel_delta = ((wparam.0 >> 16) as u16 as i16) as f32 / 120.0;
             let shift_down = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
             if shift_down {
-                state.opacity = (state.opacity + wheel_delta * 0.05).clamp(0.15, 1.0);
+                state.opacity = (state.opacity + wheel_delta * 0.05)
+                    .clamp(MIN_PIN_OPACITY, MAX_PIN_OPACITY);
                 let alpha = (state.opacity * 255.0).round() as u8;
                 unsafe {
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
@@ -374,20 +399,72 @@ unsafe extern "system" fn pin_wnd_proc(
                         action: PinContextAction::SetOpacity(state.opacity),
                     });
                 }
+            } else if wheel_delta.abs() > f32::EPSILON {
+                let factor = if wheel_delta > 0.0 {
+                    1.08_f32.powf(wheel_delta.abs().min(4.0))
+                } else {
+                    (1.0 / 1.08_f32).powf(wheel_delta.abs().min(4.0))
+                };
+                state.scale = (state.scale * factor).clamp(MIN_PIN_SCALE, MAX_PIN_SCALE);
+                let mut wr = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
+                    let cx = (wr.left + wr.right) / 2;
+                    let cy = (wr.top + wr.bottom) / 2;
+                    let next_w = ((state.base_win_w as f32) * state.scale).round().max(32.0) as i32;
+                    let next_h = ((state.base_win_h as f32) * state.scale).round().max(32.0) as i32;
+                    let next_x = cx - next_w / 2;
+                    let next_y = cy - next_h / 2;
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            next_x,
+                            next_y,
+                            next_w,
+                            next_h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
             }
             LRESULT(0)
         }
-        WM_LBUTTONDBLCLK => {
+        WM_LBUTTONDBLCLK | WM_NCLBUTTONDBLCLK => {
+            let action = if state.double_click_closes {
+                PinContextAction::Close
+            } else {
+                PinContextAction::ToggleCollapse
+            };
             if let Some(cb) = &state.callback {
                 cb(NativeUiEvent::PinActionRequested {
                     pin_id: state.pin_id,
-                    action: PinContextAction::ToggleCollapse,
+                    action,
                 });
             }
             LRESULT(0)
         }
-        WM_RBUTTONUP => {
+        WM_RBUTTONUP | WM_NCRBUTTONUP | WM_CONTEXTMENU => {
             show_pin_context_menu(hwnd, state);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl_down =
+                unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
+            let action = if vk == VK_ESCAPE.0 {
+                Some(PinContextAction::Close)
+            } else if ctrl_down && vk == b'C' as u16 {
+                Some(PinContextAction::Copy)
+            } else {
+                None
+            };
+            if let (Some(action), Some(cb)) = (action, &state.callback) {
+                cb(NativeUiEvent::PinActionRequested {
+                    pin_id: state.pin_id,
+                    action,
+                });
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -411,7 +488,8 @@ fn show_pin_context_menu(hwnd: HWND, state: &PinWindowState) {
         (CMD_OCR, Some(&labels.pin_ocr)),
         (0, None),
         (CMD_OPACITY_100, Some("100%")),
-        (CMD_OPACITY_70, Some("70%")),
+        (CMD_OPACITY_75, Some("75%")),
+        (CMD_OPACITY_50, Some("50%")),
         (CMD_CLICK_THROUGH, Some(&labels.pin_click_through)),
         (0, None),
         (CMD_ROTATE_CW, Some(&labels.pin_rotate_cw)),
@@ -439,15 +517,20 @@ fn show_pin_context_menu(hwnd: HWND, state: &PinWindowState) {
 
     let mut pt = POINT::default();
     let _ = unsafe { GetCursorPos(&mut pt) };
+    // Win32 TrackPopupMenuEx requires SetForegroundWindow before and WM_NULL after so clicking
+    // outside the menu dismisses it reliably instead of leaving it stuck on screen.
     let selected = unsafe {
-        TrackPopupMenuEx(
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
             menu,
             (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
             pt.x,
             pt.y,
             hwnd,
             None,
-        )
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        cmd
     };
     unsafe {
         let _ = DestroyMenu(menu);
@@ -459,7 +542,8 @@ fn show_pin_context_menu(hwnd: HWND, state: &PinWindowState) {
         CMD_ANNOTATE => Some(PinContextAction::ToggleAnnotate),
         CMD_OCR => Some(PinContextAction::Ocr),
         CMD_OPACITY_100 => Some(PinContextAction::SetOpacity(1.0)),
-        CMD_OPACITY_70 => Some(PinContextAction::SetOpacity(0.7)),
+        CMD_OPACITY_75 => Some(PinContextAction::SetOpacity(0.75)),
+        CMD_OPACITY_50 => Some(PinContextAction::SetOpacity(0.50)),
         CMD_CLICK_THROUGH => Some(PinContextAction::ToggleClickThrough),
         CMD_ROTATE_CW => Some(PinContextAction::RotateCw),
         CMD_FLIP_H => Some(PinContextAction::FlipHorizontal),

@@ -11,7 +11,7 @@ use std::mem::size_of;
 use std::sync::Once;
 
 use pinex_canvas::doc::ColorRgba;
-use pinex_core::geometry::RectI32;
+use pinex_core::geometry::{PointI32, RectI32};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
@@ -30,17 +30,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOVSCROLL,
-    ES_LEFT, ES_MULTILINE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, HTCAPTION, HTCLIENT, IDC_ARROW, IDC_HAND, LoadCursorW, MoveWindow,
-    RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WDA_EXCLUDEFROMCAPTURE, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW,
-    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    CS_HREDRAW, CS_VREDRAW, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetParent,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HTCAPTION, HTCLIENT, IDC_ARROW,
+    IDC_HAND, LoadCursorW, MoveWindow, PostMessageW, RegisterClassW, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CHAR,
+    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WNDPROC, WS_CHILD,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -54,7 +55,17 @@ const HEADER_H: i32 = 38;
 const FOOTER_H: i32 = 42;
 const SCREEN_MARGIN: i32 = 12;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const EM_SETSEL: u32 = 0x00B1;
+const WM_APP_OCR_CLOSE: u32 = WM_APP + 11;
 const OCR_CLASS: PCWSTR = w!("PinexOcrResultClass");
+
+fn scale_i32(logical: i32, dpi_scale: f32) -> i32 {
+    ((logical as f32) * dpi_scale).round().max(1.0) as i32
+}
+
+fn scale_f32(logical: f32, dpi_scale: f32) -> f32 {
+    logical * dpi_scale
+}
 
 static REGISTER_OCR_CLASS: Once = Once::new();
 
@@ -138,6 +149,7 @@ struct OcrHwndState {
     status: OcrPanelStatus,
     colors: SheetColors,
     locale: UiLocale,
+    dpi_scale: f32,
     hovered: Option<BtnKind>,
     tracking_leave: bool,
     copied_flash: bool,
@@ -157,6 +169,57 @@ pub struct OcrResultHwnd {
     hwnd: HWND,
 }
 
+unsafe extern "system" fn ocr_edit_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig_raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    let orig: WNDPROC = if orig_raw != 0 {
+        Some(unsafe {
+            std::mem::transmute::<
+                isize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(orig_raw)
+        })
+    } else {
+        None
+    };
+
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
+                if let Ok(parent) = unsafe { GetParent(hwnd) } {
+                    unsafe {
+                        let _ = PostMessageW(Some(parent), WM_APP_OCR_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                return LRESULT(0);
+            }
+            let ctrl_down =
+                unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
+            if ctrl_down && vk == b'A' as u16 {
+                unsafe {
+                    let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            let ch = wparam.0 as u32;
+            // Suppress Win32 EDIT warning bell on Ctrl+A (0x01) and Escape (0x1B).
+            if ch == 1 || ch == 27 {
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+
+    unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+}
+
 impl OcrResultHwnd {
     /// Opens the floating OCR Result sheet beside `anchor_region` (clamped inside monitor work area).
     pub fn open(
@@ -171,7 +234,12 @@ impl OcrResultHwnd {
             .map_err(|err| format!("GetModuleHandleW failed: {err}"))?;
         let colors = SheetColors::for_theme(theme);
         let safe_bounds = resolve_work_area(anchor_region, screen_bounds);
-        let rect = compute_ocr_panel_rect(anchor_region, safe_bounds, PANEL_MIN_H);
+        let anchor_center = PointI32::new(
+            anchor_region.x + anchor_region.width / 2,
+            anchor_region.y + anchor_region.height / 2,
+        );
+        let dpi_scale = pinex_capture::windows::dpi_scale_for_point(anchor_center) as f32;
+        let rect = compute_ocr_panel_rect(anchor_region, safe_bounds, PANEL_MIN_H, dpi_scale);
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -191,8 +259,12 @@ impl OcrResultHwnd {
         }
         .map_err(|err| format!("CreateWindowExW(ocr) failed: {err}"))?;
 
-        let edit_w = (rect.width - 28).max(80);
-        let edit_h = (rect.height - HEADER_H - FOOTER_H - 20).max(60);
+        let header_px = scale_i32(HEADER_H, dpi_scale);
+        let footer_px = scale_i32(FOOTER_H, dpi_scale);
+        let pad_x = scale_i32(14, dpi_scale);
+        let pad_y = scale_i32(10, dpi_scale);
+        let edit_w = (rect.width - pad_x * 2).max(80);
+        let edit_h = (rect.height - header_px - footer_px - pad_y * 2).max(60);
         let edit_style = WS_CHILD
             | WS_VISIBLE
             | WS_VSCROLL
@@ -205,8 +277,8 @@ impl OcrResultHwnd {
                 w!("EDIT"),
                 w!(""),
                 edit_style,
-                14,
-                HEADER_H + 10,
+                pad_x,
+                header_px + pad_y,
                 edit_w,
                 edit_h,
                 Some(hwnd),
@@ -222,7 +294,7 @@ impl OcrResultHwnd {
             format!("CreateWindowExW(ocr edit) failed: {err}")
         })?;
 
-        let edit_font = create_ui_font(15, FW_NORMAL.0 as i32);
+        let edit_font = create_ui_font(scale_i32(15, dpi_scale), FW_NORMAL.0 as i32);
         let bg_rgb = COLORREF(
             u32::from(colors.canvas.r)
                 | (u32::from(colors.canvas.g) << 8)
@@ -241,6 +313,12 @@ impl OcrResultHwnd {
                 Some(WPARAM(edit_font.0 as usize)),
                 Some(LPARAM(1)),
             );
+            let orig_proc = SetWindowLongPtrW(
+                edit_hwnd,
+                GWLP_WNDPROC,
+                ocr_edit_wnd_proc as *const () as usize as isize,
+            );
+            SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, orig_proc);
             let _ = SetWindowTextW(edit_hwnd, &wide_init);
         }
 
@@ -248,6 +326,7 @@ impl OcrResultHwnd {
             status: OcrPanelStatus::Loading,
             colors,
             locale,
+            dpi_scale,
             hovered: None,
             tracking_leave: false,
             copied_flash: false,
@@ -315,7 +394,9 @@ impl OcrResultHwnd {
                 }
             };
             let target_h = estimate_panel_height(&body);
-            let next_rc = compute_ocr_panel_rect(st.anchor_region, st.safe_bounds, target_h);
+            let dpi_scale = st.dpi_scale;
+            let next_rc =
+                compute_ocr_panel_rect(st.anchor_region, st.safe_bounds, target_h, dpi_scale);
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
@@ -325,12 +406,16 @@ impl OcrResultHwnd {
                 next_rc.height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            let header_px = scale_i32(HEADER_H, dpi_scale);
+            let footer_px = scale_i32(FOOTER_H, dpi_scale);
+            let pad_x = scale_i32(14, dpi_scale);
+            let pad_y = scale_i32(10, dpi_scale);
             let _ = MoveWindow(
                 st.edit_hwnd,
-                14,
-                HEADER_H + 10,
-                (next_rc.width - 28).max(80),
-                (next_rc.height - HEADER_H - FOOTER_H - 20).max(60),
+                pad_x,
+                header_px + pad_y,
+                (next_rc.width - pad_x * 2).max(80),
+                (next_rc.height - header_px - footer_px - pad_y * 2).max(60),
                 true,
             );
             st.status = status;
@@ -432,40 +517,54 @@ fn resolve_work_area(region: RectI32, fallback: RectI32) -> RectI32 {
         .unwrap_or(fallback)
 }
 
-fn compute_ocr_panel_rect(anchor: RectI32, screen: RectI32, desired_h: i32) -> RectI32 {
-    let max_avail_h = (screen.height - SCREEN_MARGIN * 2).max(PANEL_MIN_H);
-    let h = desired_h.clamp(PANEL_MIN_H, PANEL_MAX_H.min(max_avail_h));
-    let min_x = screen.x + SCREEN_MARGIN;
-    let max_x = (screen.right() - SCREEN_MARGIN - PANEL_W).max(min_x);
-    let min_y = screen.y + SCREEN_MARGIN;
-    let max_y = (screen.bottom() - SCREEN_MARGIN - h).max(min_y);
-    let right_x = anchor.right() + 14;
-    let left_x = anchor.x - 14 - PANEL_W;
-    let x = if right_x + PANEL_W <= screen.right() - SCREEN_MARGIN {
+fn compute_ocr_panel_rect(
+    anchor: RectI32,
+    screen: RectI32,
+    desired_logical_h: i32,
+    dpi_scale: f32,
+) -> RectI32 {
+    let margin = scale_i32(SCREEN_MARGIN, dpi_scale);
+    let panel_w = scale_i32(PANEL_W, dpi_scale).min((screen.width - margin * 2).max(260));
+    let min_h = scale_i32(PANEL_MIN_H, dpi_scale);
+    let max_h = scale_i32(PANEL_MAX_H, dpi_scale);
+    let desired_h = scale_i32(desired_logical_h, dpi_scale);
+    let max_avail_h = (screen.height - margin * 2).max(min_h.min(screen.height.max(160)));
+    let h = desired_h.clamp(min_h.min(max_avail_h), max_h.min(max_avail_h));
+    let gap = scale_i32(14, dpi_scale);
+    let min_x = screen.x + margin;
+    let max_x = (screen.right() - margin - panel_w).max(min_x);
+    let min_y = screen.y + margin;
+    let max_y = (screen.bottom() - margin - h).max(min_y);
+    let right_x = anchor.right() + gap;
+    let left_x = anchor.x - gap - panel_w;
+    let x = if right_x + panel_w <= screen.right() - margin {
         right_x
     } else if left_x >= min_x {
         left_x
     } else {
-        (anchor.x + (anchor.width - PANEL_W) / 2).clamp(min_x, max_x)
+        (anchor.x + (anchor.width - panel_w) / 2).clamp(min_x, max_x)
     };
     let y = anchor.y.clamp(min_y, max_y);
-    RectI32::new(x, y, PANEL_W, h)
+    RectI32::new(x, y, panel_w, h)
 }
 
-fn chrome_buttons(w: f32, h: f32) -> [WinBtn; 3] {
+fn chrome_buttons(w: f32, h: f32, dpi_scale: f32) -> [WinBtn; 3] {
+    let header_h = scale_f32(HEADER_H as f32, dpi_scale);
+    let footer_h = scale_f32(FOOTER_H as f32, dpi_scale);
+    let close_sz = scale_f32(24.0, dpi_scale);
     let close_top = WinBtn {
         kind: BtnKind::CloseTop,
-        x: w - 33.0,
-        y: (HEADER_H as f32 - 24.0) * 0.5,
-        w: 24.0,
-        h: 24.0,
+        x: w - scale_f32(33.0, dpi_scale),
+        y: (header_h - close_sz) * 0.5,
+        w: close_sz,
+        h: close_sz,
     };
-    let btn_h = 26.0_f32;
-    let btn_y = h - (FOOTER_H as f32) + ((FOOTER_H as f32) - btn_h) * 0.5;
-    let copy_w = 66.0;
-    let join_w = 72.0;
-    let copy_x = w - 12.0 - copy_w;
-    let join_x = copy_x - 8.0 - join_w;
+    let btn_h = scale_f32(26.0, dpi_scale);
+    let btn_y = h - footer_h + (footer_h - btn_h) * 0.5;
+    let copy_w = scale_f32(66.0, dpi_scale);
+    let join_w = scale_f32(72.0, dpi_scale);
+    let copy_x = w - scale_f32(12.0, dpi_scale) - copy_w;
+    let join_x = copy_x - scale_f32(8.0, dpi_scale) - join_w;
     [
         close_top,
         WinBtn {
@@ -535,7 +634,14 @@ unsafe extern "system" fn ocr_wnd_proc(
             let lx = screen_x - wr.left;
             let ly = screen_y - wr.top;
             let w = (rc.right - rc.left).max(1);
-            if (0..HEADER_H).contains(&ly) && lx < w - 40 {
+            let dpi_scale = if !ptr.is_null() {
+                unsafe { (*ptr).dpi_scale }
+            } else {
+                1.0
+            };
+            let header_px = scale_i32(HEADER_H, dpi_scale);
+            let close_guard = scale_i32(40, dpi_scale);
+            if (0..header_px).contains(&ly) && lx < w - close_guard {
                 return LRESULT(HTCAPTION as isize);
             }
             LRESULT(HTCLIENT as isize)
@@ -572,6 +678,7 @@ unsafe extern "system" fn ocr_wnd_proc(
             let btns = chrome_buttons(
                 (rc.right - rc.left).max(1) as f32,
                 (rc.bottom - rc.top).max(1) as f32,
+                st.dpi_scale,
             );
             let next_hover = btns.iter().find(|b| b.contains(x, y)).map(|b| b.kind);
             if st.hovered != next_hover {
@@ -597,6 +704,7 @@ unsafe extern "system" fn ocr_wnd_proc(
             let btns = chrome_buttons(
                 (rc.right - rc.left).max(1) as f32,
                 (rc.bottom - rc.top).max(1) as f32,
+                st.dpi_scale,
             );
             if let Some(btn) = btns.iter().find(|b| b.contains(x, y)) {
                 match btn.kind {
@@ -641,6 +749,11 @@ unsafe extern "system" fn ocr_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         },
+        WM_APP_OCR_CLOSE if !ptr.is_null() => unsafe {
+            let cb = (*ptr).callback.clone();
+            cb(OcrPanelAction::Close);
+            LRESULT(0)
+        },
         WM_PAINT if !ptr.is_null() => unsafe {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -678,32 +791,50 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
     let Some(mut pixmap) = Pixmap::new(w, h) else {
         return;
     };
+    let s = st.dpi_scale;
+    let header_px = scale_i32(HEADER_H, s);
+    let footer_px = scale_i32(FOOTER_H, s);
     pixmap.fill(to_skia(st.colors.canvas));
 
     // Utility header & footer strips.
-    fill_round_rect(&mut pixmap, 0.0, 0.0, w as f32, HEADER_H as f32, 0.0, st.colors.chrome_bar);
     fill_round_rect(
         &mut pixmap,
         0.0,
-        (h as i32 - FOOTER_H) as f32,
+        0.0,
         w as f32,
-        FOOTER_H as f32,
+        header_px as f32,
+        0.0,
+        st.colors.chrome_bar,
+    );
+    fill_round_rect(
+        &mut pixmap,
+        0.0,
+        (h as i32 - footer_px) as f32,
+        w as f32,
+        footer_px as f32,
         0.0,
         st.colors.chrome_bar,
     );
 
-    // 1px structural hairlines.
-    for y in [HEADER_H as f32, (h as i32 - FOOTER_H) as f32] {
+    // Structural hairlines.
+    for y in [header_px as f32, (h as i32 - footer_px) as f32] {
         let mut sep = PathBuilder::new();
         sep.move_to(0.0, y);
         sep.line_to(w as f32, y);
         if let Some(p) = sep.finish() {
-            stroke_path(&mut pixmap, &p, st.colors.hairline, 1.0);
+            stroke_path(&mut pixmap, &p, st.colors.hairline, scale_f32(1.0, s).max(1.0));
         }
     }
 
-    // Crisp 13x13 scan glyph in header.
-    draw_scan_glyph(&mut pixmap, 14.0, (HEADER_H as f32 - 13.0) * 0.5, st.colors.accent);
+    // Crisp vector scan glyph in header.
+    let glyph_sz = scale_f32(13.0, s);
+    draw_scan_glyph(
+        &mut pixmap,
+        scale_f32(14.0, s),
+        (header_px as f32 - glyph_sz) * 0.5,
+        s,
+        st.colors.accent,
+    );
 
     let mut texts: Vec<TextRun> = Vec::with_capacity(5);
     let title = match st.locale {
@@ -712,23 +843,23 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
     };
     texts.push(TextRun {
         text: title.to_string(),
-        rect: RectI32::new(33, 0, 120, HEADER_H),
+        rect: RectI32::new(scale_i32(33, s), 0, scale_i32(120, s), header_px),
         color: st.colors.ink,
-        font_px: 13,
+        font_px: scale_i32(13, s),
         weight: FW_SEMIBOLD.0 as i32,
         centered: false,
     });
 
     let meta = format_meta_caption(&st.status, st.locale);
-    let meta_x = if st.locale == UiLocale::ZhCn { 96 } else { 150 };
+    let meta_x = scale_i32(if st.locale == UiLocale::ZhCn { 96 } else { 150 }, s);
     texts.push(TextRun {
         text: meta,
-        rect: RectI32::new(meta_x, 0, 200, HEADER_H),
+        rect: RectI32::new(meta_x, 0, scale_i32(200, s), header_px),
         color: match &st.status {
             OcrPanelStatus::Error(_) => st.colors.danger,
             _ => st.colors.muted,
         },
-        font_px: 12,
+        font_px: scale_i32(12, s),
         weight: FW_NORMAL.0 as i32,
         centered: false,
     });
@@ -746,25 +877,28 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
     let note_x = if matches!(st.status, OcrPanelStatus::Ready { .. }) && st.copied_flash {
         draw_mini_check(
             &mut pixmap,
-            14.0,
-            (h as i32 - FOOTER_H) as f32 + FOOTER_H as f32 * 0.5,
+            scale_f32(14.0, s),
+            (h as i32 - footer_px) as f32 + footer_px as f32 * 0.5,
+            s,
             st.colors.accent,
         );
-        28
+        scale_i32(28, s)
     } else {
-        14
+        scale_i32(14, s)
     };
     texts.push(TextRun {
         text: footer_note.to_string(),
-        rect: RectI32::new(note_x, h as i32 - FOOTER_H, 260, FOOTER_H),
+        rect: RectI32::new(note_x, h as i32 - footer_px, scale_i32(260, s), footer_px),
         color: st.colors.muted,
-        font_px: 12,
+        font_px: scale_i32(12, s),
         weight: FW_NORMAL.0 as i32,
         centered: false,
     });
 
     let has_text = matches!(st.status, OcrPanelStatus::Ready { .. });
-    for btn in chrome_buttons(w as f32, h as f32) {
+    let btn_radius = scale_f32(6.0, s);
+    let btn_stroke = scale_f32(1.0, s).max(1.0);
+    for btn in chrome_buttons(w as f32, h as f32, s) {
         let hovered = st.hovered == Some(btn.kind);
         match btn.kind {
             BtnKind::CloseTop => {
@@ -780,13 +914,14 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
                 let fg = if hovered { st.colors.ink } else { st.colors.muted };
                 let cx = btn.x + btn.w * 0.5;
                 let cy = btn.y + btn.h * 0.5;
+                let arm = scale_f32(3.6, s);
                 let mut pb = PathBuilder::new();
-                pb.move_to(cx - 3.6, cy - 3.6);
-                pb.line_to(cx + 3.6, cy + 3.6);
-                pb.move_to(cx + 3.6, cy - 3.6);
-                pb.line_to(cx - 3.6, cy + 3.6);
+                pb.move_to(cx - arm, cy - arm);
+                pb.line_to(cx + arm, cy + arm);
+                pb.move_to(cx + arm, cy - arm);
+                pb.line_to(cx - arm, cy + arm);
                 if let Some(p) = pb.finish() {
-                    stroke_path(&mut pixmap, &p, fg, 1.35);
+                    stroke_path(&mut pixmap, &p, fg, scale_f32(1.35, s));
                 }
             }
             BtnKind::JoinLines => {
@@ -800,7 +935,7 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
                         btn.y,
                         btn.w,
                         btn.h,
-                        6.0,
+                        btn_radius,
                         ColorRgba::rgba(st.colors.accent.r, st.colors.accent.g, st.colors.accent.b, 36),
                     );
                     stroke_round_rect(
@@ -809,9 +944,9 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
                         btn.y,
                         btn.w,
                         btn.h,
-                        6.0,
+                        btn_radius,
                         ColorRgba::rgba(st.colors.accent.r, st.colors.accent.g, st.colors.accent.b, 120),
-                        1.0,
+                        btn_stroke,
                     );
                 } else {
                     fill_round_rect(
@@ -820,7 +955,7 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
                         btn.y,
                         btn.w,
                         btn.h,
-                        6.0,
+                        btn_radius,
                         if hovered {
                             st.colors.ghost_hover
                         } else {
@@ -833,9 +968,9 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
                         btn.y,
                         btn.w,
                         btn.h,
-                        6.0,
+                        btn_radius,
                         st.colors.ghost_border,
-                        1.0,
+                        btn_stroke,
                     );
                 }
                 let label = match st.locale {
@@ -862,7 +997,7 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
                     } else {
                         st.colors.ink
                     },
-                    font_px: 12,
+                    font_px: scale_i32(12, s),
                     weight: FW_MEDIUM.0 as i32,
                     centered: true,
                 });
@@ -875,7 +1010,7 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
                 } else {
                     (st.colors.accent, st.colors.on_accent)
                 };
-                fill_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, 6.0, fill);
+                fill_round_rect(&mut pixmap, btn.x, btn.y, btn.w, btn.h, btn_radius, fill);
                 let label = match st.locale {
                     UiLocale::ZhCn => "\u{590d}\u{5236}",
                     UiLocale::En => "Copy",
@@ -884,7 +1019,7 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
                     text: label.to_string(),
                     rect: RectI32::new(btn.x as i32, btn.y as i32, btn.w as i32, btn.h as i32),
                     color: fg,
-                    font_px: 12,
+                    font_px: scale_i32(12, s),
                     weight: FW_SEMIBOLD.0 as i32,
                     centered: true,
                 });
@@ -898,17 +1033,17 @@ fn paint_ocr_window(hdc: HDC, st: &mut OcrHwndState, w: u32, h: u32) {
         0.5,
         (w as f32 - 1.0).max(1.0),
         (h as f32 - 1.0).max(1.0),
-        8.0,
+        scale_f32(8.0, s),
         st.colors.outer_border,
-        1.0,
+        btn_stroke,
     );
 
     present_pixmap(hdc, pixmap.data(), w, h, &texts, &mut st.scratch_bgra);
 }
 
-fn draw_scan_glyph(pixmap: &mut Pixmap, x: f32, y: f32, color: ColorRgba) {
-    let s = 13.0_f32;
-    let c = 3.2_f32;
+fn draw_scan_glyph(pixmap: &mut Pixmap, x: f32, y: f32, dpi_scale: f32, color: ColorRgba) {
+    let s = scale_f32(13.0, dpi_scale);
+    let c = scale_f32(3.2, dpi_scale);
     let mut pb = PathBuilder::new();
     pb.move_to(x, y + c);
     pb.line_to(x, y);
@@ -922,22 +1057,28 @@ fn draw_scan_glyph(pixmap: &mut Pixmap, x: f32, y: f32, color: ColorRgba) {
     pb.move_to(x + s - c, y + s);
     pb.line_to(x + s, y + s);
     pb.line_to(x + s, y + s - c);
-    pb.move_to(x + 3.2, y + 5.0);
-    pb.line_to(x + s - 3.2, y + 5.0);
-    pb.move_to(x + 3.2, y + 8.2);
-    pb.line_to(x + s - 4.8, y + 8.2);
+    pb.move_to(x + scale_f32(3.2, dpi_scale), y + scale_f32(5.0, dpi_scale));
+    pb.line_to(
+        x + s - scale_f32(3.2, dpi_scale),
+        y + scale_f32(5.0, dpi_scale),
+    );
+    pb.move_to(x + scale_f32(3.2, dpi_scale), y + scale_f32(8.2, dpi_scale));
+    pb.line_to(
+        x + s - scale_f32(4.8, dpi_scale),
+        y + scale_f32(8.2, dpi_scale),
+    );
     if let Some(p) = pb.finish() {
-        stroke_path(pixmap, &p, color, 1.35);
+        stroke_path(pixmap, &p, color, scale_f32(1.35, dpi_scale));
     }
 }
 
-fn draw_mini_check(pixmap: &mut Pixmap, x: f32, cy: f32, color: ColorRgba) {
+fn draw_mini_check(pixmap: &mut Pixmap, x: f32, cy: f32, dpi_scale: f32, color: ColorRgba) {
     let mut pb = PathBuilder::new();
-    pb.move_to(x + 1.0, cy + 0.2);
-    pb.line_to(x + 3.8, cy + 3.0);
-    pb.line_to(x + 9.2, cy - 2.8);
+    pb.move_to(x + scale_f32(1.0, dpi_scale), cy + scale_f32(0.2, dpi_scale));
+    pb.line_to(x + scale_f32(3.8, dpi_scale), cy + scale_f32(3.0, dpi_scale));
+    pb.line_to(x + scale_f32(9.2, dpi_scale), cy - scale_f32(2.8, dpi_scale));
     if let Some(p) = pb.finish() {
-        stroke_path(pixmap, &p, color, 1.5);
+        stroke_path(pixmap, &p, color, scale_f32(1.5, dpi_scale));
     }
 }
 
