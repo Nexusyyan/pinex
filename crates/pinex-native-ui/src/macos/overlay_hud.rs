@@ -161,13 +161,8 @@ pub(crate) fn draw_overlay_surface(state: &OverlayRuntimeState, view_bounds: NSR
         }
 
         // Clean, crisp 2.0pt luminous accent border with a whisper-subtle outer shadow halo
-        // (clear on both light and dark surfaces without heavy double/triple-border clutter).
+        // (clear on both light and dark surfaces, leaving the snapped region 100% un-tinted).
         if sw > 0.0 && sh > 0.0 {
-            if *state.controller.phase() == CapturePhase::HoverSnap {
-                ns_color_with_alpha(state.palette.selection_border, 0.05).setFill();
-                NSBezierPath::fillRect(NSRect::new(NSPoint::new(sx, sy), NSSize::new(sw, sh)));
-            }
-
             NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.34).setStroke();
             let outer = NSBezierPath::bezierPathWithRect(NSRect::new(
                 NSPoint::new(sx - 1.0, sy - 1.0),

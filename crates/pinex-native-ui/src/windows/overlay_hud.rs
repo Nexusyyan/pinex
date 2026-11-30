@@ -285,17 +285,9 @@ fn draw_overlay_vector_hud(
             scrim_color,
         );
 
-        // 3. Clean, crisp 2.0px Fluent selection/snap border + subtle outer contrast hairline.
+        // 3. Clean, crisp 2.0px Fluent selection/snap border + subtle outer contrast hairline
+        // (leaving the snapped region 100% un-tinted).
         if sw > 0.0 && sh > 0.0 {
-            if *state.controller.phase() == CapturePhase::HoverSnap {
-                let tint = Color::from_rgba8(
-                    state.palette.selection_border.r,
-                    state.palette.selection_border.g,
-                    state.palette.selection_border.b,
-                    13,
-                );
-                fill_rect_color(pixmap, sx, sy, sw, sh, tint);
-            }
             stroke_rect_color(
                 pixmap,
                 sx - 1.0,
