@@ -53,8 +53,8 @@ use crate::toolbar::{HudPalette, UiLocale, UiPlatform, UiTheme};
 const FRAME_OUTSET: i32 = 6;
 const CONTROL_W: i32 = 486;
 const CONTROL_H: i32 = 42;
-const PREVIEW_W: i32 = 136;
-const PREVIEW_HEADER_H: i32 = 24;
+const PREVIEW_W: i32 = 168;
+const PREVIEW_HEADER_H: i32 = 26;
 const SCREEN_MARGIN: i32 = 10;
 const COLORKEY_MAGENTA: u32 = 0x00FF_00FF;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -92,6 +92,7 @@ struct ControlHwndState {
 }
 
 struct PreviewHwndState {
+    stitched_width: u32,
     stitched_height: u32,
     frames_stitched: u32,
     locale: UiLocale,
@@ -202,7 +203,7 @@ impl ScrollHudHwnd {
         }
 
         // 3. Click-through live side preview strip beside the scroll region (above Taskbar).
-        let prev_rect = compute_preview_rect(region, safe_bounds);
+        let prev_rect = compute_preview_rect(region, safe_bounds, ctrl_rect);
         let preview_hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
@@ -227,6 +228,7 @@ impl ScrollHudHwnd {
             format!("CreateWindowExW(preview) failed: {err}")
         })?;
         let prev_state = Box::new(PreviewHwndState {
+            stitched_width: initial.stitched_width,
             stitched_height: initial.stitched_height,
             frames_stitched: initial.frames_stitched,
             locale,
@@ -274,6 +276,7 @@ impl ScrollHudHwnd {
                 as *mut PreviewHwndState;
             if !ptr.is_null() {
                 unsafe {
+                    (*ptr).stitched_width = snapshot.stitched_width;
                     (*ptr).stitched_height = snapshot.stitched_height;
                     (*ptr).frames_stitched = snapshot.frames_stitched;
                     if let Some(buf) = preview {
@@ -386,9 +389,9 @@ fn compute_control_rect(region: RectI32, screen: RectI32) -> RectI32 {
     RectI32::new(x, y, CONTROL_W, CONTROL_H)
 }
 
-fn compute_preview_rect(region: RectI32, screen: RectI32) -> RectI32 {
+fn compute_preview_rect(region: RectI32, screen: RectI32, ctrl_rect: RectI32) -> RectI32 {
     let max_h = (screen.height - SCREEN_MARGIN * 2).max(160);
-    let h = region.height.clamp(180, 440).min(max_h);
+    let mut h = region.height.clamp(200, 540).min(max_h);
     let right_x = region.right() + 12;
     let left_x = region.x - 12 - PREVIEW_W;
     let x = if right_x + PREVIEW_W <= screen.right() - SCREEN_MARGIN {
@@ -399,7 +402,16 @@ fn compute_preview_rect(region: RectI32, screen: RectI32) -> RectI32 {
         (screen.right() - SCREEN_MARGIN - PREVIEW_W).max(screen.x + SCREEN_MARGIN)
     };
     let max_y = (screen.bottom() - SCREEN_MARGIN - h).max(screen.y + SCREEN_MARGIN);
-    let y = region.y.clamp(screen.y + SCREEN_MARGIN, max_y);
+    let mut y = region.y.clamp(screen.y + SCREEN_MARGIN, max_y);
+    let horiz_overlap = x < ctrl_rect.right() + 8 && x + PREVIEW_W > ctrl_rect.x - 8;
+    let vert_overlap = y < ctrl_rect.bottom() + 8 && y + h > ctrl_rect.y - 8;
+    if horiz_overlap && vert_overlap {
+        let above_space = ctrl_rect.y - 8 - (screen.y + SCREEN_MARGIN);
+        if above_space >= 150 {
+            h = h.min(above_space);
+            y = (ctrl_rect.y - 8 - h).max(screen.y + SCREEN_MARGIN);
+        }
+    }
     RectI32::new(x, y, PREVIEW_W, h)
 }
 
@@ -876,22 +888,118 @@ fn paint_preview_strip(hdc: HDC, st: &mut PreviewHwndState, w: u32, h: u32) {
         stroke_path(&mut pixmap, &path, ColorRgba::rgba(255, 255, 255, 32), 1.0);
     }
 
-    // Blit top-aligned downsampled preview strip inside the body below the header.
+    // Dark inner well framing the live full-width preview strip.
+    let body_x = 6_u32;
+    let body_y = (PREVIEW_HEADER_H + 6) as u32;
+    let avail_w = (w as i32 - 12).max(1) as f32;
+    let avail_h = (h as i32 - PREVIEW_HEADER_H - 12).max(1) as f32;
+    fill_round_rect(
+        &mut pixmap,
+        body_x as f32,
+        body_y as f32,
+        avail_w,
+        avail_h,
+        4.0,
+        ColorRgba::rgba(0x0B, 0x0D, 0x12, 0xFF),
+    );
+
+    // Blit full-width downsampled preview strip inside the body: grows downward while short,
+    // and auto-scrolls cleanly to the latest bottom edge once taller than the preview well.
+    let mut texts: Vec<TextRun> = Vec::with_capacity(2);
     if let Some(buf) = st.preview_rgba.as_ref() {
-        let avail_w = (w as i32 - 12).max(1) as f32;
-        let avail_h = (h as i32 - PREVIEW_HEADER_H - 12).max(1) as f32;
         let aspect = buf.width().max(1) as f32 / buf.height().max(1) as f32;
-        let mut draw_w = avail_w;
-        let mut draw_h = draw_w / aspect;
-        if draw_h > avail_h {
-            draw_h = avail_h;
-            draw_w = draw_h * aspect;
+        let full_draw_h = (avail_w / aspect).max(1.0);
+        let img_taller = full_draw_h > avail_h + 0.5;
+        let total_scaled_h = if st.stitched_width > 0 && st.stitched_height > 0 {
+            avail_w * (st.stitched_height as f32 / st.stitched_width as f32)
+        } else {
+            full_draw_h
+        };
+        let scrolled_past_top = img_taller || total_scaled_h > avail_h + 1.0;
+
+        let visible_h = full_draw_h.min(avail_h);
+        let src_y0 = if img_taller {
+            (buf.height() as f32) * (1.0 - avail_h / full_draw_h)
+        } else {
+            0.0
+        };
+        let src_y1 = buf.height() as f32;
+        let dw = avail_w.round().max(1.0) as u32;
+        let dh = visible_h.round().max(1.0) as u32;
+        blit_scaled_rgba_bilinear(
+            pixmap.data_mut(),
+            w,
+            h,
+            body_x,
+            body_y,
+            dw,
+            dh,
+            src_y0,
+            src_y1,
+            buf,
+        );
+
+        if scrolled_past_top {
+            for (band_idx, alpha) in [118_u8, 72, 36, 14].into_iter().enumerate() {
+                fill_round_rect(
+                    &mut pixmap,
+                    body_x as f32,
+                    body_y as f32 + (band_idx as f32) * 3.5,
+                    avail_w,
+                    3.6,
+                    0.0,
+                    ColorRgba::rgba(0x0B, 0x0D, 0x12, alpha),
+                );
+            }
+            let track_pad = 4.0_f32;
+            let track_h = (avail_h - track_pad * 2.0).max(14.0);
+            let visible_frac = (avail_h / total_scaled_h.max(avail_h)).clamp(0.08, 1.0);
+            let thumb_h = (track_h * visible_frac).clamp(16.0, track_h);
+            let thumb_x = body_x as f32 + avail_w - 5.5;
+            let thumb_y = body_y as f32 + avail_h - track_pad - thumb_h;
+            fill_round_rect(
+                &mut pixmap,
+                thumb_x - 0.75,
+                thumb_y - 0.75,
+                4.5,
+                thumb_h + 1.5,
+                2.2,
+                ColorRgba::rgba(0, 0, 0, 115),
+            );
+            fill_round_rect(
+                &mut pixmap,
+                thumb_x,
+                thumb_y,
+                3.0,
+                thumb_h,
+                1.5,
+                ColorRgba::rgba(0x29, 0xD1, 0x94, 230),
+            );
         }
-        let dst_x = (6.0 + (avail_w - draw_w) * 0.5).floor() as u32;
-        let dst_y = (PREVIEW_HEADER_H + 6) as u32;
-        let dw = draw_w.round().max(1.0) as u32;
-        let dh = draw_h.round().max(1.0) as u32;
-        blit_scaled_rgba(pixmap.data_mut(), w, h, dst_x, dst_y, dw, dh, buf);
+
+        stroke_round_rect(
+            &mut pixmap,
+            body_x as f32,
+            body_y as f32,
+            avail_w,
+            visible_h,
+            4.0,
+            ColorRgba::rgba(255, 255, 255, 36),
+            1.0,
+        );
+    } else {
+        let hint = match st.locale {
+            UiLocale::ZhCn => "\u{7b49}\u{5f85}\u{6eda}\u{52a8}...",
+            UiLocale::En => "Waiting...",
+        };
+        texts.push(TextRun {
+            text: hint.to_string(),
+            rect: RectI32::new(body_x as i32, body_y as i32, avail_w as i32, avail_h as i32),
+            color: ColorRgba::rgba(158, 168, 184, 215),
+            font_px: 12,
+            semibold: false,
+            centered: true,
+        });
     }
 
     let title = match st.locale {
@@ -910,20 +1018,20 @@ fn paint_preview_strip(hdc: HDC, st: &mut PreviewHwndState, w: u32, h: u32) {
             }
         }
     };
-    let texts = [TextRun {
+    texts.push(TextRun {
         text: title,
         rect: RectI32::new(4, 0, (w as i32 - 8).max(1), PREVIEW_HEADER_H),
         color: ColorRgba::rgba(245, 247, 250, 245),
         font_px: 12,
         semibold: true,
         centered: true,
-    }];
+    });
 
     present_pixmap_with_texts(hdc, pixmap.data(), w, h, &texts, &mut st.scratch_bgra);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blit_scaled_rgba(
+fn blit_scaled_rgba_bilinear(
     dst: &mut [u8],
     dst_w: u32,
     dst_h: u32,
@@ -931,6 +1039,8 @@ fn blit_scaled_rgba(
     oy: u32,
     dw: u32,
     dh: u32,
+    src_y0: f32,
+    src_y1: f32,
     src_buf: &RgbaBuffer,
 ) {
     let sw = src_buf.width();
@@ -941,18 +1051,39 @@ fn blit_scaled_rgba(
     let src = src_buf.pixels();
     let copy_w = dw.min(dst_w.saturating_sub(ox));
     let copy_h = dh.min(dst_h.saturating_sub(oy));
+    let y_span = (src_y1 - src_y0).max(1.0);
+    let max_sx = (sw - 1) as f32;
+    let max_sy = (sh - 1) as f32;
+
     for y in 0..copy_h {
-        let sy = (((u64::from(y) * u64::from(sh)) / u64::from(dh)).min(u64::from(sh - 1))) as usize;
+        let sy_f = (src_y0 + ((y as f32 + 0.5) * y_span / (dh as f32)) - 0.5).clamp(0.0, max_sy);
+        let y0 = sy_f.floor() as usize;
+        let y1 = (y0 + 1).min(sh as usize - 1);
+        let fy = sy_f - (y0 as f32);
         let dy = (oy + y) as usize;
         for x in 0..copy_w {
-            let sx = (((u64::from(x) * u64::from(sw)) / u64::from(dw)).min(u64::from(sw - 1)))
-                as usize;
-            let si = (sy * sw as usize + sx) * 4;
+            let sx_f = (((x as f32 + 0.5) * (sw as f32) / (dw as f32)) - 0.5).clamp(0.0, max_sx);
+            let x0 = sx_f.floor() as usize;
+            let x1 = (x0 + 1).min(sw as usize - 1);
+            let fx = sx_f - (x0 as f32);
+
+            let i00 = (y0 * sw as usize + x0) * 4;
+            let i10 = (y0 * sw as usize + x1) * 4;
+            let i01 = (y1 * sw as usize + x0) * 4;
+            let i11 = (y1 * sw as usize + x1) * 4;
             let di = (dy * dst_w as usize + (ox + x) as usize) * 4;
-            if si + 3 < src.len() && di + 3 < dst.len() {
-                dst[di] = src[si];
-                dst[di + 1] = src[si + 1];
-                dst[di + 2] = src[si + 2];
+            if i11 + 3 < src.len() && di + 3 < dst.len() {
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                for c in 0..3 {
+                    let v = (src[i00 + c] as f32) * w00
+                        + (src[i10 + c] as f32) * w10
+                        + (src[i01 + c] as f32) * w01
+                        + (src[i11 + c] as f32) * w11;
+                    dst[di + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
                 dst[di + 3] = 255;
             }
         }

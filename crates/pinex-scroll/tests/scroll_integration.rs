@@ -502,3 +502,151 @@ fn moving_scrollbar_thumb_on_right_edge_does_not_break_stitching() {
     }
     assert_eq!(stitcher.stats().stitched_height, content_h);
 }
+
+#[test]
+fn preview_thumbnail_survives_disk_spillover_and_auto_scrolls_full_width_tail() {
+    let width = 640u32;
+    let header_h = 36u32;
+    let footer_h = 28u32;
+    let body_h = 200u32;
+    let viewport_h = header_h + body_h + footer_h;
+    let content_h = 1600u32;
+
+    // Build a textured document with clear color bands so top vs bottom content is unmistakable:
+    // upper half tinted warm red, lower quarter tinted bright emerald.
+    let mut doc = build_synthetic_document(width, content_h);
+    for y in 0..content_h {
+        for x in 0..width {
+            let off = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            if y < 400 {
+                doc[off] = doc[off].saturating_add(90);
+                doc[off + 1] /= 3;
+                doc[off + 2] /= 3;
+            } else if y >= content_h - 300 {
+                doc[off] /= 3;
+                doc[off + 1] = doc[off + 1].saturating_add(90);
+                doc[off + 2] /= 2;
+            }
+        }
+    }
+
+    let mut stitcher = ScrollStitcher::new(StitchConfig {
+        max_ram_bytes: 256 * 1024,
+        ..StitchConfig::default()
+    });
+
+    let mut y = 0u32;
+    while y + body_h <= content_h {
+        let frame = render_viewport_frame(&doc, width, viewport_h, header_h, footer_h, y);
+        let outcome = stitcher.push_frame(&frame).expect("push frame");
+        assert!(
+            matches!(
+                outcome,
+                StitchFrameOutcome::Initialized | StitchFrameOutcome::Appended { .. }
+            ),
+            "unexpected outcome at y={y}: {outcome:?}"
+        );
+        y += 100;
+    }
+
+    let stats = stitcher.stats();
+    assert!(
+        stats.spilled_strips >= 3,
+        "expected aggressive disk spillover, got {:?}",
+        stats
+    );
+    assert_eq!(stats.stitched_height, header_h + content_h + footer_h);
+
+    // 1. Full-height preview must remain proportional and NEVER collapse to a thin sliver.
+    let tall_thumb = stitcher
+        .build_preview_thumbnail(312, 1120)
+        .expect("tall preview thumbnail");
+    let expected_h = ((f64::from(stats.stitched_height) * 312.0) / f64::from(width)).round() as u32;
+    assert_eq!(tall_thumb.width(), 312);
+    assert!(
+        tall_thumb.height().abs_diff(expected_h) <= 4,
+        "expected preview height near {expected_h}, got {}",
+        tall_thumb.height()
+    );
+
+    // 2. When constrained to a shorter preview viewport (160x200), preview MUST preserve full
+    //    width (160, never shrinking to a narrow toothpick) and show the latest bottom tail.
+    let cropped_thumb = stitcher
+        .build_preview_thumbnail(160, 200)
+        .expect("auto-scrolled tail preview");
+    assert_eq!(cropped_thumb.width(), 160);
+    assert_eq!(cropped_thumb.height(), 200);
+
+    // Sample the green-tinted lower body just above the sticky footer in the cropped tail.
+    let footer_preview_rows = ((f64::from(footer_h) * 160.0) / f64::from(width)).ceil() as u32;
+    let sample_y = cropped_thumb.height() - footer_preview_rows - 15;
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    for sx in 10..150u32 {
+        let px = cropped_thumb.get_pixel(sx, sample_y).expect("tail pixel");
+        sum_r += u64::from(px[0]);
+        sum_g += u64::from(px[1]);
+    }
+    assert!(
+        sum_g > sum_r + 2000,
+        "auto-scrolled bottom tail must show green lower content (sum_g={sum_g}, sum_r={sum_r})"
+    );
+}
+
+#[test]
+fn retina_scale_frame_zero_spillover_preserves_preview_and_trims_sticky_footer() {
+    // 2400x1200 RGBA = 11.52 MiB per frame -> Frame 0 + last_frame = 23.04 MiB > 12 MiB trigger!
+    let width = 2400u32;
+    let header_h = 48u32;
+    let footer_h = 40u32;
+    let body_h = 1112u32;
+    let viewport_h = header_h + body_h + footer_h;
+    let content_h = body_h + 600;
+    let doc = build_synthetic_document(width, content_h);
+
+    let mut stitcher = ScrollStitcher::new(StitchConfig::default());
+    let f0 = render_viewport_frame(&doc, width, viewport_h, header_h, footer_h, 0);
+    assert_eq!(
+        stitcher.push_frame(&f0).expect("push retina f0"),
+        StitchFrameOutcome::Initialized
+    );
+    assert!(
+        stitcher.stats().spilled_strips >= 1,
+        "Retina Frame 0 should spill upper rows under default 24 MiB RAM cap"
+    );
+
+    let thumb0 = stitcher
+        .build_preview_thumbnail(312, 1120)
+        .expect("Retina Frame 0 preview");
+    // Expected height: 1200 * (312 / 2400) = 156px (previously collapsed to 2px!).
+    assert_eq!(thumb0.width(), 312);
+    assert!(
+        thumb0.height().abs_diff(156) <= 3,
+        "Retina Frame 0 preview must stay ~156px tall, got {}x{}",
+        thumb0.width(),
+        thumb0.height()
+    );
+
+    let f1 = render_viewport_frame(&doc, width, viewport_h, header_h, footer_h, 300);
+    let out1 = stitcher.push_frame(&f1).expect("push retina f1");
+    assert!(
+        matches!(out1, StitchFrameOutcome::Appended { delta_px: 300, .. }),
+        "Retina Frame 1 must append 300px, got {out1:?}"
+    );
+    let stats1 = stitcher.stats();
+    assert_eq!(stats1.header_mask_px, header_h);
+    assert_eq!(stats1.footer_mask_px, footer_h);
+    assert_eq!(stats1.stitched_height, viewport_h + 300);
+
+    let thumb1 = stitcher
+        .build_preview_thumbnail(312, 1120)
+        .expect("Retina Frame 1 preview");
+    // Expected height: 1500 * (312 / 2400) = 195px.
+    assert_eq!(thumb1.width(), 312);
+    assert!(
+        thumb1.height().abs_diff(195) <= 4,
+        "Retina Frame 1 preview must grow smoothly to ~195px, got {}x{}",
+        thumb1.width(),
+        thumb1.height()
+    );
+}

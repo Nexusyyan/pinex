@@ -16,6 +16,10 @@ pub const DEFAULT_MAX_OUTPUT_DIMENSION: u32 = 30_000;
 const MAX_NCC_SAMPLES: usize = 192;
 /// Maximum fraction of frame height/width that may be auto-detected as sticky chrome.
 const MAX_STICKY_RATIO: f32 = 0.28;
+/// Maximum pixel width of the bounded incremental HUD preview strip (2x Retina for 156pt body).
+const PREVIEW_STRIP_MAX_WIDTH: u32 = 312;
+/// Maximum buffered rows in the incremental preview strip (~5.1 MiB absolute upper bound).
+const PREVIEW_STRIP_MAX_ROWS: u32 = 4096;
 
 /// Scroll capture axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -128,6 +132,13 @@ pub struct ScrollStitcher {
     /// Footer rows from the most recent frame, appended once at `finish()`.
     trailing_footer: Vec<u8>,
     trailing_footer_rows: u32,
+    /// Incremental area-averaged preview strip (vertical mode, completely immune to disk spillover).
+    preview_width: u32,
+    preview_pixels: Vec<u8>,
+    preview_rows: u32,
+    preview_accum: Vec<f64>,
+    preview_accum_weight: f64,
+    preview_body_src_rows: u32,
     frames_submitted: u32,
     frames_stitched: u32,
     duplicate_frames: u32,
@@ -165,6 +176,12 @@ impl ScrollStitcher {
             last_frame: None,
             trailing_footer: Vec::new(),
             trailing_footer_rows: 0,
+            preview_width: 0,
+            preview_pixels: Vec::new(),
+            preview_rows: 0,
+            preview_accum: Vec::new(),
+            preview_accum_weight: 0.0,
+            preview_body_src_rows: 0,
             frames_submitted: 0,
             frames_stitched: 0,
             duplicate_frames: 0,
@@ -177,10 +194,11 @@ impl ScrollStitcher {
         &self.spill_dir
     }
 
-    /// Returns current live RAM usage across in-memory committed strips, footer, and last frame.
+    /// Returns current live RAM usage across in-memory committed strips, preview strip, footer, and last frame.
     pub fn live_ram_bytes(&self) -> usize {
         self.in_mem_pixels.len()
             + self.trailing_footer.len()
+            + self.preview_pixels.len()
             + self.last_frame.as_ref().map_or(0, |f| f.pixels.len())
     }
 
@@ -250,9 +268,12 @@ impl ScrollStitcher {
             // Commit the entire first frame up to `height - footer_mask_px`.
             let initial_rows = canonical.height.saturating_sub(self.footer_mask_px);
             let row_bytes = (canonical.width as usize) * 4;
-            self.in_mem_pixels
-                .extend_from_slice(&canonical.pixels[..(initial_rows as usize) * row_bytes]);
+            let initial_slice = &canonical.pixels[..(initial_rows as usize) * row_bytes];
+            self.in_mem_pixels.extend_from_slice(initial_slice);
             self.in_mem_rows = initial_rows;
+
+            self.init_preview_strip(canonical.width);
+            self.append_preview_rows(initial_slice, initial_rows);
 
             self.update_trailing_footer(&canonical);
             self.last_frame = Some(canonical);
@@ -397,6 +418,7 @@ impl ScrollStitcher {
                     self.footer_mask_px,
                     prev,
                 );
+                self.trim_preview_tail_src_rows(trim_rows);
             }
 
             (
@@ -477,9 +499,10 @@ impl ScrollStitcher {
         // 5. Append only the newly revealed rows `[body_start + overlap_px .. body_end]`.
         let append_start = (body_start + overlap_px) as usize * row_bytes;
         let append_end = (body_end as usize) * row_bytes;
-        self.in_mem_pixels
-            .extend_from_slice(&canonical.pixels[append_start..append_end]);
+        let new_slice = &canonical.pixels[append_start..append_end];
+        self.in_mem_pixels.extend_from_slice(new_slice);
         self.in_mem_rows += delta_px;
+        self.append_preview_rows(new_slice, delta_px);
 
         self.update_trailing_footer(&canonical);
         self.last_frame = Some(canonical);
@@ -496,45 +519,115 @@ impl ScrollStitcher {
         })
     }
 
-    /// Builds a fast, bounded-RAM downsampled preview thumbnail of the stitched image tail
-    /// for live HUD feedback (vertical mode) without touching spilled strip files on disk.
+    /// Builds a crisp, bounded-RAM, full-width area-averaged preview thumbnail for live HUD
+    /// feedback (vertical mode) from the incremental preview strip.
+    ///
+    /// Immune to full-res disk spillover: returns the entire stitched preview while its
+    /// scaled height fits inside `max_h`, and auto-scrolls cleanly to the latest bottom-most
+    /// `max_h` rows once taller so text stays readable instead of shrinking into a thin bar.
     pub fn build_preview_thumbnail(&self, max_w: u32, max_h: u32) -> Option<RgbaBuffer> {
-        if self.frame_width == 0 || max_w == 0 || max_h == 0 || self.transposed_horizontal {
+        if self.frame_width == 0
+            || self.preview_width == 0
+            || max_w == 0
+            || max_h == 0
+            || self.transposed_horizontal
+        {
             return None;
         }
-        let avail_rows = self.in_mem_rows + self.trailing_footer_rows;
-        if avail_rows == 0 {
+
+        let strip_w = self.preview_width;
+        let strip_row_bytes = (strip_w as usize) * 4;
+
+        // Append any partial fractional accumulator row plus the downsampled trailing sticky footer
+        // into a small transient tail buffer without mutating stitcher state.
+        let mut tail_pixels: Vec<u8> = Vec::new();
+        let mut tail_rows: u32 = 0;
+        if self.preview_accum_weight > 0.05 && self.preview_accum.len() == strip_row_bytes {
+            tail_pixels.reserve(strip_row_bytes);
+            for &ch in &self.preview_accum {
+                tail_pixels.push((ch / self.preview_accum_weight).round().clamp(0.0, 255.0) as u8);
+            }
+            tail_rows += 1;
+        }
+        if self.trailing_footer_rows > 0 && !self.trailing_footer.is_empty() {
+            let footer_rows = append_box_downsampled_rows(
+                &self.trailing_footer,
+                self.frame_width,
+                self.trailing_footer_rows,
+                strip_w,
+                &mut tail_pixels,
+            );
+            tail_rows = tail_rows.saturating_add(footer_rows);
+        }
+
+        let total_strip_rows = self.preview_rows.saturating_add(tail_rows);
+        if total_strip_rows == 0 {
             return None;
         }
-        let src_w = self.frame_width;
-        let scale = (f64::from(max_w) / f64::from(src_w))
-            .min(f64::from(max_h) / f64::from(avail_rows))
-            .min(1.0);
-        let out_w = ((f64::from(src_w) * scale).round() as u32).max(1).min(max_w);
-        let out_h = ((f64::from(avail_rows) * scale).round() as u32)
-            .max(1)
-            .min(max_h);
+
+        let out_w = max_w.min(strip_w).max(1);
+        if out_w == strip_w {
+            // Fast path: direct zero-resampling copy of the bottom-most `max_h` pre-averaged rows.
+            let out_h = total_strip_rows.min(max_h);
+            let start_row = total_strip_rows - out_h;
+            let mut out = Vec::with_capacity((out_h as usize) * strip_row_bytes);
+            for row_idx in start_row..total_strip_rows {
+                let src_row = if row_idx < self.preview_rows {
+                    let off = (row_idx as usize) * strip_row_bytes;
+                    &self.preview_pixels[off..off + strip_row_bytes]
+                } else {
+                    let tail_idx = (row_idx - self.preview_rows) as usize;
+                    let off = tail_idx * strip_row_bytes;
+                    &tail_pixels[off..off + strip_row_bytes]
+                };
+                out.extend_from_slice(src_row);
+            }
+            return RgbaBuffer::from_raw(out_w, out_h, out).ok();
+        }
+
+        // General path (`out_w < strip_w`): 2D box-average downscale of the bottom visible window.
+        let scale_ratio = f64::from(out_w) / f64::from(strip_w);
+        let full_out_h = ((f64::from(total_strip_rows) * scale_ratio).round() as u32).max(1);
+        let out_h = full_out_h.min(max_h);
+        let src_y_span = (f64::from(out_h) / scale_ratio).min(f64::from(total_strip_rows));
+        let src_y_start = (f64::from(total_strip_rows) - src_y_span).max(0.0);
+        let inv_scale = f64::from(strip_w) / f64::from(out_w);
 
         let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-        let src_row_bytes = (src_w as usize) * 4;
+        let mut horz = vec![0.0_f64; (out_w as usize) * 4];
         for dy in 0..out_h {
-            let sy = (((u64::from(dy) * u64::from(avail_rows)) / u64::from(out_h)) as u32)
-                .min(avail_rows - 1);
-            let src_row = if sy < self.in_mem_rows {
-                let off = (sy as usize) * src_row_bytes;
-                &self.in_mem_pixels[off..off + src_row_bytes]
-            } else {
-                let fy = sy - self.in_mem_rows;
-                let off = (fy as usize) * src_row_bytes;
-                &self.trailing_footer[off..off + src_row_bytes]
-            };
-            let dst_row_off = (dy as usize) * (out_w as usize) * 4;
-            for dx in 0..out_w {
-                let sx = (((u64::from(dx) * u64::from(src_w)) / u64::from(out_w)) as u32)
-                    .min(src_w - 1);
-                let src_px = (sx as usize) * 4;
-                let dst_px = dst_row_off + (dx as usize) * 4;
-                out[dst_px..dst_px + 4].copy_from_slice(&src_row[src_px..src_px + 4]);
+            let y0 = src_y_start + f64::from(dy) * inv_scale;
+            let y1 = (src_y_start + f64::from(dy + 1) * inv_scale).min(f64::from(total_strip_rows));
+            let r0 = (y0.floor() as u32).min(total_strip_rows - 1);
+            let r1 = ((y1.ceil() as u32).min(total_strip_rows)).max(r0 + 1);
+            let mut acc = vec![0.0_f64; (out_w as usize) * 4];
+            let mut w_sum = 0.0_f64;
+            for r in r0..r1 {
+                let rw = (f64::from(r + 1).min(y1) - f64::from(r).max(y0)).max(0.0);
+                if rw <= 0.0 {
+                    continue;
+                }
+                let src_row = if r < self.preview_rows {
+                    let off = (r as usize) * strip_row_bytes;
+                    &self.preview_pixels[off..off + strip_row_bytes]
+                } else {
+                    let tail_idx = (r - self.preview_rows) as usize;
+                    let off = tail_idx * strip_row_bytes;
+                    &tail_pixels[off..off + strip_row_bytes]
+                };
+                downsample_row_horizontal(src_row, strip_w, out_w, &mut horz);
+                for (dst_c, &src_c) in acc.iter_mut().zip(horz.iter()) {
+                    *dst_c += src_c * rw;
+                }
+                w_sum += rw;
+            }
+            let dst_off = (dy as usize) * (out_w as usize) * 4;
+            let norm = if w_sum > 0.0 { w_sum } else { 1.0 };
+            for (dst_b, &val) in out[dst_off..dst_off + (out_w as usize) * 4]
+                .iter_mut()
+                .zip(acc.iter())
+            {
+                *dst_b = (val / norm).round().clamp(0.0, 255.0) as u8;
             }
         }
         RgbaBuffer::from_raw(out_w, out_h, out).ok()
@@ -677,15 +770,111 @@ impl ScrollStitcher {
         );
     }
 
+    fn init_preview_strip(&mut self, frame_width: u32) {
+        self.preview_pixels.clear();
+        self.preview_rows = 0;
+        self.preview_accum.clear();
+        self.preview_accum_weight = 0.0;
+        self.preview_body_src_rows = 0;
+        if self.transposed_horizontal || frame_width == 0 {
+            self.preview_width = 0;
+            return;
+        }
+        let pw = frame_width.clamp(1, PREVIEW_STRIP_MAX_WIDTH);
+        self.preview_width = pw;
+        self.preview_accum = vec![0.0; (pw as usize) * 4];
+    }
+
+    fn append_preview_rows(&mut self, pixels: &[u8], row_count: u32) {
+        if self.transposed_horizontal
+            || self.preview_width == 0
+            || self.frame_width == 0
+            || row_count == 0
+        {
+            return;
+        }
+        let src_w = self.frame_width;
+        let dst_w = self.preview_width;
+        let src_row_bytes = (src_w as usize) * 4;
+        let dst_row_bytes = (dst_w as usize) * 4;
+        if pixels.len() < (row_count as usize) * src_row_bytes {
+            return;
+        }
+        if self.preview_accum.len() != dst_row_bytes {
+            self.preview_accum.resize(dst_row_bytes, 0.0);
+        }
+
+        let rows_per_out = f64::from(src_w) / f64::from(dst_w);
+        let mut horz = vec![0.0_f64; dst_row_bytes];
+
+        for r in 0..row_count as usize {
+            let src_row = &pixels[r * src_row_bytes..(r + 1) * src_row_bytes];
+            downsample_row_horizontal(src_row, src_w, dst_w, &mut horz);
+            let mut rem = 1.0_f64;
+            while rem > 1e-9 {
+                let need = (rows_per_out - self.preview_accum_weight).max(0.0);
+                let take = rem.min(need);
+                for (acc, &val) in self.preview_accum.iter_mut().zip(horz.iter()) {
+                    *acc += val * take;
+                }
+                self.preview_accum_weight += take;
+                rem -= take;
+                if self.preview_accum_weight + 1e-9 >= rows_per_out {
+                    self.preview_pixels.reserve(dst_row_bytes);
+                    for &acc in &self.preview_accum {
+                        self.preview_pixels
+                            .push((acc / rows_per_out).round().clamp(0.0, 255.0) as u8);
+                    }
+                    self.preview_rows = self.preview_rows.saturating_add(1);
+                    self.preview_accum.fill(0.0);
+                    self.preview_accum_weight = 0.0;
+                }
+            }
+        }
+
+        self.preview_body_src_rows = self.preview_body_src_rows.saturating_add(row_count);
+        if self.preview_rows > PREVIEW_STRIP_MAX_ROWS {
+            let drop_rows = self.preview_rows - PREVIEW_STRIP_MAX_ROWS;
+            let drop_bytes = (drop_rows as usize) * dst_row_bytes;
+            self.preview_pixels.drain(..drop_bytes);
+            self.preview_rows = PREVIEW_STRIP_MAX_ROWS;
+        }
+    }
+
+    fn trim_preview_tail_src_rows(&mut self, trim_src_rows: u32) {
+        if self.transposed_horizontal
+            || self.preview_width == 0
+            || self.frame_width == 0
+            || trim_src_rows == 0
+        {
+            return;
+        }
+        let rows_per_out = f64::from(self.frame_width) / f64::from(self.preview_width);
+        let keep_src = self.preview_body_src_rows.saturating_sub(trim_src_rows);
+        let keep_rows = ((f64::from(keep_src) / rows_per_out).floor() as u32).min(self.preview_rows);
+        let dst_row_bytes = (self.preview_width as usize) * 4;
+        self.preview_pixels
+            .truncate((keep_rows as usize) * dst_row_bytes);
+        self.preview_rows = keep_rows;
+        self.preview_accum.fill(0.0);
+        self.preview_accum_weight = 0.0;
+        self.preview_body_src_rows = keep_src;
+    }
+
     fn maybe_spill_to_disk(&mut self) -> Result<(), ScrollError> {
         let row_bytes = (self.frame_width as usize) * 4;
         if row_bytes == 0 {
             return Ok(());
         }
 
-        // Keep at most `keep_tail_rows` in RAM for seam blending; spill older rows once
-        // total live RAM crosses half of `max_ram_bytes`.
-        let keep_tail_rows = self.config.seam_blend_px.max(16);
+        // Keep at most `keep_tail_rows` in RAM for seam blending (and keep enough Frame-0 tail
+        // rows until sticky footer detection locks on the first confirmed scroll step).
+        let sticky_reserve = if self.sticky_locked {
+            0
+        } else {
+            ((self.frame_height as f32) * MAX_STICKY_RATIO).ceil() as u32
+        };
+        let keep_tail_rows = self.config.seam_blend_px.max(16).max(sticky_reserve);
         let spill_trigger = (self.config.max_ram_bytes / 2).max(row_bytes * 32);
 
         if self.live_ram_bytes() < spill_trigger || self.in_mem_rows <= keep_tail_rows {
@@ -755,6 +944,107 @@ fn copy_trailing_footer(
     trailing_footer.clear();
     trailing_footer.extend_from_slice(&frame.pixels[offset..]);
     *trailing_footer_rows = footer_mask_px;
+}
+
+/// Exact area-averaged horizontal downsampler from `src_w` to `dst_w` (`dst_w <= src_w`).
+fn downsample_row_horizontal(src_row: &[u8], src_w: u32, dst_w: u32, out: &mut [f64]) {
+    let sw = src_w as usize;
+    let dw = dst_w as usize;
+    if sw == 0 || dw == 0 {
+        return;
+    }
+    if dw == sw {
+        for (dst, &src) in out.iter_mut().zip(src_row.iter()) {
+            *dst = f64::from(src);
+        }
+        return;
+    }
+    let scale = (sw as f64) / (dw as f64);
+    for dx in 0..dw {
+        let x0 = (dx as f64) * scale;
+        let x1 = ((dx + 1) as f64) * scale;
+        let i0 = (x0.floor() as usize).min(sw - 1);
+        let i1 = ((x1.ceil() as usize).min(sw)).max(i0 + 1);
+        let mut r = 0.0_f64;
+        let mut g = 0.0_f64;
+        let mut b = 0.0_f64;
+        let mut a = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        for sx in i0..i1 {
+            let cov = (((sx + 1) as f64).min(x1) - (sx as f64).max(x0)).max(0.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let off = sx * 4;
+            r += f64::from(src_row[off]) * cov;
+            g += f64::from(src_row[off + 1]) * cov;
+            b += f64::from(src_row[off + 2]) * cov;
+            a += f64::from(src_row[off + 3]) * cov;
+            w_sum += cov;
+        }
+        let norm = if w_sum > 0.0 { w_sum } else { 1.0 };
+        let dst_off = dx * 4;
+        out[dst_off] = r / norm;
+        out[dst_off + 1] = g / norm;
+        out[dst_off + 2] = b / norm;
+        out[dst_off + 3] = a / norm;
+    }
+}
+
+/// Box-downsamples a rectangular RGBA slice (`src_w x src_rows`) to `dst_w` preserving 1:1 aspect,
+/// appending the resulting RGBA rows to `out` and returning how many output rows were written.
+fn append_box_downsampled_rows(
+    src_pixels: &[u8],
+    src_w: u32,
+    src_rows: u32,
+    dst_w: u32,
+    out: &mut Vec<u8>,
+) -> u32 {
+    if src_w == 0 || src_rows == 0 || dst_w == 0 {
+        return 0;
+    }
+    let src_row_bytes = (src_w as usize) * 4;
+    let dst_row_bytes = (dst_w as usize) * 4;
+    if src_pixels.len() < (src_rows as usize) * src_row_bytes {
+        return 0;
+    }
+    let rows_per_out = f64::from(src_w) / f64::from(dst_w);
+    let mut horz = vec![0.0_f64; dst_row_bytes];
+    let mut accum = vec![0.0_f64; dst_row_bytes];
+    let mut weight = 0.0_f64;
+    let mut emitted = 0u32;
+
+    for r in 0..src_rows as usize {
+        let src_row = &src_pixels[r * src_row_bytes..(r + 1) * src_row_bytes];
+        downsample_row_horizontal(src_row, src_w, dst_w, &mut horz);
+        let mut rem = 1.0_f64;
+        while rem > 1e-9 {
+            let need = (rows_per_out - weight).max(0.0);
+            let take = rem.min(need);
+            for (acc, &val) in accum.iter_mut().zip(horz.iter()) {
+                *acc += val * take;
+            }
+            weight += take;
+            rem -= take;
+            if weight + 1e-9 >= rows_per_out {
+                out.reserve(dst_row_bytes);
+                for &acc in &accum {
+                    out.push((acc / rows_per_out).round().clamp(0.0, 255.0) as u8);
+                }
+                emitted += 1;
+                accum.fill(0.0);
+                weight = 0.0;
+            }
+        }
+    }
+    if weight > 0.05 {
+        out.reserve(dst_row_bytes);
+        for &acc in &accum {
+            out.push((acc / weight).round().clamp(0.0, 255.0) as u8);
+        }
+        emitted += 1;
+    }
+    emitted
 }
 
 /// Excludes the narrow right-edge vertical scrollbar gutter during vertical alignment so

@@ -858,7 +858,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                 );
                 if grew {
                     at_bottom = false;
-                    let preview = scroll_loop.build_preview_thumbnail(260, 840);
+                    let preview = scroll_loop.build_preview_thumbnail(312, 1120);
                     let snap = ScrollHudSnapshot {
                         stitched_width: stats.stitched_width,
                         stitched_height: stats.stitched_height,

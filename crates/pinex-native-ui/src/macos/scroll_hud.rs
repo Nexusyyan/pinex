@@ -15,14 +15,15 @@ use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSBackingStoreType, NSBezierPath, NSColor, NSCursor, NSEvent, NSFont, NSFontAttributeName,
-    NSFontWeightMedium, NSFontWeightSemibold, NSForegroundColorAttributeName, NSLineCapStyle,
-    NSLineJoinStyle, NSPanel, NSScreen, NSStatusWindowLevel, NSStringDrawing, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSFontWeightMedium, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext,
+    NSLineCapStyle, NSLineJoinStyle, NSPanel, NSScreen, NSStatusWindowLevel, NSStringDrawing,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
 use objc2_foundation::{MainThreadMarker, NSDictionary, NSPoint, NSRect, NSSize, NSString};
-use objc2_quartz_core::{CALayer, CATransaction, kCAFilterLinear, kCAGravityResize};
 use pinex_canvas::doc::ColorRgba;
 use pinex_core::geometry::RectI32;
 use pinex_core::image_buf::RgbaBuffer;
@@ -38,8 +39,8 @@ use crate::toolbar::{HudPalette, UiLocale, UiPlatform, UiTheme};
 const FRAME_OUTSET: i32 = 6;
 const CONTROL_W: i32 = 486;
 const CONTROL_H: i32 = 42;
-const PREVIEW_W: i32 = 136;
-const PREVIEW_HEADER_H: f64 = 24.0;
+const PREVIEW_W: i32 = 168;
+const PREVIEW_HEADER_H: f64 = 26.0;
 const SCREEN_MARGIN: i32 = 10;
 
 define_class!(
@@ -273,15 +274,17 @@ impl PinexScrollControlView {
 }
 
 struct PreviewChromeState {
+    stitched_width: u32,
     stitched_height: u32,
     frames_stitched: u32,
     locale: UiLocale,
+    preview_image: Option<CFRetained<CGImage>>,
+    preview_w: u32,
+    preview_h: u32,
 }
 
 struct PreviewChromeIvars {
     state: RefCell<PreviewChromeState>,
-    image_host: Retained<NSView>,
-    image_layer: Retained<CALayer>,
 }
 
 define_class!(
@@ -304,11 +307,8 @@ define_class!(
                 let bounds = self.bounds();
 
                 let bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 8.0, 8.0);
-                NSColor::colorWithRed_green_blue_alpha(0.09, 0.10, 0.12, 0.90).setFill();
+                NSColor::colorWithRed_green_blue_alpha(0.09, 0.10, 0.12, 0.92).setFill();
                 bg.fill();
-                NSColor::colorWithRed_green_blue_alpha(1.0, 1.0, 1.0, 0.16).setStroke();
-                bg.setLineWidth(1.0);
-                bg.stroke();
 
                 let title = match st.locale {
                     UiLocale::ZhCn => {
@@ -346,94 +346,209 @@ define_class!(
                 sep.moveToPoint(NSPoint::new(6.0, PREVIEW_HEADER_H));
                 sep.lineToPoint(NSPoint::new(bounds.size.width - 6.0, PREVIEW_HEADER_H));
                 sep.stroke();
+
+                // Dark inner well framing the live full-width preview strip.
+                let body_rect = NSRect::new(
+                    NSPoint::new(6.0, PREVIEW_HEADER_H + 6.0),
+                    NSSize::new(
+                        (bounds.size.width - 12.0).max(16.0),
+                        (bounds.size.height - PREVIEW_HEADER_H - 12.0).max(16.0),
+                    ),
+                );
+                let well =
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(body_rect, 4.0, 4.0);
+                NSColor::colorWithRed_green_blue_alpha(0.04, 0.05, 0.07, 0.92).setFill();
+                well.fill();
+
+                if let Some(cg_img) = st.preview_image.as_ref() {
+                    let avail_w = body_rect.size.width;
+                    let avail_h = body_rect.size.height;
+                    let aspect = f64::from(st.preview_w.max(1)) / f64::from(st.preview_h.max(1));
+                    let draw_w = avail_w;
+                    let draw_h = (draw_w / aspect).max(1.0);
+                    let img_taller = draw_h > avail_h + 0.5;
+                    let total_scaled_h = if st.stitched_width > 0 && st.stitched_height > 0 {
+                        avail_w * f64::from(st.stitched_height) / f64::from(st.stitched_width)
+                    } else {
+                        draw_h
+                    };
+                    let scrolled_past_top = img_taller || total_scaled_h > avail_h + 1.0;
+                    // Grow downward from top while short; pin latest bottom edge once taller.
+                    let draw_y = if img_taller {
+                        body_rect.origin.y + avail_h - draw_h
+                    } else {
+                        body_rect.origin.y
+                    };
+                    let visible_h = draw_h.min(avail_h);
+
+                    let visible_rect =
+                        NSRect::new(body_rect.origin, NSSize::new(avail_w, visible_h));
+
+                    NSGraphicsContext::saveGraphicsState_class();
+                    let clip_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        visible_rect,
+                        4.0,
+                        4.0,
+                    );
+                    clip_path.addClip();
+                    if let Some(ns_ctx) = NSGraphicsContext::currentContext() {
+                        let cg_ctx = ns_ctx.CGContext();
+                        // Compensate for flipped NSView (+Y down) so row 0 renders at the top.
+                        CGContext::translate_ctm(
+                            Some(&cg_ctx),
+                            body_rect.origin.x,
+                            draw_y + draw_h,
+                        );
+                        CGContext::scale_ctm(Some(&cg_ctx), 1.0, -1.0);
+                        CGContext::set_interpolation_quality(
+                            Some(&cg_ctx),
+                            CGInterpolationQuality::High,
+                        );
+                        CGContext::draw_image(
+                            Some(&cg_ctx),
+                            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(draw_w, draw_h)),
+                            Some(cg_img),
+                        );
+                    }
+                    NSGraphicsContext::restoreGraphicsState_class();
+
+                    // When scrolled past the preview well height, draw a subtle top fade veil
+                    // and a bottom-pinned right-edge mini scrollbar thumb showing total length.
+                    if scrolled_past_top {
+                        NSGraphicsContext::saveGraphicsState_class();
+                        let fade_clip = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                            body_rect,
+                            4.0,
+                            4.0,
+                        );
+                        fade_clip.addClip();
+                        for (band_idx, alpha) in [0.46_f64, 0.28, 0.14, 0.05].into_iter().enumerate()
+                        {
+                            NSColor::colorWithRed_green_blue_alpha(0.04, 0.05, 0.07, alpha)
+                                .setFill();
+                            let band = NSRect::new(
+                                NSPoint::new(
+                                    body_rect.origin.x,
+                                    body_rect.origin.y + (band_idx as f64) * 3.5,
+                                ),
+                                NSSize::new(avail_w, 3.6),
+                            );
+                            NSBezierPath::fillRect(band);
+                        }
+
+                        let track_pad = 4.0;
+                        let track_h = (avail_h - track_pad * 2.0).max(14.0);
+                        let visible_frac =
+                            (avail_h / total_scaled_h.max(avail_h)).clamp(0.08, 1.0);
+                        let thumb_h = (track_h * visible_frac).clamp(16.0, track_h);
+                        let thumb_rect = NSRect::new(
+                            NSPoint::new(
+                                body_rect.origin.x + avail_w - 5.5,
+                                body_rect.origin.y + avail_h - track_pad - thumb_h,
+                            ),
+                            NSSize::new(3.0, thumb_h),
+                        );
+                        let thumb_halo = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                            NSRect::new(
+                                NSPoint::new(thumb_rect.origin.x - 0.75, thumb_rect.origin.y - 0.75),
+                                NSSize::new(thumb_rect.size.width + 1.5, thumb_rect.size.height + 1.5),
+                            ),
+                            2.2,
+                            2.2,
+                        );
+                        NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.45).setFill();
+                        thumb_halo.fill();
+                        let thumb = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                            thumb_rect,
+                            1.5,
+                            1.5,
+                        );
+                        NSColor::colorWithRed_green_blue_alpha(0.16, 0.82, 0.58, 0.90).setFill();
+                        thumb.fill();
+                        NSGraphicsContext::restoreGraphicsState_class();
+                    }
+
+                    // Crisp subtle frame around the rendered preview strip.
+                    let img_outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        NSRect::new(body_rect.origin, NSSize::new(avail_w, visible_h)),
+                        4.0,
+                        4.0,
+                    );
+                    NSColor::colorWithRed_green_blue_alpha(1.0, 1.0, 1.0, 0.14).setStroke();
+                    img_outline.setLineWidth(0.75);
+                    img_outline.stroke();
+                } else {
+                    let hint = match st.locale {
+                        UiLocale::ZhCn => "\u{7b49}\u{5f85}\u{6eda}\u{52a8}...",
+                        UiLocale::En => "Waiting...",
+                    };
+                    let hint_font = NSFont::systemFontOfSize_weight(10.5, unsafe {
+                        NSFontWeightMedium
+                    });
+                    let hint_fg = NSColor::colorWithRed_green_blue_alpha(0.62, 0.66, 0.72, 0.85);
+                    let hsz = measure_text(hint, &hint_font, &hint_fg);
+                    draw_text_at(
+                        hint,
+                        body_rect.origin.x + (body_rect.size.width - hsz.width) * 0.5,
+                        body_rect.origin.y + (body_rect.size.height - hsz.height) * 0.5,
+                        &hint_font,
+                        &hint_fg,
+                    );
+                }
+
+                // Crisp outer card stroke.
+                let outer_border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    NSRect::new(
+                        NSPoint::new(0.5, 0.5),
+                        NSSize::new(
+                            (bounds.size.width - 1.0).max(1.0),
+                            (bounds.size.height - 1.0).max(1.0),
+                        ),
+                    ),
+                    8.0,
+                    8.0,
+                );
+                NSColor::colorWithRed_green_blue_alpha(1.0, 1.0, 1.0, 0.18).setStroke();
+                outer_border.setLineWidth(1.0);
+                outer_border.stroke();
             });
         }
     }
 );
 
 impl PinexScrollPreviewView {
-    fn new(
-        mtm: MainThreadMarker,
-        frame: NSRect,
-        locale: UiLocale,
-        scale: CGFloat,
-    ) -> Retained<Self> {
-        // Host a dedicated child CALayer inside an unflipped NSView so AppKit never clears
-        // layer.contents and Core Animation always renders the stitched strip right-side-up.
-        let img_rect = NSRect::new(
-            NSPoint::new(6.0, PREVIEW_HEADER_H + 6.0),
-            NSSize::new(
-                (frame.size.width - 12.0).max(16.0),
-                (frame.size.height - PREVIEW_HEADER_H - 12.0).max(16.0),
-            ),
-        );
-        let image_host = NSView::initWithFrame(mtm.alloc(), img_rect);
-        image_host.setWantsLayer(true);
-
-        let image_layer = CALayer::new();
-        image_layer.setFrame(CGRect::new(
-            CGPoint::new(0.0, img_rect.size.height),
-            CGSize::new(img_rect.size.width, 0.0),
-        ));
-        image_layer.setContentsScale(scale);
-        image_layer.setContentsGravity(unsafe { kCAGravityResize });
-        image_layer.setMinificationFilter(unsafe { kCAFilterLinear });
-        image_layer.setMagnificationFilter(unsafe { kCAFilterLinear });
-        image_layer.setCornerRadius(4.0);
-        image_layer.setMasksToBounds(true);
-
-        if let Some(host_layer) = image_host.layer() {
-            host_layer.setContentsScale(scale);
-            host_layer.addSublayer(&image_layer);
-        }
-
+    fn new(mtm: MainThreadMarker, frame: NSRect, locale: UiLocale) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(PreviewChromeIvars {
             state: RefCell::new(PreviewChromeState {
+                stitched_width: 0,
                 stitched_height: 0,
                 frames_stitched: 0,
                 locale,
+                preview_image: None,
+                preview_w: 0,
+                preview_h: 0,
             }),
-            image_host: image_host.clone(),
-            image_layer,
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
-        view.addSubview(&image_host);
         view
     }
 
-    fn set_preview_cg_image(&self, cg_img: &objc2_core_graphics::CGImage, img_w: u32, img_h: u32) {
-        let host_bounds = self.ivars().image_host.bounds();
-        let avail_w = host_bounds.size.width.max(1.0);
-        let avail_h = host_bounds.size.height.max(1.0);
-        let aspect = f64::from(img_w.max(1)) / f64::from(img_h.max(1));
-        let mut draw_w = avail_w;
-        let mut draw_h = draw_w / aspect;
-        if draw_h > avail_h {
-            draw_h = avail_h;
-            draw_w = draw_h * aspect;
-        }
-        let x = ((avail_w - draw_w) * 0.5).floor();
-        let y = (avail_h - draw_h).floor();
-
-        let obj: &AnyObject = unsafe { &*(std::ptr::from_ref(cg_img).cast::<AnyObject>()) };
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        let layer = &self.ivars().image_layer;
-        layer.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(draw_w, draw_h)));
-        unsafe {
-            layer.setContents(Some(obj));
-        }
-        CATransaction::commit();
+    fn set_preview_cg_image(&self, cg_img: CFRetained<CGImage>, img_w: u32, img_h: u32) {
+        let mut st = self.ivars().state.borrow_mut();
+        st.preview_image = Some(cg_img);
+        st.preview_w = img_w;
+        st.preview_h = img_h;
     }
 
     fn clear_preview(&self) {
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        unsafe {
-            self.ivars().image_layer.setContents(None);
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            st.preview_image = None;
+            st.preview_w = 0;
+            st.preview_h = 0;
         }
-        CATransaction::commit();
+        self.setNeedsDisplay(true);
     }
 }
 
@@ -519,13 +634,13 @@ impl PinexScrollHud {
             control_panel.orderFrontRegardless();
 
             // 3. Live floating side preview strip right beside the scroll region (above Dock).
-            let prev_cg = compute_preview_rect(region, safe_bounds);
+            let prev_cg = compute_preview_rect(region, safe_bounds, ctrl_cg);
             let prev_rect = cg_rect_to_appkit_rect(prev_cg, primary_h);
             let preview_panel = make_floating_panel(mtm, prev_rect, true);
             preview_panel.setHasShadow(true);
             let local_prev = NSRect::new(NSPoint::new(0.0, 0.0), prev_rect.size);
 
-            let preview_view = PinexScrollPreviewView::new(mtm, local_prev, locale, scale);
+            let preview_view = PinexScrollPreviewView::new(mtm, local_prev, locale);
             preview_panel.setContentView(Some(&preview_view));
             if let Some(layer) = preview_view.layer() {
                 layer.setContentsScale(scale);
@@ -566,6 +681,7 @@ impl PinexScrollHud {
 
             {
                 let mut prev_st = self.preview_view.ivars().state.borrow_mut();
+                prev_st.stitched_width = snapshot.stitched_width;
                 prev_st.stitched_height = snapshot.stitched_height;
                 prev_st.frames_stitched = snapshot.frames_stitched;
             }
@@ -573,7 +689,7 @@ impl PinexScrollHud {
                 && let Some(cg_img) = rgba_buffer_to_cg_image(buf, true)
             {
                 self.preview_view
-                    .set_preview_cg_image(&cg_img, buf.width(), buf.height());
+                    .set_preview_cg_image(cg_img, buf.width(), buf.height());
             }
             self.preview_view.setNeedsDisplay(true);
         });
@@ -649,8 +765,9 @@ fn compute_control_rect(region: RectI32, screen: RectI32) -> RectI32 {
     RectI32::new(x, y, CONTROL_W, CONTROL_H)
 }
 
-fn compute_preview_rect(region: RectI32, screen: RectI32) -> RectI32 {
-    let h = region.height.clamp(180, 440).min(screen.height - SCREEN_MARGIN * 2);
+fn compute_preview_rect(region: RectI32, screen: RectI32, ctrl_rect: RectI32) -> RectI32 {
+    let max_h = (screen.height - SCREEN_MARGIN * 2).max(160);
+    let mut h = region.height.clamp(200, 540).min(max_h);
     let right_x = region.right() + 12;
     let left_x = region.x - 12 - PREVIEW_W;
     let x = if right_x + PREVIEW_W <= screen.right() - SCREEN_MARGIN {
@@ -660,9 +777,19 @@ fn compute_preview_rect(region: RectI32, screen: RectI32) -> RectI32 {
     } else {
         (screen.right() - SCREEN_MARGIN - PREVIEW_W).max(screen.x + SCREEN_MARGIN)
     };
-    let y = region
-        .y
-        .clamp(screen.y + SCREEN_MARGIN, (screen.bottom() - SCREEN_MARGIN - h).max(screen.y + SCREEN_MARGIN));
+    let mut y = region.y.clamp(
+        screen.y + SCREEN_MARGIN,
+        (screen.bottom() - SCREEN_MARGIN - h).max(screen.y + SCREEN_MARGIN),
+    );
+    let horiz_overlap = x < ctrl_rect.right() + 8 && x + PREVIEW_W > ctrl_rect.x - 8;
+    let vert_overlap = y < ctrl_rect.bottom() + 8 && y + h > ctrl_rect.y - 8;
+    if horiz_overlap && vert_overlap {
+        let above_space = ctrl_rect.y - 8 - (screen.y + SCREEN_MARGIN);
+        if above_space >= 150 {
+            h = h.min(above_space);
+            y = (ctrl_rect.y - 8 - h).max(screen.y + SCREEN_MARGIN);
+        }
+    }
     RectI32::new(x, y, PREVIEW_W, h)
 }
 
@@ -922,5 +1049,187 @@ fn draw_text_at(text: &str, x: f64, y: f64, font: &NSFont, color: &NSColor) {
     let attrs = text_attrs(font, color);
     unsafe {
         ns.drawAtPoint_withAttributes(CGPoint::new(x, y), Some(&attrs));
+    }
+}
+
+/// Offscreen 2x Retina rendering verification helper for `PinexScrollPreviewView`.
+///
+/// Must be called on the macOS main thread (e.g. from a `harness = false` integration test).
+#[doc(hidden)]
+pub fn verify_scroll_preview_offscreen(
+    mtm: MainThreadMarker,
+    dump_dir: Option<&std::path::Path>,
+) {
+    use std::ffi::c_void;
+
+    use objc2_app_kit::NSApplication;
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
+        kCGColorSpaceSRGB,
+    };
+
+    let _app = NSApplication::sharedApplication(mtm);
+    let w_pt = PREVIEW_W as u32;
+    let h_pt = 360u32;
+    let frame = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(f64::from(w_pt), f64::from(h_pt)),
+    );
+    if let Some(dir) = dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let render_2x = |view: &PinexScrollPreviewView| -> RgbaBuffer {
+        let scale = 2usize;
+        let px_w = (w_pt as usize) * scale;
+        let px_h = (h_pt as usize) * scale;
+        let bytes_per_row = px_w * 4;
+        let mut pixels = vec![0u8; px_h * bytes_per_row];
+        let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+            .or_else(CGColorSpace::new_device_rgb)
+            .expect("sRGB color space");
+        let bitmap_info =
+            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+        let cg_ctx = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast::<c_void>(),
+                px_w,
+                px_h,
+                8,
+                bytes_per_row,
+                Some(&color_space),
+                bitmap_info,
+            )
+        }
+        .expect("bitmap context");
+        CGContext::scale_ctm(Some(&cg_ctx), scale as f64, scale as f64);
+        let ns_ctx = NSGraphicsContext::graphicsContextWithCGContext_flipped(&cg_ctx, false);
+        view.displayRectIgnoringOpacity_inContext(view.bounds(), &ns_ctx);
+        drop(ns_ctx);
+        drop(cg_ctx);
+        RgbaBuffer::from_raw(px_w as u32, px_h as u32, pixels).expect("rendered RGBA buffer")
+    };
+
+    let make_banded = |width: u32, height: u32| -> RgbaBuffer {
+        let mut px = vec![0u8; (width as usize) * (height as usize) * 4];
+        for y in 0..height {
+            let third = height / 3;
+            let (r, g, b) = if y < third {
+                (230u8, 52u8, 48u8)
+            } else if y < third * 2 {
+                (42u8, 190u8, 86u8)
+            } else {
+                (44u8, 118u8, 236u8)
+            };
+            let stripe = (y % 40) < 3;
+            for x in 0..width {
+                let off = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                let border = x < 4 || x + 4 >= width;
+                if stripe || border {
+                    px[off] = 248;
+                    px[off + 1] = 250;
+                    px[off + 2] = 252;
+                    px[off + 3] = 255;
+                } else {
+                    px[off] = r;
+                    px[off + 1] = g;
+                    px[off + 2] = b;
+                    px[off + 3] = 255;
+                }
+            }
+        }
+        RgbaBuffer::from_raw(width, height, px).expect("banded preview")
+    };
+
+    // 1. Waiting state (before Frame 0 arrives).
+    let view = PinexScrollPreviewView::new(mtm, frame, UiLocale::ZhCn);
+    let waiting_img = render_2x(&view);
+    if let Some(dir) = dump_dir {
+        let png = waiting_img.encode_png().expect("encode waiting png");
+        std::fs::write(dir.join("preview_waiting.png"), png).expect("write waiting png");
+    }
+
+    // 2. Short growing state (312x270 -> 156x135pt top-aligned inside 156x322pt well).
+    let short_src = make_banded(312, 270);
+    let short_cg = rgba_buffer_to_cg_image(&short_src, true).expect("short cg");
+    {
+        let mut st = view.ivars().state.borrow_mut();
+        st.stitched_width = 2400;
+        st.stitched_height = 2080;
+        st.frames_stitched = 2;
+    }
+    view.set_preview_cg_image(short_cg, short_src.width(), short_src.height());
+    let short_rendered = render_2x(&view);
+    if let Some(dir) = dump_dir {
+        let png = short_rendered.encode_png().expect("encode short png");
+        std::fs::write(dir.join("preview_short.png"), png).expect("write short png");
+    }
+
+    // Verify exact right-side-up orientation at 2x Retina:
+    // body starts at y_pt = 26 + 6 = 32pt (y_px = 64); image height = 135pt (270px) -> [64..334].
+    let top_px = short_rendered.get_pixel(168, 96).expect("top band pixel");
+    let mid_px = short_rendered.get_pixel(168, 198).expect("mid band pixel");
+    let bot_px = short_rendered.get_pixel(168, 300).expect("bot band pixel");
+    assert!(
+        top_px[0] > 170 && top_px[2] < 90,
+        "top of short preview must be RED (right-side-up), got {top_px:?}"
+    );
+    assert!(
+        mid_px[1] > 140 && mid_px[0] < 90,
+        "middle of short preview must be GREEN, got {mid_px:?}"
+    );
+    assert!(
+        bot_px[2] > 170 && bot_px[0] < 90,
+        "bottom of short preview must be BLUE (right-side-up), got {bot_px:?}"
+    );
+
+    // 3. Tall scrolled state (312x960 -> 156x480pt > 322pt well).
+    let tall_src = make_banded(312, 960);
+    let tall_cg = rgba_buffer_to_cg_image(&tall_src, true).expect("tall cg");
+    {
+        let mut st = view.ivars().state.borrow_mut();
+        st.stitched_width = 2400;
+        st.stitched_height = 7380;
+        st.frames_stitched = 9;
+    }
+    view.set_preview_cg_image(tall_cg, tall_src.width(), tall_src.height());
+    let tall_rendered = render_2x(&view);
+    if let Some(dir) = dump_dir {
+        let png = tall_rendered.encode_png().expect("encode tall png");
+        std::fs::write(dir.join("preview_tall_scrolled.png"), png).expect("write tall png");
+    }
+
+    // Bottom of well is y_pt = 360 - 6 = 354pt -> y_px = 708. Sample near left & right interior!
+    let left_bot = tall_rendered.get_pixel(36, 660).expect("left bottom px");
+    let right_bot = tall_rendered.get_pixel(290, 660).expect("right bottom px");
+    assert!(
+        left_bot[2] > 170 && right_bot[2] > 170,
+        "tall scrolled preview must fill FULL width with BLUE bottom tail (left={left_bot:?}, right={right_bot:?})"
+    );
+    let visible_top = tall_rendered.get_pixel(168, 120).expect("visible top px");
+    assert!(
+        visible_top[1] > 120 && visible_top[0] < 100,
+        "top of tall scrolled preview must show scrolled-down GREEN content, got {visible_top:?}"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_preview_rect_avoids_control_bar_overlap_on_narrow_screen() {
+        let screen = RectI32::new(0, 25, 900, 700);
+        let region = RectI32::new(30, 60, 840, 640);
+        let ctrl = compute_control_rect(region, screen);
+        let prev = compute_preview_rect(region, screen, ctrl);
+
+        let horiz_overlap = prev.x < ctrl.right() && prev.right() > ctrl.x;
+        let vert_overlap = prev.y < ctrl.bottom() && prev.bottom() > ctrl.y;
+        assert!(
+            !(horiz_overlap && vert_overlap),
+            "preview rect {prev:?} must not overlap control bar {ctrl:?}"
+        );
+        assert!(prev.height >= 150);
     }
 }
