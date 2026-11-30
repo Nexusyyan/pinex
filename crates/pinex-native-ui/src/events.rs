@@ -113,6 +113,7 @@ pub struct ScrollHudSnapshot {
     pub stitched_height: u32,
     pub frames_stitched: u32,
     pub auto_scroll: bool,
+    pub waiting_for_cursor: bool,
     pub at_bottom: bool,
     pub ax_trusted: bool,
 }

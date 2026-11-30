@@ -133,7 +133,7 @@ export function createDefaultConfig(platform: PlatformOs = "macos"): AppConfig {
       detect_qr: true,
     },
     scroll: {
-      mode: "auto",
+      mode: "manual",
     },
     record: {
       format: "mp4",

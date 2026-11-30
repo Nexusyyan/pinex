@@ -878,19 +878,23 @@ fn format_status_text(snap: &ScrollHudSnapshot, locale: UiLocale) -> String {
         UiLocale::ZhCn => {
             if snap.at_bottom {
                 format!("\u{5df2}\u{5230}\u{5e95}\u{90e8} \u{00B7} {h}px ({f}\u{5e27})")
+            } else if snap.auto_scroll && snap.waiting_for_cursor {
+                format!("\u{79fb}\u{5165}\u{6846}\u{5185}\u{81ea}\u{52a8}\u{6eda}\u{52a8} \u{00B7} {h}px")
             } else if snap.auto_scroll {
                 format!("\u{81ea}\u{52a8}\u{6eda}\u{52a8} \u{00B7} {h}px ({f}\u{5e27})")
             } else {
-                format!("\u{5411}\u{4e0b}\u{6eda}\u{52a8}\u{9875}\u{9762} \u{00B7} {h}px")
+                format!("\u{5411}\u{4e0b}\u{6eda}\u{52a8}\u{9875}\u{9762} \u{00B7} {h}px ({f}\u{5e27})")
             }
         }
         UiLocale::En => {
             if snap.at_bottom {
                 format!("End \u{00B7} {h}px ({f}f)")
+            } else if snap.auto_scroll && snap.waiting_for_cursor {
+                format!("Move inside \u{00B7} {h}px")
             } else if snap.auto_scroll {
                 format!("Auto \u{00B7} {h}px ({f}f)")
             } else {
-                format!("Scroll down \u{00B7} {h}px")
+                format!("Scroll down \u{00B7} {h}px ({f}f)")
             }
         }
     }

@@ -382,3 +382,123 @@ fn horizontal_scroll_stitching_computes_exact_stitched_width() {
     assert_eq!(stitched.width(), total_w);
     assert_eq!(stitched.height(), height);
 }
+
+#[test]
+fn non_scroll_micro_change_does_not_lock_sticky_masks_and_auto_stops_on_nomatch() {
+    let width = 320u32;
+    let header_h = 36u32;
+    let footer_h = 24u32;
+    let body_h = 200u32;
+    let viewport_h = header_h + body_h + footer_h;
+    let content_h = 700u32;
+    let doc = build_synthetic_document(width, content_h);
+
+    let f0 = render_viewport_frame(&doc, width, viewport_h, header_h, footer_h, 0);
+    // Simulate a non-scroll hover/animation flash in the middle of the frame (same scroll_y = 0)
+    // that pushes full-frame MAD above duplicate threshold without any vertical scroll.
+    let mut f_flash_pixels = f0.pixels().to_vec();
+    for y in 110..155u32 {
+        for x in 40..280u32 {
+            let off = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            f_flash_pixels[off] = 255u8.saturating_sub(f_flash_pixels[off]);
+            f_flash_pixels[off + 1] = 255u8.saturating_sub(f_flash_pixels[off + 1]);
+            f_flash_pixels[off + 2] = 255u8.saturating_sub(f_flash_pixels[off + 2]);
+        }
+    }
+    let f_flash = RgbaBuffer::from_raw(width, viewport_h, f_flash_pixels).expect("flash frame");
+
+    // 1. Auto mode MUST auto-stop on repeated NoMatch frames instead of spinning forever.
+    let mut auto_loop = ScrollCaptureLoop::new(ScrollLoopConfig {
+        mode: ScrollCaptureMode::Auto,
+        stitch: StitchConfig {
+            max_consecutive_duplicates: 3,
+            ..StitchConfig::default()
+        },
+        ..ScrollLoopConfig::default()
+    });
+    auto_loop.start().expect("start");
+    let _ = auto_loop.push_frame(&f0).expect("f0");
+    let mut stopped = false;
+    for _ in 0..4 {
+        if matches!(
+            auto_loop.push_frame(&f_flash).expect("flash"),
+            ScrollStepAction::AutoStopped { .. }
+        ) {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(
+        stopped,
+        "Auto mode must terminate cleanly via AutoStopped on repeated NoMatch frames"
+    );
+
+    // 2. A non-scroll flash before scrolling MUST NOT prematurely lock sticky masks and break
+    // subsequent genuine scroll frames.
+    let mut stitcher = ScrollStitcher::new(StitchConfig::default());
+    assert_eq!(
+        stitcher.push_frame(&f0).expect("init"),
+        StitchFrameOutcome::Initialized
+    );
+    let flash_out = stitcher.push_frame(&f_flash).expect("flash");
+    assert!(
+        matches!(
+            flash_out,
+            StitchFrameOutcome::Duplicate { .. } | StitchFrameOutcome::NoMatch { .. }
+        ),
+        "expected Duplicate or NoMatch on non-scroll flash (never false Appended), got {flash_out:?}"
+    );
+    let f1 = render_viewport_frame(&doc, width, viewport_h, header_h, footer_h, 110);
+    let f2 = render_viewport_frame(&doc, width, viewport_h, header_h, footer_h, 220);
+    assert!(matches!(
+        stitcher.push_frame(&f1).expect("f1"),
+        StitchFrameOutcome::Appended { delta_px: 110, .. }
+    ));
+    assert!(matches!(
+        stitcher.push_frame(&f2).expect("f2"),
+        StitchFrameOutcome::Appended { delta_px: 110, .. }
+    ));
+    assert_eq!(stitcher.stats().header_mask_px, header_h);
+    assert_eq!(stitcher.stats().footer_mask_px, footer_h);
+}
+
+#[test]
+fn moving_scrollbar_thumb_on_right_edge_does_not_break_stitching() {
+    let width = 360u32;
+    let viewport_h = 220u32;
+    let content_h = 660u32;
+    let doc = build_synthetic_document(width, content_h);
+
+    let paint_scrollbar = |frame: RgbaBuffer, thumb_y: u32| -> RgbaBuffer {
+        let mut px = frame.pixels().to_vec();
+        for y in 0..viewport_h {
+            for x in (width - 14)..width {
+                let off = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                let in_thumb = y >= thumb_y && y < thumb_y + 44;
+                let v = if in_thumb { 90u8 } else { 242u8 };
+                px[off] = v;
+                px[off + 1] = v;
+                px[off + 2] = v;
+                px[off + 3] = 255;
+            }
+        }
+        drop(frame);
+        RgbaBuffer::from_raw(width, viewport_h, px).expect("scrollbar frame")
+    };
+
+    let mut stitcher = ScrollStitcher::new(StitchConfig::default());
+    for (idx, sy) in [0u32, 110, 220, 330, 440].into_iter().enumerate() {
+        let base = render_viewport_frame(&doc, width, viewport_h, 0, 0, sy);
+        let with_bar = paint_scrollbar(base, 12 + (idx as u32) * 32);
+        let out = stitcher.push_frame(&with_bar).expect("push with scrollbar");
+        if idx == 0 {
+            assert_eq!(out, StitchFrameOutcome::Initialized);
+        } else {
+            assert!(
+                matches!(out, StitchFrameOutcome::Appended { delta_px: 110, .. }),
+                "step {idx} with moving scrollbar must still align exact 110px shift, got {out:?}"
+            );
+        }
+    }
+    assert_eq!(stitcher.stats().stitched_height, content_h);
+}

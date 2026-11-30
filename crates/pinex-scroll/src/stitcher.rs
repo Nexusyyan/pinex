@@ -15,7 +15,7 @@ pub const DEFAULT_MAX_OUTPUT_DIMENSION: u32 = 30_000;
 /// Maximum columns used for downsampled luminance NCC matching.
 const MAX_NCC_SAMPLES: usize = 192;
 /// Maximum fraction of frame height/width that may be auto-detected as sticky chrome.
-const MAX_STICKY_RATIO: f32 = 0.35;
+const MAX_STICKY_RATIO: f32 = 0.28;
 
 /// Scroll capture axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -48,7 +48,7 @@ impl Default for StitchConfig {
             direction: ScrollDirection::Vertical,
             max_output_dimension: DEFAULT_MAX_OUTPUT_DIMENSION,
             max_ram_bytes: DEFAULT_MAX_RAM_BYTES,
-            min_match_ncc: 0.72,
+            min_match_ncc: 0.64,
             duplicate_mad_threshold: 2.0,
             sticky_row_mad_threshold: 3.0,
             max_consecutive_duplicates: 3,
@@ -280,36 +280,107 @@ impl ScrollStitcher {
             .as_ref()
             .expect("last_frame initialized above");
 
-        // 1. Check full-frame duplicate before sticky detection.
-        if frame_mad(prev, &canonical, 0, self.frame_height) <= self.config.duplicate_mad_threshold
+        let match_w = effective_match_width(self.frame_width, self.transposed_horizontal);
+
+        // 1. Check full-frame duplicate before sticky detection (ignoring scrollbar gutter).
+        if frame_mad(prev, &canonical, 0, self.frame_height, match_w)
+            <= self.config.duplicate_mad_threshold
+            || unchanged_row_fraction(
+                prev,
+                &canonical,
+                0,
+                self.frame_height,
+                match_w,
+                self.config.sticky_row_mad_threshold,
+            ) >= 0.68
         {
             return Ok(self.record_duplicate());
         }
 
-        // 2. Auto-detect sticky header/footer masks on the first scroll transition if not locked.
-        if !self.sticky_locked {
+        // 2. Align vertical shift; only detect and lock sticky header/footer masks once a real
+        //    scroll transition (`delta_px >= 4`, `score >= min_match_ncc`) is confirmed.
+        let (delta_px, ncc_score, body_start, body_end) = if !self.sticky_locked {
             let max_sticky = ((self.frame_height as f32) * MAX_STICKY_RATIO) as u32;
-            let detected_header = detect_sticky_prefix(
-                prev,
-                &canonical,
-                max_sticky,
-                self.config.sticky_row_mad_threshold,
-            );
-            let detected_footer = detect_sticky_suffix(
-                prev,
-                &canonical,
-                max_sticky,
-                self.config.sticky_row_mad_threshold,
-            );
+            let cand_header = self.config.explicit_header_mask_px.unwrap_or_else(|| {
+                detect_sticky_prefix(
+                    prev,
+                    &canonical,
+                    max_sticky,
+                    self.config.sticky_row_mad_threshold,
+                    match_w,
+                )
+            });
+            let cand_footer = self.config.explicit_footer_mask_px.unwrap_or_else(|| {
+                detect_sticky_suffix(
+                    prev,
+                    &canonical,
+                    max_sticky,
+                    self.config.sticky_row_mad_threshold,
+                    match_w,
+                )
+            });
 
-            self.header_mask_px = self
-                .config
-                .explicit_header_mask_px
-                .unwrap_or(detected_header);
-            self.footer_mask_px = self
-                .config
-                .explicit_footer_mask_px
-                .unwrap_or(detected_footer);
+            let try_masked = cand_header + cand_footer + 24 < self.frame_height
+                && frame_mad(
+                    prev,
+                    &canonical,
+                    cand_header,
+                    self.frame_height - cand_footer,
+                    match_w,
+                ) > self.config.duplicate_mad_threshold;
+
+            let masked_match = if try_masked {
+                find_best_vertical_shift(
+                    prev,
+                    &canonical,
+                    cand_header,
+                    self.frame_height - cand_footer,
+                    match_w,
+                    self.config.min_match_ncc,
+                )
+            } else {
+                None
+            };
+
+            let (chosen_header, chosen_footer, matched) = match masked_match {
+                Some((0, _)) => return Ok(self.record_duplicate()),
+                Some((dy, score)) if dy >= 4 && score >= self.config.min_match_ncc => {
+                    (cand_header, cand_footer, Some((dy, score)))
+                }
+                _ => {
+                    // Fallback: attempt full-frame unmasked alignment when tentative sticky
+                    // detection over-masked (e.g., uniform white page margins).
+                    let unmasked = find_best_vertical_shift(
+                        prev,
+                        &canonical,
+                        0,
+                        self.frame_height,
+                        match_w,
+                        self.config.min_match_ncc,
+                    );
+                    match unmasked {
+                        Some((0, _)) => return Ok(self.record_duplicate()),
+                        Some((dy, score)) if dy >= 4 && score >= self.config.min_match_ncc => {
+                            (0, 0, Some((dy, score)))
+                        }
+                        other => {
+                            let best_ncc = masked_match
+                                .map(|(_, s)| s)
+                                .unwrap_or(0.0)
+                                .max(other.map(|(_, s)| s).unwrap_or(0.0));
+                            // Do NOT lock sticky masks on a non-scroll change (e.g. hover/caret).
+                            return Ok(StitchFrameOutcome::NoMatch { best_ncc });
+                        }
+                    }
+                }
+            };
+
+            let Some((dy, score)) = matched else {
+                return Ok(StitchFrameOutcome::NoMatch { best_ncc: 0.0 });
+            };
+
+            self.header_mask_px = chosen_header;
+            self.footer_mask_px = chosen_footer;
             self.sticky_locked = true;
 
             // Trim the first frame's previously committed footer rows so the footer only
@@ -327,38 +398,49 @@ impl ScrollStitcher {
                     prev,
                 );
             }
-        }
 
-        let body_start = self.header_mask_px;
-        let body_end = self.frame_height.saturating_sub(self.footer_mask_px);
-        if body_end <= body_start + 8 {
-            return Err(ScrollError::InvalidFrame(
-                "sticky header/footer masks leave insufficient scrolling body height".to_string(),
-            ));
-        }
+            (
+                dy,
+                score,
+                self.header_mask_px,
+                self.frame_height.saturating_sub(self.footer_mask_px),
+            )
+        } else {
+            let body_start = self.header_mask_px;
+            let body_end = self.frame_height.saturating_sub(self.footer_mask_px);
+            if body_end <= body_start + 8 {
+                return Err(ScrollError::InvalidFrame(
+                    "sticky header/footer masks leave insufficient scrolling body height"
+                        .to_string(),
+                ));
+            }
 
-        // Check body-only duplicate (e.g., cursor blinked inside sticky bar while page hit bottom).
-        if frame_mad(prev, &canonical, body_start, body_end) <= self.config.duplicate_mad_threshold
-        {
-            return Ok(self.record_duplicate());
-        }
+            // Check body-only duplicate (e.g., cursor blinked inside sticky bar while page hit bottom).
+            if frame_mad(prev, &canonical, body_start, body_end, match_w)
+                <= self.config.duplicate_mad_threshold
+            {
+                return Ok(self.record_duplicate());
+            }
 
-        // 3. Find exact vertical scroll delta inside [body_start .. body_end] via luminance NCC.
-        let (delta_px, ncc_score) = match find_best_vertical_shift(
-            prev,
-            &canonical,
-            body_start,
-            body_end,
-            self.config.min_match_ncc,
-        ) {
-            Some((dy, score)) if score >= self.config.min_match_ncc => (dy, score),
-            Some((_dy, best_ncc)) => return Ok(StitchFrameOutcome::NoMatch { best_ncc }),
-            None => return Ok(StitchFrameOutcome::NoMatch { best_ncc: 0.0 }),
+            let (dy, score) = match find_best_vertical_shift(
+                prev,
+                &canonical,
+                body_start,
+                body_end,
+                match_w,
+                self.config.min_match_ncc,
+            ) {
+                Some((0, _)) => return Ok(self.record_duplicate()),
+                Some((dy, score)) if score >= self.config.min_match_ncc => (dy, score),
+                Some((_dy, best_ncc)) => return Ok(StitchFrameOutcome::NoMatch { best_ncc }),
+                None => return Ok(StitchFrameOutcome::NoMatch { best_ncc: 0.0 }),
+            };
+
+            if dy == 0 {
+                return Ok(self.record_duplicate());
+            }
+            (dy, score, body_start, body_end)
         };
-
-        if delta_px == 0 {
-            return Ok(self.record_duplicate());
-        }
 
         let body_h = body_end - body_start;
         let overlap_px = body_h.saturating_sub(delta_px);
@@ -675,9 +757,57 @@ fn copy_trailing_footer(
     *trailing_footer_rows = footer_mask_px;
 }
 
+/// Excludes the narrow right-edge vertical scrollbar gutter during vertical alignment so
+/// moving or fading OS scrollbar thumbs do not corrupt NCC correlation or trigger false diffs.
+fn effective_match_width(frame_width: u32, transposed_horizontal: bool) -> usize {
+    let w = frame_width as usize;
+    if transposed_horizontal || w < 200 {
+        return w;
+    }
+    let gutter = (w / 20).clamp(16, 32);
+    w.saturating_sub(gutter).max(64)
+}
+
+fn unchanged_row_fraction(
+    a: &CanonicalFrame,
+    b: &CanonicalFrame,
+    y_start: u32,
+    y_end: u32,
+    match_w: usize,
+    tol: f32,
+) -> f32 {
+    if y_end <= y_start {
+        return 1.0;
+    }
+    let span = y_end - y_start;
+    let step = (span / 96).max(1);
+    let mut total = 0u32;
+    let mut unchanged = 0u32;
+    let mut y = y_start;
+    while y < y_end {
+        total += 1;
+        if row_mad(a, b, y, match_w) <= tol {
+            unchanged += 1;
+        }
+        y = y.saturating_add(step);
+    }
+    if total == 0 {
+        1.0
+    } else {
+        (unchanged as f32) / (total as f32)
+    }
+}
+
 /// Computes downsampled mean absolute luminance difference across rows `[y_start..y_end)`.
-fn frame_mad(a: &CanonicalFrame, b: &CanonicalFrame, y_start: u32, y_end: u32) -> f32 {
-    let w = a.width as usize;
+fn frame_mad(
+    a: &CanonicalFrame,
+    b: &CanonicalFrame,
+    y_start: u32,
+    y_end: u32,
+    match_w: usize,
+) -> f32 {
+    let full_w = a.width as usize;
+    let w = match_w.min(full_w);
     let step_x = (w / MAX_NCC_SAMPLES).max(1);
     let step_y = (((y_end - y_start) as usize) / 128).max(1);
 
@@ -686,7 +816,7 @@ fn frame_mad(a: &CanonicalFrame, b: &CanonicalFrame, y_start: u32, y_end: u32) -
 
     let mut y = y_start as usize;
     while y < y_end as usize {
-        let row_off = y * w * 4;
+        let row_off = y * full_w * 4;
         let mut x = 0;
         while x < w {
             let off = row_off + x * 4;
@@ -706,10 +836,11 @@ fn frame_mad(a: &CanonicalFrame, b: &CanonicalFrame, y_start: u32, y_end: u32) -
     }
 }
 
-fn row_mad(a: &CanonicalFrame, b: &CanonicalFrame, y: u32) -> f32 {
-    let w = a.width as usize;
+fn row_mad(a: &CanonicalFrame, b: &CanonicalFrame, y: u32, match_w: usize) -> f32 {
+    let full_w = a.width as usize;
+    let w = match_w.min(full_w);
     let step_x = (w / MAX_NCC_SAMPLES).max(1);
-    let row_off = (y as usize) * w * 4;
+    let row_off = (y as usize) * full_w * 4;
     let mut sum_diff = 0u64;
     let mut count = 0u64;
 
@@ -736,10 +867,11 @@ fn detect_sticky_prefix(
     curr: &CanonicalFrame,
     max_rows: u32,
     tol: f32,
+    match_w: usize,
 ) -> u32 {
     let mut sticky = 0u32;
     for y in 0..max_rows.min(prev.height) {
-        if row_mad(prev, curr, y) <= tol {
+        if row_mad(prev, curr, y, match_w) <= tol {
             sticky += 1;
         } else {
             break;
@@ -754,12 +886,13 @@ fn detect_sticky_suffix(
     curr: &CanonicalFrame,
     max_rows: u32,
     tol: f32,
+    match_w: usize,
 ) -> u32 {
     let mut sticky = 0u32;
     let h = prev.height;
     for offset in 0..max_rows.min(h) {
         let y = h - 1 - offset;
-        if row_mad(prev, curr, y) <= tol {
+        if row_mad(prev, curr, y, match_w) <= tol {
             sticky += 1;
         } else {
             break;
@@ -778,16 +911,17 @@ fn find_best_vertical_shift(
     curr: &CanonicalFrame,
     body_start: u32,
     body_end: u32,
+    match_w: usize,
     _min_ncc: f32,
 ) -> Option<(u32, f32)> {
     let body_h = (body_end - body_start) as usize;
-    let min_overlap = (body_h / 8).clamp(12, body_h.saturating_sub(1));
+    let min_overlap = (body_h / 10).clamp(16, body_h.saturating_sub(1));
     let max_shift = body_h.saturating_sub(min_overlap);
     if max_shift == 0 {
         return None;
     }
 
-    let w = prev.width as usize;
+    let w = match_w.min(prev.width as usize);
 
     // Pass 1: Exhaustive 1px-stride coarse scan across all candidate shifts (48 cols x <=24 rows).
     const COARSE_COLS: usize = 48;
@@ -797,6 +931,7 @@ fn find_best_vertical_shift(
         prev,
         body_start as usize,
         body_end as usize,
+        w,
         coarse_step_x,
         coarse_cols,
     );
@@ -804,6 +939,7 @@ fn find_best_vertical_shift(
         curr,
         body_start as usize,
         body_end as usize,
+        w,
         coarse_step_x,
         coarse_cols,
     );
@@ -840,6 +976,7 @@ fn find_best_vertical_shift(
         prev,
         body_start as usize,
         body_end as usize,
+        w,
         fine_step_x,
         fine_cols,
     );
@@ -847,6 +984,7 @@ fn find_best_vertical_shift(
         curr,
         body_start as usize,
         body_end as usize,
+        w,
         fine_step_x,
         fine_cols,
     );
@@ -874,6 +1012,40 @@ fn find_best_vertical_shift(
         }
     }
 
+    // Require higher correlation confidence when the overlap strip is narrow (< 1/3 of body)
+    // to prevent short random overlaps from falsely matching localized hover/animation flashes.
+    let best_overlap = body_h.saturating_sub(best_shift);
+    if best_overlap * 3 < body_h && best_score < 0.78 {
+        return Some((best_shift as u32, best_score.min(0.50)));
+    }
+
+    // Compare against the unshifted (`dy = 0`) baseline both inside the body and across the
+    // full frame so localized non-scroll changes (blinking cursors, hover highlights, spinners)
+    // are never mistaken for a false scroll shift.
+    let zero_row_step = (body_h / 96).max(1);
+    let zero_score =
+        compute_strip_score(&prev_fine, &curr_fine, fine_cols, 0, body_h, zero_row_step);
+    if zero_score >= 0.55 && best_score <= zero_score + 0.05 {
+        return Some((0, zero_score));
+    }
+
+    if body_start > 0 || body_end < prev.height {
+        let full_h = prev.height as usize;
+        let prev_full = extract_body_luma(prev, 0, full_h, w, fine_step_x, fine_cols);
+        let curr_full = extract_body_luma(curr, 0, full_h, w, fine_step_x, fine_cols);
+        let full_zero = compute_strip_score(
+            &prev_full,
+            &curr_full,
+            fine_cols,
+            0,
+            full_h,
+            (full_h / 96).max(1),
+        );
+        if full_zero >= 0.65 && best_score <= full_zero + 0.08 {
+            return Some((0, full_zero));
+        }
+    }
+
     Some((best_shift as u32, best_score))
 }
 
@@ -881,14 +1053,16 @@ fn extract_body_luma(
     frame: &CanonicalFrame,
     body_start: usize,
     body_end: usize,
+    match_w: usize,
     step_x: usize,
     cols: usize,
 ) -> Vec<u8> {
-    let w = frame.width as usize;
+    let full_w = frame.width as usize;
+    let w = match_w.min(full_w);
     let rows = body_end - body_start;
     let mut out = Vec::with_capacity(rows * cols);
     for y in body_start..body_end {
-        let row_off = y * w * 4;
+        let row_off = y * full_w * 4;
         let mut x = 0;
         while x < w {
             let off = row_off + x * 4;
@@ -944,9 +1118,13 @@ fn compute_strip_score(
     let var_b = (sum_bb - n * mean_b * mean_b).max(0.0);
     let mad = sum_abs / n;
 
-    if var_a < 1e-3 || var_b < 1e-3 {
-        // Near-flat region: fall back to normalized luminance agreement.
-        return (1.0 - (mad / 255.0)) as f32;
+    if (var_a / n) < 12.0 || (var_b / n) < 12.0 {
+        if shift == 0 {
+            return (1.0 - (mad / 255.0)) as f32;
+        }
+        // Flat / untextured overlap bands (e.g. solid sticky bars or blank white margins) carry
+        // no vertical alignment signal and must never falsely match at a non-zero shift.
+        return 0.0;
     }
 
     let cov = sum_ab - n * mean_a * mean_b;

@@ -10,11 +10,15 @@ use crate::stitcher::{
 };
 
 /// Scroll capture interaction mode.
+///
+/// Defaults to `Manual` (PixPin-style user-driven trackpad/wheel scrolling) so starting a
+/// scrolling screenshot never hijacks input unexpectedly; safe cursor-aware `Auto` mode can
+/// be enabled in Settings or toggled from the live HUD at any time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrollCaptureMode {
-    #[default]
     Auto,
+    #[default]
     Manual,
 }
 
@@ -45,10 +49,10 @@ pub struct ScrollLoopConfig {
 impl Default for ScrollLoopConfig {
     fn default() -> Self {
         Self {
-            mode: ScrollCaptureMode::Auto,
+            mode: ScrollCaptureMode::Manual,
             direction: ScrollDirection::Vertical,
-            scroll_delta_lines: -5,
-            step_delay: Duration::from_millis(220),
+            scroll_delta_lines: -6,
+            step_delay: Duration::from_millis(320),
             max_frames: 150,
             stitch: StitchConfig::default(),
         }
@@ -94,20 +98,72 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CgPointF64 {
-    x: f64,
-    y: f64,
-}
-
-#[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGWarpMouseCursorPosition(new_cursor_position: CgPointF64) -> i32;
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+}
+
+/// Reads the current global OS cursor position in logical desktop coordinates without
+/// moving, warping, or suppressing any pointer input.
+#[must_use]
+pub fn current_cursor_position() -> Option<(i32, i32)> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_core_graphics::CGEvent;
+
+        let ev = CGEvent::new(None)?;
+        let pt = CGEvent::location(Some(&ev));
+        Some((pt.x.round() as i32, pt.y.round() as i32))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Returns `true` when the hardware Escape key is currently pressed anywhere on the desktop.
+///
+/// Provides a global, zero-focus kill-switch so scrolling capture can always be aborted
+/// immediately even when another application holds keyboard focus.
+#[must_use]
+pub fn is_escape_key_pressed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // kCGEventSourceStateHIDSystemState = 1, kVK_Escape = 53
+        unsafe { CGEventSourceKeyState(1, 53) }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+
+        let state = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } as u16;
+        (state & 0x8000) != 0
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
 }
 
 /// Dispatches one OS wheel scroll event (guarded by `ScrollWheelTrigger`).
+///
+/// Never warps or moves the user's mouse cursor.
 pub fn send_scroll_wheel(
     trigger: &ScrollWheelTrigger,
     direction: ScrollDirection,
@@ -116,52 +172,78 @@ pub fn send_scroll_wheel(
     send_scroll_wheel_pixels(trigger, direction, delta_lines.saturating_mul(36), None)
 }
 
-/// Dispatches one smooth pixel-based OS wheel scroll event (optionally warping cursor into
-/// `target_point` first so the scroll lands inside the selected viewport rather than a toolbar).
+/// Dispatches smooth OS wheel scroll events at the user's current pointer position.
+///
+/// SAFETY INVARIANT: This function NEVER warps or repositions the user's mouse cursor
+/// (`CGWarpMouseCursorPosition` / `SetCursorPos` are forbidden here because warping freezes
+/// macOS HID input for 250ms and traps the user's mouse). Callers must verify that the
+/// cursor is already inside the scroll region before invoking automatic scroll ticks.
 pub fn send_scroll_wheel_pixels(
     _trigger: &ScrollWheelTrigger,
     direction: ScrollDirection,
     delta_pixels: i32,
-    target_point: Option<(i32, i32)>,
+    _target_point: Option<(i32, i32)>,
 ) -> Result<(), ScrollError> {
-    if delta_pixels == 0 {
+    if delta_pixels == 0 || is_escape_key_pressed() {
         return Ok(());
     }
 
     #[cfg(target_os = "macos")]
     {
-        use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGScrollEventUnit};
+        use objc2_core_graphics::{
+            CGEvent, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGScrollEventUnit,
+        };
 
         if !unsafe { AXIsProcessTrusted() } {
             return Err(ScrollError::PlatformInput(
                 "macOS Accessibility permission is required for automatic scrolling".to_string(),
             ));
         }
-        if let Some((tx, ty)) = target_point {
-            unsafe {
-                let _ = CGWarpMouseCursorPosition(CgPointF64 {
-                    x: f64::from(tx),
-                    y: f64::from(ty),
-                });
+
+        // Use discrete Line units (matching physical mouse wheels) split into gentle micro-ticks
+        // so AppKit, Safari, Chromium, and Electron views all scroll smoothly and reliably.
+        let total_lines = (delta_pixels / 36).clamp(-10, 10);
+        let total_lines = if total_lines == 0 {
+            delta_pixels.signum().saturating_mul(2)
+        } else {
+            total_lines
+        };
+        let step_sign = total_lines.signum();
+        let abs_lines = total_lines.unsigned_abs();
+        let ticks = (abs_lines / 2).clamp(1, 3) as i32;
+        let base_per_tick = (abs_lines as i32 / ticks).max(1) * step_sign;
+        let remainder = total_lines - base_per_tick * ticks;
+
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+        for i in 0..ticks {
+            if is_escape_key_pressed() {
+                return Ok(());
+            }
+            let tick_lines = if i + 1 == ticks {
+                base_per_tick + remainder
+            } else {
+                base_per_tick
+            };
+            let (wheel1, wheel2) = match direction {
+                ScrollDirection::Vertical => (tick_lines, 0),
+                ScrollDirection::Horizontal => (0, tick_lines),
+            };
+            let event = CGEvent::new_scroll_wheel_event2(
+                source.as_deref(),
+                CGScrollEventUnit::Line,
+                2,
+                wheel1,
+                wheel2,
+                0,
+            )
+            .ok_or_else(|| {
+                ScrollError::PlatformInput("CGEventCreateScrollWheelEvent2 returned null".to_string())
+            })?;
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+            if i + 1 < ticks {
+                std::thread::sleep(Duration::from_millis(18));
             }
         }
-
-        let (wheel1, wheel2) = match direction {
-            ScrollDirection::Vertical => (delta_pixels, 0),
-            ScrollDirection::Horizontal => (0, delta_pixels),
-        };
-        let event = CGEvent::new_scroll_wheel_event2(
-            None,
-            CGScrollEventUnit::Pixel,
-            2,
-            wheel1,
-            wheel2,
-            0,
-        )
-        .ok_or_else(|| {
-            ScrollError::PlatformInput("CGEventCreateScrollWheelEvent2 returned null".to_string())
-        })?;
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
         Ok(())
     }
 
@@ -171,15 +253,9 @@ pub fn send_scroll_wheel_pixels(
             INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
             SendInput,
         };
-        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
-        if let Some((tx, ty)) = target_point {
-            unsafe {
-                let _ = SetCursorPos(tx, ty);
-            }
-        }
         const WHEEL_DELTA: i32 = 120;
-        let lines = (delta_pixels / 36).clamp(-12, 12);
+        let lines = (delta_pixels / 36).clamp(-8, 8);
         let lines = if lines == 0 { delta_pixels.signum() } else { lines };
         let flags = match direction {
             ScrollDirection::Vertical => MOUSEEVENTF_WHEEL,
@@ -210,7 +286,7 @@ pub fn send_scroll_wheel_pixels(
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (direction, target_point);
+        let _ = direction;
         Err(ScrollError::PlatformInput(
             "synthetic scroll input is only supported on macOS and Windows".to_string(),
         ))
@@ -222,6 +298,7 @@ pub struct ScrollCaptureLoop {
     config: ScrollLoopConfig,
     state: ScrollLoopState,
     stitcher: ScrollStitcher,
+    consecutive_no_progress: u32,
 }
 
 impl ScrollCaptureLoop {
@@ -232,6 +309,7 @@ impl ScrollCaptureLoop {
             config,
             state: ScrollLoopState::Idle,
             stitcher,
+            consecutive_no_progress: 0,
         }
     }
 
@@ -249,7 +327,10 @@ impl ScrollCaptureLoop {
 
     /// Switches between automatic wheel injection and manual user-driven scrolling mid-session.
     pub fn set_mode(&mut self, mode: ScrollCaptureMode) {
-        self.config.mode = mode;
+        if self.config.mode != mode {
+            self.config.mode = mode;
+            self.consecutive_no_progress = 0;
+        }
     }
 
     /// Builds a fast live preview thumbnail of the currently stitched strip.
@@ -263,6 +344,7 @@ impl ScrollCaptureLoop {
         if self.state == ScrollLoopState::Completed {
             self.config.mode = ScrollCaptureMode::Manual;
             self.state = ScrollLoopState::Capturing;
+            self.consecutive_no_progress = 0;
         }
     }
 
@@ -275,6 +357,7 @@ impl ScrollCaptureLoop {
             )));
         }
         self.state = ScrollLoopState::Capturing;
+        self.consecutive_no_progress = 0;
         Ok(())
     }
 
@@ -290,14 +373,29 @@ impl ScrollCaptureLoop {
         let outcome = self.stitcher.push_frame(frame)?;
         let stats = self.stitcher.stats();
 
-        if matches!(outcome, StitchFrameOutcome::AutoStopped { .. }) {
+        match outcome {
+            StitchFrameOutcome::Initialized | StitchFrameOutcome::Appended { .. } => {
+                self.consecutive_no_progress = 0;
+            }
+            StitchFrameOutcome::Duplicate { .. } | StitchFrameOutcome::NoMatch { .. } => {
+                self.consecutive_no_progress = self.consecutive_no_progress.saturating_add(1);
+            }
+            StitchFrameOutcome::AutoStopped { .. } => {
+                self.consecutive_no_progress = self.config.stitch.max_consecutive_duplicates;
+            }
+        }
+
+        let auto_stalled = self.config.mode == ScrollCaptureMode::Auto
+            && self.consecutive_no_progress >= self.config.stitch.max_consecutive_duplicates.max(1);
+
+        if matches!(outcome, StitchFrameOutcome::AutoStopped { .. }) || auto_stalled {
             // In Manual mode never auto-stop when the user pauses between scroll gestures.
             if self.config.mode == ScrollCaptureMode::Manual {
                 let consecutive = match outcome {
                     StitchFrameOutcome::AutoStopped {
                         consecutive_duplicates,
                     } => consecutive_duplicates,
-                    _ => 0,
+                    _ => self.consecutive_no_progress,
                 };
                 return Ok(ScrollStepAction::Continue {
                     outcome: StitchFrameOutcome::Duplicate {
@@ -349,5 +447,19 @@ impl ScrollCaptureLoop {
         }
         self.state = ScrollLoopState::Completed;
         self.stitcher.finish_to_buffer()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_scroll_mode_is_safe_manual_and_read_helpers_do_not_panic() {
+        assert_eq!(ScrollCaptureMode::default(), ScrollCaptureMode::Manual);
+        assert_eq!(ScrollLoopConfig::default().mode, ScrollCaptureMode::Manual);
+        // Read-only hardware state queries must never panic or mutate pointer state.
+        let _pos = current_cursor_position();
+        let _esc = is_escape_key_pressed();
     }
 }
