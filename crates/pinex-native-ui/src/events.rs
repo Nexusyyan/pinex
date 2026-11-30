@@ -118,6 +118,35 @@ pub struct ScrollHudSnapshot {
     pub ax_trusted: bool,
 }
 
+/// Interactive user action triggered from the native floating OCR Result panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OcrPanelAction {
+    /// Copies the current (possibly user-edited) text from the OCR result panel to clipboard.
+    CopyText(String),
+    /// Closes the OCR result panel and frees its native resources.
+    Close,
+}
+
+/// Current display state of the native floating OCR Result panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OcrPanelStatus {
+    Loading,
+    Ready {
+        text: String,
+        line_count: usize,
+        qr_count: usize,
+        elapsed_ms: u64,
+        copied: bool,
+    },
+    Empty {
+        elapsed_ms: u64,
+    },
+    Error(String),
+}
+
+/// Thread-safe callback sink used by `src-tauri` to handle OCR panel actions.
+pub type OcrPanelCallback = Arc<dyn Fn(OcrPanelAction) + Send + Sync>;
+
 /// Thread-safe callback sink used by `src-tauri` to observe live Scroll Capture HUD actions.
 pub type ScrollHudCallback = Arc<dyn Fn(ScrollHudAction) + Send + Sync>;
 

@@ -389,6 +389,7 @@ async fn run_install_task(app: &AppHandle, state: &Arc<HostState>) {
             tracing::info!("signed update installed successfully; restarting Pinex");
             state.mark_quitting();
             native_bridge::close_scroll_hud(app);
+            native_bridge::close_ocr_panel(app);
             native_bridge::close_capture_overlay(app);
             native_bridge::close_all_pin_windows(app);
             state.shutdown();

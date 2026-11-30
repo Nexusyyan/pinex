@@ -14,21 +14,22 @@ use std::sync::OnceLock;
 use pinex_core::geometry::RectI32;
 use pinex_core::image_buf::RgbaBuffer;
 use tracing::debug;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, InvalidateRect,
-    PAINTSTRUCT, StretchDIBits, SRCCOPY,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreatePen, DIB_RGB_COLORS, DeleteObject,
+    EndPaint, HGDIOBJ, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    SelectObject, StretchDIBits,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowLongW, HTCAPTION,
-    IDC_ARROW, LWA_ALPHA, LoadCursorW, MF_SEPARATOR, MF_STRING, RegisterClassExW, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowLongW,
+    HTCAPTION, IDC_ARROW, LWA_ALPHA, LoadCursorW, MF_SEPARATOR, MF_STRING, RegisterClassExW,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE, WM_DESTROY,
     WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
@@ -315,8 +316,10 @@ unsafe extern "system" fn pin_wnd_proc(
                     },
                     ..Default::default()
                 };
-                let dst_w = (ps.rcPaint.right - ps.rcPaint.left).max(1);
-                let dst_h = (ps.rcPaint.bottom - ps.rcPaint.top).max(1);
+                let mut rc = RECT::default();
+                let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+                let dst_w = (rc.right - rc.left).max(1);
+                let dst_h = (rc.bottom - rc.top).max(1);
                 unsafe {
                     let _ = StretchDIBits(
                         hdc,
@@ -333,6 +336,22 @@ unsafe extern "system" fn pin_wnd_proc(
                         DIB_RGB_COLORS,
                         SRCCOPY,
                     );
+                    // Crisp 2px accent border (sky-blue normal / amber click-through) so floating
+                    // pinned screenshots stand out clearly against underlying windows.
+                    let color = if state.click_through {
+                        COLORREF(0x000A_9EF5) // BGR for #F59E0A
+                    } else {
+                        COLORREF(0x00FA_BD38) // BGR for #38BDFA
+                    };
+                    let pen = CreatePen(PS_SOLID, 2, color);
+                    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                    let _ = MoveToEx(hdc, 1, 1, None);
+                    let _ = LineTo(hdc, dst_w - 2, 1);
+                    let _ = LineTo(hdc, dst_w - 2, dst_h - 2);
+                    let _ = LineTo(hdc, 1, dst_h - 2);
+                    let _ = LineTo(hdc, 1, 1);
+                    SelectObject(hdc, old_pen);
+                    let _ = DeleteObject(HGDIOBJ(pen.0));
                 }
             }
             unsafe {

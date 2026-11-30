@@ -8,8 +8,9 @@ use pinex_capture::CaptureSession;
 use pinex_core::geometry::RectI32;
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_native_ui::{
-    CaptureCommitAction, NativeUiCallback, NativeUiEvent, PinContextAction, PinId,
-    ScrollHudCallback, ScrollHudSnapshot, UiLocale, UiTheme,
+    CaptureCommitAction, NativeUiCallback, NativeUiEvent, OcrPanelAction, OcrPanelCallback,
+    OcrPanelStatus, PinContextAction, PinId, ScrollHudCallback, ScrollHudSnapshot, UiLocale,
+    UiTheme,
 };
 use tauri::{AppHandle, Manager};
 
@@ -28,6 +29,8 @@ thread_local! {
         RefCell::new(HashMap::new());
     static MAC_SCROLL_HUD: RefCell<Option<pinex_native_ui::macos::PinexScrollHud>> =
         const { RefCell::new(None) };
+    static MAC_OCR_PANEL: RefCell<Option<pinex_native_ui::macos::PinexOcrPanel>> =
+        const { RefCell::new(None) };
 }
 
 #[cfg(target_os = "windows")]
@@ -37,6 +40,8 @@ thread_local! {
     static WIN_PINS: RefCell<HashMap<PinId, pinex_native_ui::windows::PinHwnd>> =
         RefCell::new(HashMap::new());
     static WIN_SCROLL_HUD: RefCell<Option<pinex_native_ui::windows::ScrollHudHwnd>> =
+        const { RefCell::new(None) };
+    static WIN_OCR_PANEL: RefCell<Option<pinex_native_ui::windows::OcrResultHwnd>> =
         const { RefCell::new(None) };
 }
 
@@ -172,10 +177,10 @@ pub fn open_scroll_hud(
     theme: UiTheme,
     locale: UiLocale,
     callback: ScrollHudCallback,
-) -> Result<Vec<u32>, String> {
+) -> Result<(Vec<u32>, RectI32), String> {
     #[cfg(target_os = "macos")]
     {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u32>, String>>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(Vec<u32>, RectI32), String>>(1);
         app.run_on_main_thread(move || {
             let Some(mtm) = objc2::MainThreadMarker::new() else {
                 let _ = tx.send(Err("open_scroll_hud invoked off macOS main thread".to_string()));
@@ -196,8 +201,9 @@ pub fn open_scroll_hud(
                 ) {
                     Ok(hud) => {
                         let ids = hud.window_numbers();
+                        let ctrl_rect = hud.control_rect();
                         *slot.borrow_mut() = Some(hud);
-                        let _ = tx.send(Ok(ids));
+                        let _ = tx.send(Ok((ids, ctrl_rect)));
                     }
                     Err(err) => {
                         let _ = tx.send(Err(err));
@@ -213,7 +219,7 @@ pub fn open_scroll_hud(
 
     #[cfg(target_os = "windows")]
     {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u32>, String>>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(Vec<u32>, RectI32), String>>(1);
         app.run_on_main_thread(move || {
             WIN_SCROLL_HUD.with(|slot| {
                 if let Some(mut existing) = slot.borrow_mut().take() {
@@ -229,8 +235,9 @@ pub fn open_scroll_hud(
                 ) {
                     Ok(hud) => {
                         let ids = hud.window_numbers();
+                        let ctrl_rect = hud.control_rect();
                         *slot.borrow_mut() = Some(hud);
-                        let _ = tx.send(Ok(ids));
+                        let _ = tx.send(Ok((ids, ctrl_rect)));
                     }
                     Err(err) => {
                         let _ = tx.send(Err(err));
@@ -247,7 +254,7 @@ pub fn open_scroll_hud(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (app, region, screen_bounds, initial, theme, locale, callback);
-        Ok(Vec::new())
+        Ok((Vec::new(), RectI32::new(0, 0, 0, 0)))
     }
 }
 
@@ -302,6 +309,139 @@ pub fn close_scroll_hud(app: &AppHandle) {
     {
         let _ = app.run_on_main_thread(|| {
             WIN_SCROLL_HUD.with(|slot| {
+                if let Some(mut existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+            });
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+    }
+}
+
+/// Opens or replaces the native floating OCR Result panel on the OS main thread.
+pub fn open_ocr_panel(
+    app: &AppHandle,
+    anchor_region: RectI32,
+    screen_bounds: RectI32,
+    theme: UiTheme,
+    locale: UiLocale,
+    callback: OcrPanelCallback,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                tracing::warn!("open_ocr_panel invoked off macOS main thread");
+                return;
+            };
+            MAC_OCR_PANEL.with(|slot| {
+                if let Some(existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+                match pinex_native_ui::macos::PinexOcrPanel::open(
+                    mtm,
+                    anchor_region,
+                    screen_bounds,
+                    theme,
+                    locale,
+                    callback,
+                ) {
+                    Ok(panel) => {
+                        *slot.borrow_mut() = Some(panel);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to open macOS OCR panel");
+                    }
+                }
+            });
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            WIN_OCR_PANEL.with(|slot| {
+                if let Some(mut existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+                match pinex_native_ui::windows::OcrResultHwnd::open(
+                    anchor_region,
+                    screen_bounds,
+                    theme,
+                    locale,
+                    callback,
+                ) {
+                    Ok(hwnd) => {
+                        *slot.borrow_mut() = Some(hwnd);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to open Windows OCR panel");
+                    }
+                }
+            });
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, anchor_region, screen_bounds, theme, locale, callback);
+    }
+}
+
+/// Updates the native floating OCR Result panel and optionally copies recognized text on the OS main thread.
+pub fn update_ocr_panel(
+    app: &AppHandle,
+    status: OcrPanelStatus,
+    auto_copy_text: Option<String>,
+) {
+    let _ = app.run_on_main_thread(move || {
+        if let Some(text) = auto_copy_text
+            && !text.trim().is_empty()
+            && let Err(err) = pinex_core::clipboard::write_clipboard_text(&text)
+        {
+            tracing::warn!(error = %err, "failed to write OCR result to clipboard on main thread");
+        }
+
+        #[cfg(target_os = "macos")]
+        MAC_OCR_PANEL.with(|slot| {
+            if let Some(panel) = slot.borrow().as_ref() {
+                panel.set_status(status);
+            }
+        });
+
+        #[cfg(target_os = "windows")]
+        WIN_OCR_PANEL.with(|slot| {
+            if let Some(hwnd) = slot.borrow_mut().as_mut() {
+                hwnd.set_status(status);
+            }
+        });
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = status;
+    });
+}
+
+/// Closes any open native floating OCR Result panel on the OS main thread.
+pub fn close_ocr_panel(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(|| {
+            MAC_OCR_PANEL.with(|slot| {
+                if let Some(existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+            });
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app.run_on_main_thread(|| {
+            WIN_OCR_PANEL.with(|slot| {
                 if let Some(mut existing) = slot.borrow_mut().take() {
                     existing.close();
                 }
@@ -633,7 +773,7 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
                     }
                 }
                 CaptureCommitAction::Ocr => {
-                    spawn_ocr_job(app.clone(), Arc::clone(&state), image);
+                    spawn_ocr_job(app.clone(), Arc::clone(&state), region, image);
                 }
                 CaptureCommitAction::ScrollCapture => {
                     commands::start_scroll_capture_background(app, Some(region));
@@ -670,8 +810,11 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
             handle_pin_context_action(app, &state, pin_id, action);
             tray::refresh_tray_status(app);
         }
-        NativeUiEvent::OcrRequested { image, .. } => {
-            spawn_ocr_job(app.clone(), Arc::clone(&state), image);
+        NativeUiEvent::OcrRequested { region, image } => {
+            state.set_last_region(region);
+            close_capture_overlay(app);
+            spawn_ocr_job(app.clone(), Arc::clone(&state), region, image);
+            tray::refresh_tray_status(app);
         }
         NativeUiEvent::ScrollCaptureRequested { region } => {
             state.set_last_region(region);
@@ -680,16 +823,56 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
             tray::refresh_tray_status(app);
         }
         NativeUiEvent::RecordRequested { region } => {
+            state.set_last_region(region);
+            close_capture_overlay(app);
             commands::toggle_recording_action(app, Some(region));
+            tray::refresh_tray_status(app);
         }
     }
 }
 
-fn spawn_ocr_job(app: AppHandle, state: Arc<HostState>, image: RgbaBuffer) {
+fn spawn_ocr_job(app: AppHandle, state: Arc<HostState>, region: RectI32, image: RgbaBuffer) {
+    let theme = state.resolve_ui_theme();
+    let locale = state.resolve_ui_locale();
+    let screen_bounds = state
+        .capture_backend()
+        .list_displays()
+        .ok()
+        .and_then(|displays| {
+            let cx = region.x + region.width / 2;
+            let cy = region.y + region.height / 2;
+            displays
+                .iter()
+                .find(|d| {
+                    cx >= d.bounds.x
+                        && cy >= d.bounds.y
+                        && cx < d.bounds.right()
+                        && cy < d.bounds.bottom()
+                })
+                .or_else(|| displays.first())
+                .map(|d| d.bounds)
+        })
+        .unwrap_or_else(|| RectI32::new(0, 0, 1440, 900));
+
+    let app_cb = app.clone();
+    let panel_cb: OcrPanelCallback = Arc::new(move |action: OcrPanelAction| match action {
+        OcrPanelAction::CopyText(text) => {
+            let _ = app_cb.run_on_main_thread(move || {
+                if let Err(err) = pinex_core::clipboard::write_clipboard_text(&text) {
+                    tracing::warn!(error = %err, "failed to copy edited OCR text");
+                }
+            });
+        }
+        OcrPanelAction::Close => {
+            close_ocr_panel(&app_cb);
+        }
+    });
+    open_ocr_panel(&app, region, screen_bounds, theme, locale, panel_cb);
+
     let _ = thread::Builder::new()
         .name("pinex-ocr-dispatch".to_string())
         .spawn(move || {
-            match state.run_ocr(&image) {
+            match state.run_ocr_raw(&image) {
                 Ok(resp) => {
                     tracing::debug!(
                         blocks = resp.blocks.len(),
@@ -697,9 +880,44 @@ fn spawn_ocr_job(app: AppHandle, state: Arc<HostState>, image: RgbaBuffer) {
                         elapsed_ms = resp.elapsed_ms,
                         "ephemeral OCR completed"
                     );
+                    let text_body = resp.full_text();
+                    let qr_body = resp
+                        .qr_codes
+                        .iter()
+                        .map(|q| q.payload.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let combined = match (text_body.trim().is_empty(), qr_body.trim().is_empty()) {
+                        (false, true) => text_body,
+                        (true, false) => qr_body,
+                        (false, false) => format!("{text_body}\n\n[QR]\n{qr_body}"),
+                        (true, true) => String::new(),
+                    };
+                    if combined.trim().is_empty() {
+                        update_ocr_panel(
+                            &app,
+                            OcrPanelStatus::Empty {
+                                elapsed_ms: resp.elapsed_ms,
+                            },
+                            None,
+                        );
+                    } else {
+                        update_ocr_panel(
+                            &app,
+                            OcrPanelStatus::Ready {
+                                text: combined.clone(),
+                                line_count: resp.blocks.len(),
+                                qr_count: resp.qr_codes.len(),
+                                elapsed_ms: resp.elapsed_ms,
+                                copied: true,
+                            },
+                            Some(combined),
+                        );
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "ephemeral OCR failed");
+                    update_ocr_panel(&app, OcrPanelStatus::Error(err), None);
                 }
             }
             tray::refresh_tray_status(&app);
@@ -734,13 +952,14 @@ fn handle_pin_context_action(
             }
         }
         PinContextAction::Ocr => {
-            let baked = state
-                .pin_manager
-                .lock()
-                .ok()
-                .and_then(|mut pins| pins.get_mut(pin_id)?.render_baked_rgba().ok());
-            if let Some(img) = baked {
-                spawn_ocr_job(app.clone(), Arc::clone(state), img);
+            let baked = state.pin_manager.lock().ok().and_then(|mut pins| {
+                let pin = pins.get_mut(pin_id)?;
+                let bounds = pin.bounds;
+                let img = pin.render_baked_rgba().ok()?;
+                Some((bounds, img))
+            });
+            if let Some((bounds, img)) = baked {
+                spawn_ocr_job(app.clone(), Arc::clone(state), bounds, img);
             }
         }
         PinContextAction::ToggleAnnotate => {

@@ -599,19 +599,16 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
     };
     let (screen_bounds, single_display_id) = resolve_screen_for_region(&state, target_region);
     let ax_trusted = state.check_permissions().accessibility;
-    let initial_cursor = current_cursor_position();
-    let cursor_starts_inside =
-        initial_cursor.is_some_and(|pt| cursor_inside_region(pt, target_region));
-    // Only auto-start automatic scrolling when explicitly configured AND the user's pointer is
-    // already inside the scroll viewport; never warp or pull the cursor.
-    let initial_auto =
-        cfg.scroll.mode == ScrollCaptureMode::Auto && ax_trusted && cursor_starts_inside;
+    // When Auto mode is configured in Settings and Accessibility is granted, arm Auto mode in
+    // safe cursor-wait state: scrolling starts automatically as soon as the pointer rests inside
+    // the capture frame (and outside the control pill), never warping or fighting the mouse.
+    let initial_auto = cfg.scroll.mode == ScrollCaptureMode::Auto && ax_trusted;
     let initial_snapshot = ScrollHudSnapshot {
         stitched_width: 0,
         stitched_height: 0,
         frames_stitched: 0,
         auto_scroll: initial_auto,
-        waiting_for_cursor: false,
+        waiting_for_cursor: initial_auto,
         at_bottom: false,
         ax_trusted,
     };
@@ -628,17 +625,20 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                 let was_auto = control_cb.auto_scroll.load(Ordering::Acquire);
                 if !was_auto && !live_trusted {
                     let _ = pinex_capture::request_permission(PermissionKind::Accessibility);
+                    let mut snap = control_cb.current_snapshot();
+                    snap.auto_scroll = false;
+                    snap.waiting_for_cursor = true;
+                    snap.ax_trusted = false;
+                    control_cb.update_snapshot(snap.clone());
+                    native_bridge::update_scroll_hud(&app_cb, snap, None);
                     return;
                 }
                 let next_auto = !was_auto;
                 control_cb.auto_scroll.store(next_auto, Ordering::Release);
                 control_cb.mode_changed.store(true, Ordering::Release);
-                let waiting = next_auto
-                    && !current_cursor_position()
-                        .is_some_and(|pt| cursor_inside_region(pt, target_region));
                 let mut snap = control_cb.current_snapshot();
                 snap.auto_scroll = next_auto;
-                snap.waiting_for_cursor = waiting;
+                snap.waiting_for_cursor = next_auto;
                 snap.ax_trusted = live_trusted;
                 if next_auto {
                     snap.at_bottom = false;
@@ -657,7 +657,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
 
     let theme = state.resolve_ui_theme();
     let locale = state.resolve_ui_locale();
-    let hud_window_ids = match native_bridge::open_scroll_hud(
+    let (hud_window_ids, control_rect) = match native_bridge::open_scroll_hud(
         &app,
         target_region,
         screen_bounds,
@@ -666,7 +666,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
         locale,
         hud_cb,
     ) {
-        Ok(ids) => ids,
+        Ok(res) => res,
         Err(err) => {
             tracing::warn!(error = %err, "failed to open live scroll HUD");
             return;
@@ -674,11 +674,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
     };
 
     let loop_cfg = ScrollLoopConfig {
-        mode: if initial_auto {
-            ScrollCaptureMode::Auto
-        } else {
-            ScrollCaptureMode::Manual
-        },
+        mode: ScrollCaptureMode::Manual,
         direction: ScrollDirection::Vertical,
         max_frames: 150,
         stitch: StitchConfig {
@@ -698,11 +694,14 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
     let trigger = ScrollWheelTrigger::from_explicit_user_action();
     let mut at_bottom = false;
     let mut reached_max = false;
-    let mut auto_anchor: Option<(i32, i32)> = if initial_auto { initial_cursor } else { None };
-    let mut waiting_for_cursor = false;
+    let mut auto_anchor: Option<(i32, i32)> = None;
+    let mut settle_candidate: Option<((i32, i32), std::time::Instant)> = None;
+    let mut waiting_for_cursor = initial_auto;
     let mut auto_steps_sent: u32 = 0;
-    const MAX_AUTO_STEPS_PER_BURST: u32 = 50;
-    const AUTO_MOUSE_ESCAPE_PX: i32 = 24;
+    const MAX_AUTO_STEPS_PER_BURST: u32 = 60;
+    const AUTO_MOUSE_ESCAPE_PX: i32 = 42;
+    const AUTO_SETTLE_DRIFT_PX: i32 = 8;
+    const AUTO_SETTLE_MS: u64 = 220;
 
     while control.pending_finish().is_none() && !state.is_quitting() {
         // Hardware global Escape kill-switch: always aborts immediately regardless of app focus.
@@ -714,17 +713,13 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
         let mut auto_active = control.auto_scroll.load(Ordering::Acquire);
         if control.mode_changed.swap(false, Ordering::AcqRel) {
             auto_steps_sent = 0;
+            auto_anchor = None;
+            settle_candidate = None;
             if auto_active {
-                let cur = current_cursor_position();
-                if cur.is_some_and(|pt| cursor_inside_region(pt, target_region)) {
-                    auto_anchor = cur;
-                    waiting_for_cursor = false;
-                } else {
-                    auto_anchor = None;
-                    waiting_for_cursor = true;
-                }
+                at_bottom = false;
+                waiting_for_cursor = true;
+                scroll_loop.reset_stall_counters();
             } else {
-                auto_anchor = None;
                 waiting_for_cursor = false;
             }
             let stats = scroll_loop.stats();
@@ -743,47 +738,98 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
 
         // Cursor-safety guard for Auto mode:
         // - Never warp the cursor.
-        // - If user clicked Auto outside the region, wait calmly until they move inside.
-        // - Once active inside, ANY deliberate pointer move (> 24px) or exit immediately pauses Auto.
+        // - Wait until pointer moves inside `target_region` (and OFF `control_rect`) and rests
+        //   within <= 8px for 220ms before locking `auto_anchor`.
+        // - Once locked, ANY deliberate pointer move (> 42px) or exit immediately pauses Auto.
         if auto_active {
             match (auto_anchor, current_cursor_position()) {
-                (None, Some(cur)) if cursor_inside_region(cur, target_region) => {
-                    // Wait one short settle tick before anchoring so cursor glide finishes.
-                    sleep_interruptible(&control, &state, 180);
-                    if control.pending_finish().is_some() || state.is_quitting() {
-                        break;
-                    }
-                    if let Some(settled) = current_cursor_position()
-                        && cursor_inside_region(settled, target_region)
-                    {
-                        auto_anchor = Some(settled);
-                        if waiting_for_cursor {
-                            waiting_for_cursor = false;
-                            let stats = scroll_loop.stats();
-                            let snap = ScrollHudSnapshot {
-                                stitched_width: stats.stitched_width,
-                                stitched_height: stats.stitched_height,
-                                frames_stitched: stats.frames_stitched,
-                                auto_scroll: true,
-                                waiting_for_cursor: false,
-                                at_bottom,
-                                ax_trusted: state.check_permissions().accessibility,
-                            };
-                            control.update_snapshot(snap.clone());
-                            native_bridge::update_scroll_hud(&app, snap, None);
+                (None, Some(cur))
+                    if cursor_ready_for_auto(cur, target_region, control_rect) =>
+                {
+                    let now = std::time::Instant::now();
+                    let settled = match settle_candidate {
+                        Some((prev, since))
+                            if (cur.0 - prev.0).abs() <= AUTO_SETTLE_DRIFT_PX
+                                && (cur.1 - prev.1).abs() <= AUTO_SETTLE_DRIFT_PX =>
+                        {
+                            now.duration_since(since) >= Duration::from_millis(AUTO_SETTLE_MS)
                         }
+                        _ => {
+                            settle_candidate = Some((cur, now));
+                            false
+                        }
+                    };
+                    if settled {
+                        auto_anchor = Some(cur);
+                        settle_candidate = None;
+                        waiting_for_cursor = false;
+                        at_bottom = false;
+                        scroll_loop.reset_stall_counters();
+                        scroll_loop.set_mode(ScrollCaptureMode::Auto);
+                        let stats = scroll_loop.stats();
+                        let snap = ScrollHudSnapshot {
+                            stitched_width: stats.stitched_width,
+                            stitched_height: stats.stitched_height,
+                            frames_stitched: stats.frames_stitched,
+                            auto_scroll: true,
+                            waiting_for_cursor: false,
+                            at_bottom: false,
+                            ax_trusted: state.check_permissions().accessibility,
+                        };
+                        control.update_snapshot(snap.clone());
+                        native_bridge::update_scroll_hud(&app, snap, None);
+
+                        // Fire the first scroll tick immediately once Frame 0 is already captured
+                        // so the very next capture observes fresh scrolled pixels.
+                        if stats.frames_stitched >= 1 && !is_escape_key_pressed() {
+                            let step_px = -((f64::from(target_region.height) * 0.36)
+                                .clamp(112.0, 240.0) as i32);
+                            if let Err(err) = send_scroll_wheel_pixels(
+                                &trigger,
+                                ScrollDirection::Vertical,
+                                step_px,
+                                None,
+                            ) {
+                                tracing::warn!(
+                                    error = %err,
+                                    "initial auto-scroll wheel post failed; pausing auto mode"
+                                );
+                                auto_active = false;
+                                auto_anchor = None;
+                                control.auto_scroll.store(false, Ordering::Release);
+                                let err_snap = ScrollHudSnapshot {
+                                    stitched_width: stats.stitched_width,
+                                    stitched_height: stats.stitched_height,
+                                    frames_stitched: stats.frames_stitched,
+                                    auto_scroll: false,
+                                    waiting_for_cursor: true,
+                                    at_bottom,
+                                    ax_trusted: false,
+                                };
+                                control.update_snapshot(err_snap.clone());
+                                native_bridge::update_scroll_hud(&app, err_snap, None);
+                            } else {
+                                auto_steps_sent = auto_steps_sent.saturating_add(1);
+                                sleep_interruptible(&control, &state, 340);
+                                continue;
+                            }
+                        }
+                    } else {
+                        waiting_for_cursor = true;
                     }
                 }
                 (None, _) => {
+                    settle_candidate = None;
                     waiting_for_cursor = true;
                 }
                 (Some((ax, ay)), Some(cur)) => {
                     let moved_away = (cur.0 - ax).abs() > AUTO_MOUSE_ESCAPE_PX
                         || (cur.1 - ay).abs() > AUTO_MOUSE_ESCAPE_PX
-                        || !cursor_inside_region(cur, target_region);
+                        || !cursor_ready_for_auto(cur, target_region, control_rect);
                     if moved_away || auto_steps_sent >= MAX_AUTO_STEPS_PER_BURST {
                         auto_active = false;
                         auto_anchor = None;
+                        settle_candidate = None;
                         waiting_for_cursor = false;
                         control.auto_scroll.store(false, Ordering::Release);
                         let stats = scroll_loop.stats();
@@ -803,6 +849,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                 (Some(_), None) => {
                     auto_active = false;
                     auto_anchor = None;
+                    settle_candidate = None;
                     waiting_for_cursor = false;
                     control.auto_scroll.store(false, Ordering::Release);
                 }
@@ -882,11 +929,12 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                         |((ax, ay), cur)| {
                             (cur.0 - ax).abs() <= AUTO_MOUSE_ESCAPE_PX
                                 && (cur.1 - ay).abs() <= AUTO_MOUSE_ESCAPE_PX
-                                && cursor_inside_region(cur, target_region)
+                                && cursor_ready_for_auto(cur, target_region, control_rect)
                         },
                     );
                     if !still_anchored {
                         auto_anchor = None;
+                        settle_candidate = None;
                         waiting_for_cursor = false;
                         control.auto_scroll.store(false, Ordering::Release);
                         let snap = ScrollHudSnapshot {
@@ -902,7 +950,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                         native_bridge::update_scroll_hud(&app, snap, None);
                     } else {
                         let step_px =
-                            -((f64::from(target_region.height) * 0.36).clamp(108.0, 216.0) as i32);
+                            -((f64::from(target_region.height) * 0.36).clamp(112.0, 240.0) as i32);
                         // NEVER pass a cursor warp point: wheel posts cleanly at the user's cursor.
                         if let Err(err) = send_scroll_wheel_pixels(
                             &trigger,
@@ -915,6 +963,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                                 "synthetic scroll failed; falling back to manual scroll mode"
                             );
                             auto_anchor = None;
+                            settle_candidate = None;
                             waiting_for_cursor = false;
                             control.auto_scroll.store(false, Ordering::Release);
                             let snap = ScrollHudSnapshot {
@@ -922,7 +971,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                                 stitched_height: stats.stitched_height,
                                 frames_stitched: stats.frames_stitched,
                                 auto_scroll: false,
-                                waiting_for_cursor: false,
+                                waiting_for_cursor: true,
                                 at_bottom,
                                 ax_trusted: false,
                             };
@@ -936,6 +985,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
             }
             Ok(ScrollStepAction::AutoStopped { stats }) => {
                 auto_anchor = None;
+                settle_candidate = None;
                 waiting_for_cursor = false;
                 control.auto_scroll.store(false, Ordering::Release);
                 at_bottom = true;
@@ -954,6 +1004,7 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
             }
             Ok(ScrollStepAction::MaxFramesReached { stats }) => {
                 auto_anchor = None;
+                settle_candidate = None;
                 waiting_for_cursor = false;
                 control.auto_scroll.store(false, Ordering::Release);
                 at_bottom = true;
@@ -1081,6 +1132,23 @@ fn cursor_inside_region(pt: (i32, i32), region: RectI32) -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+fn cursor_ready_for_auto(pt: (i32, i32), region: RectI32, control_rect: RectI32) -> bool {
+    if !cursor_inside_region(pt, region) {
+        return false;
+    }
+    if control_rect.width > 0 && control_rect.height > 0 {
+        let over_control = pt.0 >= control_rect.x - 6
+            && pt.0 < control_rect.right() + 6
+            && pt.1 >= control_rect.y - 6
+            && pt.1 < control_rect.bottom() + 6;
+        if over_control {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn resolve_screen_for_region(state: &HostState, region: RectI32) -> (RectI32, Option<u32>) {
     let cx = region.x + region.width / 2;
     let cy = region.y + region.height / 2;
@@ -1169,6 +1237,7 @@ pub fn toggle_recording_action(app: &AppHandle, region: Option<RectI32>) {
 pub fn quit_application(app: &AppHandle) {
     native_bridge::close_capture_overlay(app);
     native_bridge::close_scroll_hud(app);
+    native_bridge::close_ocr_panel(app);
     native_bridge::close_all_pin_windows(app);
     if let Some(state) = app.try_state::<Arc<HostState>>() {
         state.shutdown();

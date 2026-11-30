@@ -285,26 +285,88 @@ fn draw_overlay_vector_hud(
             scrim_color,
         );
 
-        // 3. Crisp 1.5px Fluent selection border + outer dark halo.
+        // 3. Prominent high-contrast Fluent selection/snap border + dark halo + inner bright edge.
         if sw > 0.0 && sh > 0.0 {
             stroke_rect_color(
                 pixmap,
-                sx - 1.0,
-                sy - 1.0,
-                sw + 2.0,
-                sh + 2.0,
-                1.0,
-                Color::from_rgba8(0, 0, 0, 76),
+                sx - 1.5,
+                sy - 1.5,
+                sw + 3.0,
+                sh + 3.0,
+                2.0,
+                Color::from_rgba8(0, 0, 0, 158),
             );
             stroke_rect_color(
                 pixmap,
-                sx + 0.5,
-                sy + 0.5,
-                (sw - 1.0).max(1.0),
-                (sh - 1.0).max(1.0),
-                1.5,
+                sx,
+                sy,
+                sw.max(1.0),
+                sh.max(1.0),
+                2.5,
                 to_skia_color(state.palette.selection_border),
             );
+            if sw >= 8.0 && sh >= 8.0 {
+                stroke_rect_color(
+                    pixmap,
+                    sx + 1.5,
+                    sy + 1.5,
+                    (sw - 3.0).max(1.0),
+                    (sh - 3.0).max(1.0),
+                    1.0,
+                    Color::from_rgba8(255, 255, 255, 165),
+                );
+            }
+
+            if *state.controller.phase() == CapturePhase::HoverSnap && sw >= 24.0 && sh >= 24.0 {
+                let corner = 14.0_f32.min(sw * 0.25).min(sh * 0.25);
+                let mut pb = PathBuilder::new();
+                pb.move_to(sx, sy + corner);
+                pb.line_to(sx, sy);
+                pb.line_to(sx + corner, sy);
+                pb.move_to(sx + sw - corner, sy);
+                pb.line_to(sx + sw, sy);
+                pb.line_to(sx + sw, sy + corner);
+                pb.move_to(sx, sy + sh - corner);
+                pb.line_to(sx, sy + sh);
+                pb.line_to(sx + corner, sy + sh);
+                pb.move_to(sx + sw - corner, sy + sh);
+                pb.line_to(sx + sw, sy + sh);
+                pb.line_to(sx + sw, sy + sh - corner);
+                if let Some(path) = pb.finish() {
+                    let mut halo_paint = Paint::default();
+                    halo_paint.set_color(Color::from_rgba8(0, 0, 0, 140));
+                    halo_paint.anti_alias = true;
+                    let halo_stroke = Stroke {
+                        width: 4.8,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(
+                        &path,
+                        &halo_paint,
+                        &halo_stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                    let mut white_paint = Paint::default();
+                    white_paint.set_color(Color::WHITE);
+                    white_paint.anti_alias = true;
+                    let white_stroke = Stroke {
+                        width: 2.6,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(
+                        &path,
+                        &white_paint,
+                        &white_stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
 
             // Dimension + snap badge pill.
             draw_dimension_badge(pixmap, state, sel, sx, sy, vw, vh, texts);
@@ -316,8 +378,9 @@ fn draw_overlay_vector_hud(
             for (_, center) in resize_handle_centers(sel) {
                 let cx = (center.x - vb.x) as f32;
                 let cy = (center.y - vb.y) as f32;
-                fill_circle(pixmap, cx, cy, 4.0, Color::WHITE);
-                stroke_circle(pixmap, cx, cy, 4.0, 1.5, border_col);
+                fill_circle(pixmap, cx, cy, 5.75, Color::from_rgba8(0, 0, 0, 90));
+                fill_circle(pixmap, cx, cy, 4.75, Color::WHITE);
+                stroke_circle(pixmap, cx, cy, 4.75, 2.0, border_col);
             }
         }
     } else {

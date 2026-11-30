@@ -650,3 +650,63 @@ fn retina_scale_frame_zero_spillover_preserves_preview_and_trims_sticky_footer()
         thumb1.height()
     );
 }
+
+#[test]
+fn switching_manual_to_auto_after_idle_duplicates_still_sends_scroll_events() {
+    let width = 320u32;
+    let viewport_h = 200u32;
+    let content_h = 520u32;
+    let doc = build_synthetic_document(width, content_h);
+    let f0 = render_viewport_frame(&doc, width, viewport_h, 0, 0, 0);
+    let f1 = render_viewport_frame(&doc, width, viewport_h, 0, 0, 120);
+
+    let mut scroll_loop = ScrollCaptureLoop::new(ScrollLoopConfig {
+        mode: ScrollCaptureMode::Manual,
+        stitch: StitchConfig {
+            max_consecutive_duplicates: 3,
+            ..StitchConfig::default()
+        },
+        ..ScrollLoopConfig::default()
+    });
+    scroll_loop.start().expect("start");
+    let _ = scroll_loop.push_frame(&f0).expect("f0");
+
+    // Simulate user pausing for 10 ticks in Manual mode before clicking the "Auto" button.
+    for _ in 0..10 {
+        let step = scroll_loop.push_frame(&f0).expect("idle manual frame");
+        assert!(matches!(
+            step,
+            ScrollStepAction::Continue {
+                should_send_scroll: false,
+                ..
+            }
+        ));
+    }
+
+    // Switching to Auto MUST reset stitcher duplicate state so the very next frame requests
+    // synthetic scrolling instead of falsely firing `AutoStopped` before a single wheel tick.
+    scroll_loop.set_mode(ScrollCaptureMode::Auto);
+    let first_auto = scroll_loop
+        .push_frame(&f0)
+        .expect("first frame right after enabling auto");
+    assert!(
+        matches!(
+            first_auto,
+            ScrollStepAction::Continue {
+                should_send_scroll: true,
+                ..
+            }
+        ),
+        "switching Manual->Auto after idle pause must send scroll instead of AutoStopped, got {first_auto:?}"
+    );
+
+    let after_scroll = scroll_loop.push_frame(&f1).expect("scrolled frame");
+    assert!(matches!(
+        after_scroll,
+        ScrollStepAction::Continue {
+            outcome: StitchFrameOutcome::Appended { delta_px: 120, .. },
+            should_send_scroll: true,
+            ..
+        }
+    ));
+}

@@ -105,6 +105,7 @@ pub struct ScrollHudHwnd {
     frame_hwnd: HWND,
     control_hwnd: HWND,
     preview_hwnd: HWND,
+    control_rect: RectI32,
 }
 
 impl ScrollHudHwnd {
@@ -246,7 +247,14 @@ impl ScrollHudHwnd {
             frame_hwnd,
             control_hwnd,
             preview_hwnd,
+            control_rect: ctrl_rect,
         })
+    }
+
+    /// Returns the interactive control bar rect in screen coordinates.
+    #[must_use]
+    pub fn control_rect(&self) -> RectI32 {
+        self.control_rect
     }
 
     /// Returns Win32 HWND handles cast to `u32` (Windows also excludes them via `WDA_EXCLUDEFROMCAPTURE`).
@@ -1225,10 +1233,12 @@ fn format_status_text(snap: &ScrollHudSnapshot, locale: UiLocale) -> String {
     let f = snap.frames_stitched;
     match locale {
         UiLocale::ZhCn => {
-            if snap.at_bottom {
+            if !snap.ax_trusted && !snap.auto_scroll && snap.waiting_for_cursor {
+                "\u{9700}\u{5f00}\u{542f}\u{8f85}\u{52a9}\u{529f}\u{80fd}\u{6743}\u{9650}".to_string()
+            } else if snap.at_bottom {
                 format!("\u{5df2}\u{5230}\u{5e95}\u{90e8} \u{00B7} {h}px ({f}\u{5e27})")
             } else if snap.auto_scroll && snap.waiting_for_cursor {
-                format!("\u{79fb}\u{5165}\u{6846}\u{5185}\u{81ea}\u{52a8}\u{6eda}\u{52a8} \u{00B7} {h}px")
+                format!("\u{79fb}\u{5165}\u{6846}\u{5185}\u{505c}\u{7a33}\u{81ea}\u{52a8}\u{6eda} \u{00B7} {h}px")
             } else if snap.auto_scroll {
                 format!("\u{81ea}\u{52a8}\u{6eda}\u{52a8} \u{00B7} {h}px ({f}\u{5e27})")
             } else {
@@ -1236,10 +1246,12 @@ fn format_status_text(snap: &ScrollHudSnapshot, locale: UiLocale) -> String {
             }
         }
         UiLocale::En => {
-            if snap.at_bottom {
+            if !snap.ax_trusted && !snap.auto_scroll && snap.waiting_for_cursor {
+                "Accessibility needed".to_string()
+            } else if snap.at_bottom {
                 format!("End \u{00B7} {h}px ({f}f)")
             } else if snap.auto_scroll && snap.waiting_for_cursor {
-                format!("Move inside \u{00B7} {h}px")
+                format!("Rest inside \u{00B7} {h}px")
             } else if snap.auto_scroll {
                 format!("Auto \u{00B7} {h}px ({f}f)")
             } else {

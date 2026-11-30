@@ -194,6 +194,11 @@ impl ScrollStitcher {
         &self.spill_dir
     }
 
+    /// Resets the consecutive-duplicate counter (e.g. when switching from Manual pause into Auto).
+    pub fn reset_duplicate_counter(&mut self) {
+        self.consecutive_duplicates = 0;
+    }
+
     /// Returns current live RAM usage across in-memory committed strips, preview strip, footer, and last frame.
     pub fn live_ram_bytes(&self) -> usize {
         self.in_mem_pixels.len()

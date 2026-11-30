@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "macos")]
 
+pub mod ocr_panel;
 pub mod overlay;
 mod overlay_hud;
 pub mod pin;
@@ -19,6 +20,7 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 use pinex_core::geometry::RectI32;
 use pinex_core::image_buf::RgbaBuffer;
 
+pub use ocr_panel::PinexOcrPanel;
 pub use overlay::PinexOverlayPanel;
 pub use pin::PinexPinPanel;
 pub use scroll_hud::PinexScrollHud;

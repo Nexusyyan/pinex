@@ -1,7 +1,10 @@
 #![cfg(target_os = "macos")]
 
+use std::borrow::Cow;
+use std::io::Cursor;
 use std::time::Instant;
 
+use image::{ImageFormat, RgbaImage};
 use objc2::AnyThread;
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::CGRect;
@@ -31,9 +34,10 @@ impl MacosVisionEngine {
         }
 
         let started = Instant::now();
+        let vision_png = prepare_vision_input_png(request);
 
         let (mut blocks, mut qr_codes) = autoreleasepool(|_| -> Result<_, OcrError> {
-            let ns_data = NSData::with_bytes(&request.png_bytes);
+            let ns_data = NSData::with_bytes(&vision_png);
             let options = NSDictionary::new();
             let handler = VNImageRequestHandler::initWithData_options(
                 VNImageRequestHandler::alloc(),
@@ -44,6 +48,7 @@ impl MacosVisionEngine {
             let text_req = VNRecognizeTextRequest::new();
             text_req.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
             text_req.setUsesLanguageCorrection(true);
+            text_req.setAutomaticallyDetectsLanguage(true);
 
             let langs: Vec<String> = if request.languages.is_empty() {
                 vec![
@@ -154,6 +159,35 @@ impl MacosVisionEngine {
 impl Default for MacosVisionEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Pads small tight crops with a quiet border matching the corner pixel color so Apple Vision
+/// never clips glyphs touching the crop edge (large screenshots pass through zero-copy).
+fn prepare_vision_input_png(request: &OcrRequest) -> Cow<'_, [u8]> {
+    if request.width >= 200 && request.height >= 96 {
+        return Cow::Borrowed(&request.png_bytes);
+    }
+    let Ok(dyn_img) = image::load_from_memory(&request.png_bytes) else {
+        return Cow::Borrowed(&request.png_bytes);
+    };
+    let src = dyn_img.to_rgba8();
+    let (w, h) = src.dimensions();
+    if w == 0 || h == 0 {
+        return Cow::Borrowed(&request.png_bytes);
+    }
+    let bg = *src.get_pixel(0, 0);
+    let pad = 28u32;
+    let mut padded = RgbaImage::from_pixel(w + pad * 2, h + pad * 2, bg);
+    image::imageops::overlay(&mut padded, &src, i64::from(pad), i64::from(pad));
+    let mut out = Vec::new();
+    if padded
+        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .is_ok()
+    {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(&request.png_bytes)
     }
 }
 

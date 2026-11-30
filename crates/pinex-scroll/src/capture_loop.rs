@@ -101,6 +101,7 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
 }
 
 /// Reads the current global OS cursor position in logical desktop coordinates without
@@ -190,31 +191,35 @@ pub fn send_scroll_wheel_pixels(
 
     #[cfg(target_os = "macos")]
     {
-        use objc2_core_graphics::{
-            CGEvent, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGScrollEventUnit,
-        };
+        use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGScrollEventUnit};
 
-        if !unsafe { AXIsProcessTrusted() } {
+        let post_allowed = unsafe { AXIsProcessTrusted() || CGPreflightPostEventAccess() };
+        if !post_allowed {
             return Err(ScrollError::PlatformInput(
-                "macOS Accessibility permission is required for automatic scrolling".to_string(),
+                "macOS Accessibility / PostEvent permission is required for automatic scrolling"
+                    .to_string(),
             ));
         }
 
         // Use discrete Line units (matching physical mouse wheels) split into gentle micro-ticks
-        // so AppKit, Safari, Chromium, and Electron views all scroll smoothly and reliably.
-        let total_lines = (delta_pixels / 36).clamp(-10, 10);
+        // with a NULL event source so AppKit, Safari, Chromium, and Electron views all scroll
+        // reliably without HID source-state suppression or cursor warping.
+        let total_lines = (delta_pixels / 28).clamp(-12, 12);
         let total_lines = if total_lines == 0 {
-            delta_pixels.signum().saturating_mul(2)
+            delta_pixels.signum().saturating_mul(3)
         } else {
             total_lines
         };
         let step_sign = total_lines.signum();
         let abs_lines = total_lines.unsigned_abs();
-        let ticks = (abs_lines / 2).clamp(1, 3) as i32;
+        let ticks = (abs_lines / 2).clamp(2, 3) as i32;
         let base_per_tick = (abs_lines as i32 / ticks).max(1) * step_sign;
         let remainder = total_lines - base_per_tick * ticks;
+        let wheel_count = match direction {
+            ScrollDirection::Vertical => 1,
+            ScrollDirection::Horizontal => 2,
+        };
 
-        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
         for i in 0..ticks {
             if is_escape_key_pressed() {
                 return Ok(());
@@ -229,9 +234,9 @@ pub fn send_scroll_wheel_pixels(
                 ScrollDirection::Horizontal => (0, tick_lines),
             };
             let event = CGEvent::new_scroll_wheel_event2(
-                source.as_deref(),
+                None,
                 CGScrollEventUnit::Line,
-                2,
+                wheel_count,
                 wheel1,
                 wheel2,
                 0,
@@ -241,7 +246,7 @@ pub fn send_scroll_wheel_pixels(
             })?;
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
             if i + 1 < ticks {
-                std::thread::sleep(Duration::from_millis(18));
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
         Ok(())
@@ -325,11 +330,18 @@ impl ScrollCaptureLoop {
         self.stitcher.stats()
     }
 
+    /// Clears both loop-level and stitcher-level duplicate/stall counters so activating Auto
+    /// mode after an idle manual pause never triggers an immediate false `AutoStopped`.
+    pub fn reset_stall_counters(&mut self) {
+        self.consecutive_no_progress = 0;
+        self.stitcher.reset_duplicate_counter();
+    }
+
     /// Switches between automatic wheel injection and manual user-driven scrolling mid-session.
     pub fn set_mode(&mut self, mode: ScrollCaptureMode) {
         if self.config.mode != mode {
             self.config.mode = mode;
-            self.consecutive_no_progress = 0;
+            self.reset_stall_counters();
         }
     }
 
@@ -344,7 +356,7 @@ impl ScrollCaptureLoop {
         if self.state == ScrollLoopState::Completed {
             self.config.mode = ScrollCaptureMode::Manual;
             self.state = ScrollLoopState::Capturing;
-            self.consecutive_no_progress = 0;
+            self.reset_stall_counters();
         }
     }
 

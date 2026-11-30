@@ -359,6 +359,11 @@ impl PinexPinPanel {
             image_layer.setContentsGravity(unsafe { kCAGravityResize });
             image_layer.setMinificationFilter(unsafe { kCAFilterLinear });
             image_layer.setMagnificationFilter(unsafe { kCAFilterLinear });
+            image_layer.setCornerRadius(4.0);
+            image_layer.setMasksToBounds(true);
+            image_layer.setBorderWidth(2.0);
+            let pin_border = NSColor::colorWithRed_green_blue_alpha(0.22, 0.74, 0.98, 0.92);
+            image_layer.setBorderColor(Some(&pin_border.CGColor()));
             if let Some(cg_img) = rgba_buffer_to_cg_image(image, true) {
                 let obj: &AnyObject = unsafe {
                     &*(objc2_core_foundation::CFRetained::as_ptr(&cg_img)
@@ -414,11 +419,20 @@ impl PinexPinPanel {
         });
     }
 
-    /// Toggles `ignoresMouseEvents` click-through mode and updates the dashed border cue.
+    /// Toggles `ignoresMouseEvents` click-through mode and updates the border indicator.
     pub fn set_click_through(&self, enabled: bool) {
         autoreleasepool(|_| {
             self.content_view.ivars().state.borrow_mut().click_through = enabled;
             self.panel.setIgnoresMouseEvents(enabled);
+            let border_color = if enabled {
+                NSColor::colorWithRed_green_blue_alpha(0.96, 0.62, 0.04, 0.95)
+            } else {
+                NSColor::colorWithRed_green_blue_alpha(0.22, 0.74, 0.98, 0.92)
+            };
+            self.content_view
+                .ivars()
+                .image_layer
+                .setBorderColor(Some(&border_color.CGColor()));
             self.content_view.setNeedsDisplay(true);
         });
     }

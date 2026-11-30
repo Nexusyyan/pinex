@@ -426,8 +426,8 @@ impl HostState {
         Ok(target)
     }
 
-    /// Runs ephemeral OCR + QR recognition via `OcrSupervisor` and copies recognized output.
-    pub fn run_ocr(&self, image: &RgbaBuffer) -> Result<OcrResponse, String> {
+    /// Runs ephemeral OCR + QR recognition via `OcrSupervisor` without touching OS UI/clipboard.
+    pub fn run_ocr_raw(&self, image: &RgbaBuffer) -> Result<OcrResponse, String> {
         let cfg = self.get_config()?;
         let png_bytes = image.encode_png().map_err(|err| err.to_string())?;
         let req = OcrRequest {
@@ -447,6 +447,12 @@ impl HostState {
         };
 
         let _ = self.memory_snapshot();
+        Ok(response)
+    }
+
+    /// Runs ephemeral OCR + QR recognition via `OcrSupervisor` and copies recognized output.
+    pub fn run_ocr(&self, image: &RgbaBuffer) -> Result<OcrResponse, String> {
+        let response = self.run_ocr_raw(image)?;
         let mut combined = response.full_text();
         if combined.trim().is_empty() && !response.qr_codes.is_empty() {
             combined = response
