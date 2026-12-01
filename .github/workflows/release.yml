@@ -84,31 +84,85 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build macOS Release bundles and signed updater archive
+      - name: Import macOS code signing certificate (optional)
+        id: codesign
+        env:
+          MACOS_CODESIGN_P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
+          MACOS_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_CODESIGN_P12_BASE64:-}" ] || [ -z "${MACOS_CODESIGN_P12_PASSWORD:-}" ]; then
+            echo "No macOS signing certificate configured; falling back to ad-hoc signing."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          SIGN_IDENTITY="${MACOS_CODESIGN_IDENTITY:-Nexusyyan Open Source}"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/build-signing.keychain-db"
+          P12_PATH="${RUNNER_TEMP}/codesign.p12"
+          KC_PASS="$(openssl rand -hex 24)"
+
+          printf '%s' "${MACOS_CODESIGN_P12_BASE64}" | base64 --decode > "${P12_PATH}"
+          chmod 600 "${P12_PATH}"
+
+          security create-keychain -p "${KC_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KC_PASS}" "${KEYCHAIN_PATH}"
+          security import "${P12_PATH}" -k "${KEYCHAIN_PATH}" -P "${MACOS_CODESIGN_P12_PASSWORD}" -T /usr/bin/codesign
+          rm -f "${P12_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PASS}" "${KEYCHAIN_PATH}"
+
+          if ! security find-identity -p codesigning "${KEYCHAIN_PATH}" | grep -Fq "${SIGN_IDENTITY}"; then
+            echo "Imported keychain does not contain signing identity: ${SIGN_IDENTITY}" >&2
+            exit 1
+          fi
+
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "keychain=${KEYCHAIN_PATH}" >> "$GITHUB_OUTPUT"
+          echo "identity=${SIGN_IDENTITY}" >> "$GITHUB_OUTPUT"
+
+      - name: Build macOS Release app bundle
+        run: pnpm tauri build --bundles app
+
+      - name: Sign and stage macOS release assets
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-        run: |
-          printf '{"bundle":{"createUpdaterArtifacts":true}}\n' > release-updater.conf.json
-          trap 'rm -f release-updater.conf.json' EXIT
-          pnpm tauri build --bundles app,dmg --config release-updater.conf.json
-
-      - name: Stage macOS release assets
+          CODESIGN_ENABLED: ${{ steps.codesign.outputs.enabled }}
+          CODESIGN_KEYCHAIN: ${{ steps.codesign.outputs.keychain }}
+          CODESIGN_IDENTITY: ${{ steps.codesign.outputs.identity }}
         run: |
           set -euo pipefail
           VER="${{ steps.meta.outputs.version }}"
-          mkdir -p release-stage
-
-          DMG_SRC=$(find target/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)
+          APP_BUNDLE="target/release/bundle/macos/Pinex.app"
           TAR_SRC="target/release/bundle/macos/Pinex.app.tar.gz"
           SIG_SRC="target/release/bundle/macos/Pinex.app.tar.gz.sig"
+          DMG_STAGE="release-stage-dmg"
 
-          if [ -z "$DMG_SRC" ] || [ ! -f "$DMG_SRC" ]; then
-            echo "Missing macOS DMG bundle" >&2
+          if [ ! -d "${APP_BUNDLE}" ]; then
+            echo "Missing macOS app bundle (${APP_BUNDLE})" >&2
             exit 1
           fi
-          if [ ! -f "$TAR_SRC" ] || [ ! -f "$SIG_SRC" ]; then
-            echo "Missing signed macOS updater artifacts ($TAR_SRC / $SIG_SRC)" >&2
+
+          if [ "${CODESIGN_ENABLED}" = "true" ]; then
+            codesign --force --deep --options runtime --timestamp=none \
+              --keychain "${CODESIGN_KEYCHAIN}" --sign "${CODESIGN_IDENTITY}" "${APP_BUNDLE}"
+            codesign -d -r - "${APP_BUNDLE}" 2>&1 | grep -q 'certificate leaf ='
+          else
+            codesign --force --deep --options runtime --sign - "${APP_BUNDLE}"
+          fi
+          codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+          codesign -dvvv "${APP_BUNDLE}" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Signature|CDHash)=' || true
+
+          rm -rf release-stage "${DMG_STAGE}" "${TAR_SRC}" "${SIG_SRC}"
+          mkdir -p release-stage "${DMG_STAGE}"
+
+          COPYFILE_DISABLE=1 tar -C "target/release/bundle/macos" -czf "${TAR_SRC}" "Pinex.app"
+          pnpm tauri signer sign --app-version "${VER}" "${TAR_SRC}"
+
+          if [ ! -f "${TAR_SRC}" ] || [ ! -f "${SIG_SRC}" ]; then
+            echo "Missing signed macOS updater artifacts (${TAR_SRC} / ${SIG_SRC})" >&2
             exit 1
           fi
 
@@ -116,11 +170,16 @@ jobs:
           TAR_NAME="Pinex_${VER}_aarch64.app.tar.gz"
           SIG_NAME="Pinex_${VER}_aarch64.app.tar.gz.sig"
 
-          cp "$DMG_SRC" "release-stage/$DMG_NAME"
-          cp "$TAR_SRC" "release-stage/$TAR_NAME"
-          cp "$SIG_SRC" "release-stage/$SIG_NAME"
+          cp -a "${APP_BUNDLE}" "${DMG_STAGE}/Pinex.app"
+          codesign --verify --deep --strict "${DMG_STAGE}/Pinex.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create -volname "Pinex" -srcfolder "${DMG_STAGE}" -ov -format UDZO "release-stage/${DMG_NAME}"
+          rm -rf "${DMG_STAGE}"
 
-          node - "$TAR_NAME" "release-stage/$SIG_NAME" > release-stage/macos-updater.json <<'EOF'
+          cp "${TAR_SRC}" "release-stage/${TAR_NAME}"
+          cp "${SIG_SRC}" "release-stage/${SIG_NAME}"
+
+          node - "${TAR_NAME}" "release-stage/${SIG_NAME}" > release-stage/macos-updater.json <<'EOF'
           const fs = require('node:fs');
           const file = process.argv[2];
           const sig = fs.readFileSync(process.argv[3], 'utf8').trim();
@@ -134,6 +193,12 @@ jobs:
           name: macos-release-assets
           path: release-stage/
           if-no-files-found: error
+
+      - name: Clean up macOS signing keychain
+        if: always() && steps.codesign.outputs.enabled == 'true'
+        run: |
+          security delete-keychain "${{ steps.codesign.outputs.keychain }}" || true
+          rm -f "${RUNNER_TEMP}/codesign.p12" || true
 
   build-windows:
     name: Build Windows (x64)
@@ -369,7 +434,7 @@ jobs:
             '',
             '## Downloads & Verification / \u4e0b\u8f7d\u4e0e\u6821\u9a8c',
             '',
-            '- **macOS (Apple Silicon)**: Download `Pinex_' + ver + '_aarch64.dmg`, drag `Pinex.app` into `/Applications`. Because open-source builds use ad-hoc signing, run `xattr -cr /Applications/Pinex.app` on first launch if macOS Gatekeeper warns.',
+            '- **macOS (Apple Silicon)**: Download `Pinex_' + ver + '_aarch64.dmg`, drag `Pinex.app` into `/Applications`. Because open-source builds are not Apple-notarized, run `xattr -cr /Applications/Pinex.app` on first launch if macOS Gatekeeper warns.',
             '- **Windows (x64 Installer)**: Download `Pinex_' + ver + '_x64-setup.exe` for standard install with in-app one-click auto-updates.',
             '- **Windows (x64 Portable)**: Download `pinex-' + tag + '-x86_64-windows-portable.zip` (`portable.json` pre-included; stores all data in `./pinex-data/`).',
             '',
