@@ -27,6 +27,7 @@ use pinex_scroll::{
     ScrollStepAction, ScrollWheelTrigger, StitchConfig, StitchFrameOutcome,
     current_cursor_position, is_escape_key_pressed, send_scroll_wheel_pixels,
 };
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
@@ -88,12 +89,72 @@ pub fn parse_shortcut_accelerator(raw: &str) -> Result<Shortcut, String> {
         .map_err(|err| format!("invalid shortcut '{raw}' (normalized '{normalized}'): {err}"))
 }
 
-/// Registers all configured global shortcuts gracefully (logging conflicts without panicking).
-pub fn register_all_hotkeys(app: &AppHandle, state: &HostState, hotkeys: &HotkeyConfig) {
-    let manager = app.global_shortcut();
-    let _ = manager.unregister_all();
+/// Category of hotkey validation or OS registration conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyErrorKind {
+    Invalid,
+    Duplicate,
+    Occupied,
+}
 
-    let entries: [(&str, HotkeyAction, &str); 6] = [
+/// Structured conflict error returned to the Settings UI when validating or binding hotkeys fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyConflictError {
+    pub code: String,
+    pub kind: HotkeyErrorKind,
+    pub action: String,
+    pub accelerator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicting_action: Option<String>,
+    pub message: String,
+}
+
+impl HotkeyConflictError {
+    #[must_use]
+    pub fn new(
+        kind: HotkeyErrorKind,
+        action: impl Into<String>,
+        accelerator: impl Into<String>,
+        conflicting_action: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: "hotkey_conflict".to_string(),
+            kind,
+            action: action.into(),
+            accelerator: accelerator.into(),
+            conflicting_action,
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| self.message.clone())
+    }
+}
+
+/// Abstraction over OS global shortcut registration for transactional binding and unit testing.
+pub trait ShortcutRegistrar {
+    fn register_shortcut(&mut self, shortcut: Shortcut) -> Result<(), String>;
+    fn unregister_shortcut(&mut self, shortcut: Shortcut) -> Result<(), String>;
+}
+
+struct TauriShortcutRegistrar<'a>(&'a tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>);
+
+impl ShortcutRegistrar for TauriShortcutRegistrar<'_> {
+    fn register_shortcut(&mut self, shortcut: Shortcut) -> Result<(), String> {
+        self.0.register(shortcut).map_err(|err| err.to_string())
+    }
+
+    fn unregister_shortcut(&mut self, shortcut: Shortcut) -> Result<(), String> {
+        self.0.unregister(shortcut).map_err(|err| err.to_string())
+    }
+}
+
+fn hotkey_entries(hotkeys: &HotkeyConfig) -> [(&'static str, HotkeyAction, &str); 6] {
+    [
         ("capture_region", HotkeyAction::CaptureRegion, &hotkeys.capture_region),
         (
             "capture_last_region",
@@ -108,10 +169,210 @@ pub fn register_all_hotkeys(app: &AppHandle, state: &HostState, hotkeys: &Hotkey
         ),
         ("scroll_capture", HotkeyAction::ScrollCapture, &hotkeys.scroll_capture),
         ("record_screen", HotkeyAction::RecordScreen, &hotkeys.record_screen),
-    ];
+    ]
+}
+
+fn hotkey_value_for(hotkeys: &HotkeyConfig, action: HotkeyAction) -> &str {
+    match action {
+        HotkeyAction::CaptureRegion => &hotkeys.capture_region,
+        HotkeyAction::CaptureLastRegion => &hotkeys.capture_last_region,
+        HotkeyAction::PinClipboard => &hotkeys.pin_clipboard,
+        HotkeyAction::TogglePinsClickThrough => &hotkeys.toggle_pins_clickthrough,
+        HotkeyAction::ScrollCapture => &hotkeys.scroll_capture,
+        HotkeyAction::RecordScreen => &hotkeys.record_screen,
+    }
+}
+
+/// Validates, deduplicates, and transactionally binds `next_hotkeys` via `registrar` BEFORE
+/// any configuration persistence occurs.
+///
+/// On parse error, duplicate shortcut, or OS registration conflict, all newly registered
+/// shortcuts are rolled back while previously working shortcuts in `prev_map` remain bound.
+pub fn validate_and_bind_hotkeys_with_registrar<R: ShortcutRegistrar>(
+    registrar: &mut R,
+    prev_hotkeys: &HotkeyConfig,
+    prev_map: &HashMap<Shortcut, HotkeyAction>,
+    next_hotkeys: &HotkeyConfig,
+) -> Result<HashMap<Shortcut, HotkeyAction>, Box<HotkeyConflictError>> {
+    struct ParsedEntry {
+        name: &'static str,
+        action: HotkeyAction,
+        accel: String,
+        shortcut: Shortcut,
+        changed: bool,
+    }
+
+    let mut desired: Vec<ParsedEntry> = Vec::new();
+    let mut seen: HashMap<Shortcut, (&'static str, bool)> = HashMap::new();
+
+    // 1. Parse and deduplicate before touching any live OS registrations.
+    for (name, action, raw_accel) in hotkey_entries(next_hotkeys) {
+        let trimmed = raw_accel.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let shortcut = parse_shortcut_accelerator(trimmed).map_err(|err| {
+            Box::new(HotkeyConflictError::new(
+                HotkeyErrorKind::Invalid,
+                name,
+                trimmed,
+                None,
+                err,
+            ))
+        })?;
+        let changed = normalize_shortcut_for_plugin(trimmed)
+            != normalize_shortcut_for_plugin(hotkey_value_for(prev_hotkeys, action).trim());
+
+        if let Some(&(existing_name, existing_changed)) = seen.get(&shortcut) {
+            let (offending, other) = if changed && !existing_changed {
+                (name, existing_name)
+            } else if !changed && existing_changed {
+                (existing_name, name)
+            } else {
+                (name, existing_name)
+            };
+            return Err(Box::new(HotkeyConflictError::new(
+                HotkeyErrorKind::Duplicate,
+                offending,
+                trimmed,
+                Some(other.to_string()),
+                format!(
+                    "shortcut '{trimmed}' for '{offending}' duplicates '{other}'"
+                ),
+            )));
+        }
+
+        seen.insert(shortcut, (name, changed));
+        desired.push(ParsedEntry {
+            name,
+            action,
+            accel: trimmed.to_string(),
+            shortcut,
+            changed,
+        });
+    }
+
+    // 2. Register only shortcuts not already owned by `prev_map` (trying changed entries first).
+    // Because existing working shortcuts are NOT unregistered beforehand, any failure leaves all
+    // previous bindings continuously active after rolling back only newly registered entries.
+    let mut to_register: Vec<&ParsedEntry> = desired
+        .iter()
+        .filter(|entry| !prev_map.contains_key(&entry.shortcut))
+        .collect();
+    to_register.sort_by_key(|entry| !entry.changed);
+
+    let mut newly_registered: Vec<Shortcut> = Vec::new();
+    for entry in to_register {
+        if let Err(err) = registrar.register_shortcut(entry.shortcut) {
+            for rollback in newly_registered.into_iter().rev() {
+                let _ = registrar.unregister_shortcut(rollback);
+            }
+            return Err(Box::new(HotkeyConflictError::new(
+                HotkeyErrorKind::Occupied,
+                entry.name,
+                entry.accel.clone(),
+                None,
+                format!(
+                    "shortcut '{}' for '{}' could not be registered: {err}",
+                    entry.accel, entry.name
+                ),
+            )));
+        }
+        newly_registered.push(entry.shortcut);
+    }
+
+    // 3. Unregister retired shortcuts that are no longer part of `desired`.
+    let next_map: HashMap<Shortcut, HotkeyAction> = desired
+        .iter()
+        .map(|entry| (entry.shortcut, entry.action))
+        .collect();
+    for &old_shortcut in prev_map.keys() {
+        if !next_map.contains_key(&old_shortcut) {
+            let _ = registrar.unregister_shortcut(old_shortcut);
+        }
+    }
+
+    Ok(next_map)
+}
+
+/// Validates and binds any changed hotkeys BEFORE persisting `next_config` to `state`,
+/// rolling back OS registrations if disk persistence fails.
+pub fn save_config_with_registrar<R: ShortcutRegistrar>(
+    state: &HostState,
+    next_config: HostAppConfig,
+    registrar: &mut R,
+) -> Result<(HostAppConfig, HostAppConfig), String> {
+    let prev = state.get_config()?;
+    let clean = next_config.sanitized();
+    let hotkeys_changed = clean.core.hotkeys != prev.core.hotkeys;
+
+    if !hotkeys_changed {
+        return state.save_config(clean);
+    }
+
+    let prev_map = state.shortcut_map_snapshot();
+    let next_map = validate_and_bind_hotkeys_with_registrar(
+        registrar,
+        &prev.core.hotkeys,
+        &prev_map,
+        &clean.core.hotkeys,
+    )
+    .map_err(|err| err.to_json_string())?;
+
+    match state.save_config(clean) {
+        Ok((prev_saved, saved)) => {
+            state.replace_shortcut_map(next_map);
+            Ok((prev_saved, saved))
+        }
+        Err(save_err) => {
+            // Roll back OS shortcut bindings to restore the exact prior working set.
+            for &added in next_map.keys() {
+                if !prev_map.contains_key(&added) {
+                    let _ = registrar.unregister_shortcut(added);
+                }
+            }
+            for &removed in prev_map.keys() {
+                if !next_map.contains_key(&removed) {
+                    let _ = registrar.register_shortcut(removed);
+                }
+            }
+            Err(save_err)
+        }
+    }
+}
+
+/// Shared config-save pipeline used by both direct Tauri commands and the ephemeral Settings worker.
+///
+/// Validates and binds hotkeys BEFORE saving `config.json`, propagates `scroll_action` updates
+/// to all live native pin windows, syncs launch-at-login, and refreshes tray telemetry.
+pub fn apply_and_save_config(
+    app: &AppHandle,
+    state: &HostState,
+    config: HostAppConfig,
+) -> Result<HostAppConfig, String> {
+    let manager = app.global_shortcut();
+    let mut registrar = TauriShortcutRegistrar(manager);
+    let (prev, saved) = save_config_with_registrar(state, config, &mut registrar)?;
+
+    if saved.core.pin.scroll_action != prev.core.pin.scroll_action {
+        native_bridge::set_all_pin_windows_scroll_action(app, saved.core.pin.scroll_action);
+    }
+    if saved.core.launch_at_login != prev.core.launch_at_login
+        && let Err(err) = autostart::sync_launch_at_login(saved.core.launch_at_login)
+    {
+        tracing::warn!(error = %err, "failed to sync launch_at_login");
+    }
+    tray::refresh_tray_status(app);
+    Ok(saved)
+}
+
+/// Registers all configured global shortcuts gracefully on startup (logging conflicts without panicking).
+pub fn register_all_hotkeys(app: &AppHandle, state: &HostState, hotkeys: &HotkeyConfig) {
+    let manager = app.global_shortcut();
+    let _ = manager.unregister_all();
 
     let mut map = HashMap::new();
-    for (name, action, accel) in entries {
+    for (name, action, accel) in hotkey_entries(hotkeys) {
         let trimmed = accel.trim();
         if trimmed.is_empty() {
             continue;
@@ -1288,20 +1549,7 @@ pub async fn save_config(
     state: State<'_, Arc<HostState>>,
     config: HostAppConfig,
 ) -> Result<HostAppConfig, String> {
-    let (prev, saved) = state.save_config(config)?;
-    if saved.core.hotkeys != prev.core.hotkeys {
-        register_all_hotkeys(&app, &state, &saved.core.hotkeys);
-    }
-    if saved.core.pin.scroll_action != prev.core.pin.scroll_action {
-        native_bridge::set_all_pin_windows_scroll_action(&app, saved.core.pin.scroll_action);
-    }
-    if saved.core.launch_at_login != prev.core.launch_at_login
-        && let Err(err) = autostart::sync_launch_at_login(saved.core.launch_at_login)
-    {
-        tracing::warn!(error = %err, "failed to sync launch_at_login");
-    }
-    tray::refresh_tray_status(&app);
-    Ok(saved)
+    apply_and_save_config(&app, &state, config)
 }
 
 #[tauri::command]
@@ -1509,5 +1757,155 @@ mod tests {
         assert!(parse_shortcut_accelerator("CommandOrControl+Shift+A").is_ok());
         assert!(parse_shortcut_accelerator("Option+Shift+1").is_ok());
         assert!(parse_shortcut_accelerator("F6").is_ok());
+    }
+
+    struct MockShortcutRegistrar {
+        external_occupied: std::collections::HashSet<Shortcut>,
+        bound: std::collections::HashSet<Shortcut>,
+    }
+
+    impl MockShortcutRegistrar {
+        fn new(occupied: &[&str]) -> Self {
+            let external_occupied = occupied
+                .iter()
+                .map(|s| parse_shortcut_accelerator(s).expect("valid occupied shortcut"))
+                .collect();
+            Self {
+                external_occupied,
+                bound: std::collections::HashSet::new(),
+            }
+        }
+    }
+
+    impl ShortcutRegistrar for MockShortcutRegistrar {
+        fn register_shortcut(&mut self, shortcut: Shortcut) -> Result<(), String> {
+            if self.external_occupied.contains(&shortcut) || self.bound.contains(&shortcut) {
+                return Err("shortcut already registered by another application".to_string());
+            }
+            self.bound.insert(shortcut);
+            Ok(())
+        }
+
+        fn unregister_shortcut(&mut self, shortcut: Shortcut) -> Result<(), String> {
+            self.bound.remove(&shortcut);
+            Ok(())
+        }
+    }
+
+    fn setup_state_with_bound_defaults(
+        occupied: &[&str],
+    ) -> (tempfile::TempDir, HostState, MockShortcutRegistrar) {
+        use crate::state::save_host_config_to;
+        use pinex_capture::mock::MockCaptureBackend;
+        use pinex_core::config::DataDirResolution;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = HostAppConfig::default();
+        let saved = save_host_config_to(dir.path(), &cfg).expect("seed config.json");
+        let state = HostState::new(
+            DataDirResolution {
+                path: dir.path().to_path_buf(),
+                portable_mode: false,
+                from_env: true,
+            },
+            saved.clone(),
+            Box::new(MockCaptureBackend::new_4k()),
+        );
+        let mut registrar = MockShortcutRegistrar::new(occupied);
+        let initial_map = validate_and_bind_hotkeys_with_registrar(
+            &mut registrar,
+            &HotkeyConfig {
+                capture_region: String::new(),
+                capture_last_region: String::new(),
+                pin_clipboard: String::new(),
+                toggle_pins_clickthrough: String::new(),
+                scroll_capture: String::new(),
+                record_screen: String::new(),
+            },
+            &HashMap::new(),
+            &saved.core.hotkeys,
+        )
+        .expect("bind initial defaults");
+        state.replace_shortcut_map(initial_map);
+        (dir, state, registrar)
+    }
+
+    #[test]
+    fn occupied_hotkey_rejects_save_preserves_previous_bindings_and_returns_structured_error() {
+        use crate::state::load_host_config_from;
+
+        let (dir, state, mut registrar) = setup_state_with_bound_defaults(&["Ctrl+Shift+X"]);
+        let original_cfg = state.get_config().unwrap();
+        let original_bound = registrar.bound.clone();
+        let original_map = state.shortcut_map_snapshot();
+
+        // Attempt to change capture_region to an OS-occupied shortcut AND record_screen to a free one.
+        let mut next_cfg = original_cfg.clone();
+        next_cfg.core.hotkeys.capture_region = "Ctrl+Shift+X".to_string();
+        next_cfg.core.hotkeys.record_screen = "Ctrl+Shift+Y".to_string();
+
+        let err_raw = save_config_with_registrar(&state, next_cfg, &mut registrar)
+            .expect_err("occupied hotkey must fail save");
+        let parsed: HotkeyConflictError =
+            serde_json::from_str(&err_raw).expect("error must be structured JSON");
+        assert_eq!(parsed.code, "hotkey_conflict");
+        assert_eq!(parsed.kind, HotkeyErrorKind::Occupied);
+        assert_eq!(parsed.action, "capture_region");
+        assert_eq!(parsed.accelerator, "Ctrl+Shift+X");
+
+        // Config on disk and in memory must remain unchanged, and previous bindings must stay active.
+        assert_eq!(state.get_config().unwrap(), original_cfg);
+        assert_eq!(load_host_config_from(dir.path()).unwrap(), original_cfg);
+        assert_eq!(registrar.bound, original_bound);
+        assert_eq!(state.shortcut_map_snapshot(), original_map);
+    }
+
+    #[test]
+    fn duplicate_and_invalid_hotkeys_reject_before_persisting_or_unregistering() {
+        use crate::state::load_host_config_from;
+
+        let (dir, state, mut registrar) = setup_state_with_bound_defaults(&[]);
+        let original_cfg = state.get_config().unwrap();
+        let original_bound = registrar.bound.clone();
+
+        // Duplicate: set capture_region to the same accelerator as pin_clipboard.
+        let mut dup_cfg = original_cfg.clone();
+        dup_cfg.core.hotkeys.capture_region = original_cfg.core.hotkeys.pin_clipboard.clone();
+
+        let dup_err_raw = save_config_with_registrar(&state, dup_cfg, &mut registrar)
+            .expect_err("duplicate hotkey must fail");
+        let dup_err: HotkeyConflictError =
+            serde_json::from_str(&dup_err_raw).expect("structured duplicate error");
+        assert_eq!(dup_err.kind, HotkeyErrorKind::Duplicate);
+        assert_eq!(dup_err.action, "capture_region");
+        assert_eq!(dup_err.conflicting_action.as_deref(), Some("pin_clipboard"));
+        assert_eq!(state.get_config().unwrap(), original_cfg);
+        assert_eq!(load_host_config_from(dir.path()).unwrap(), original_cfg);
+        assert_eq!(registrar.bound, original_bound);
+
+        // Invalid syntax: malformed accelerator.
+        let mut bad_cfg = original_cfg.clone();
+        bad_cfg.core.hotkeys.scroll_capture = "NotARealKey+++".to_string();
+        let bad_err_raw = save_config_with_registrar(&state, bad_cfg, &mut registrar)
+            .expect_err("malformed hotkey must fail");
+        let bad_err: HotkeyConflictError =
+            serde_json::from_str(&bad_err_raw).expect("structured invalid error");
+        assert_eq!(bad_err.kind, HotkeyErrorKind::Invalid);
+        assert_eq!(bad_err.action, "scroll_capture");
+        assert_eq!(state.get_config().unwrap(), original_cfg);
+        assert_eq!(registrar.bound, original_bound);
+
+        // Valid update succeeds, binds the new shortcut, unregisters the replaced one, and persists.
+        let mut valid_cfg = original_cfg.clone();
+        valid_cfg.core.hotkeys.capture_region = "Ctrl+Shift+K".to_string();
+        let (_, saved) =
+            save_config_with_registrar(&state, valid_cfg.clone(), &mut registrar)
+                .expect("valid hotkey update should succeed");
+        assert_eq!(saved.core.hotkeys.capture_region, "Ctrl+Shift+K");
+        assert_eq!(load_host_config_from(dir.path()).unwrap(), saved);
+        let old_sc = parse_shortcut_accelerator(&original_cfg.core.hotkeys.capture_region).unwrap();
+        let new_sc = parse_shortcut_accelerator("Ctrl+Shift+K").unwrap();
+        assert!(!registrar.bound.contains(&old_sc));
+        assert!(registrar.bound.contains(&new_sc));
     }
 }

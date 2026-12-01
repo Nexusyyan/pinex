@@ -3,6 +3,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppConfig,
   HistoryItem,
+  HotkeyActionKey,
+  HotkeyConflictError,
   MemorySnapshot,
   PermissionKind,
   PermissionStatus,
@@ -13,7 +15,11 @@ import type {
   TrayStatusDto,
   UpdateStatusDto,
 } from "../types/ipc";
-import { getDefaultHotkeys, resolveQueryOverrides } from "./format";
+import {
+  canonicalAcceleratorForPlatform,
+  getDefaultHotkeys,
+  resolveQueryOverrides,
+} from "./format";
 
 declare global {
   interface Window {
@@ -211,6 +217,7 @@ interface MockState {
   recordWorkerRunning: boolean;
   updateStatus: UpdateStatusDto;
   updateDirty: boolean;
+  occupiedHotkeys: Set<string>;
 }
 
 function resolveInitialMockUpdate(): UpdateStatusDto {
@@ -327,6 +334,7 @@ function createInitialMockState(): MockState {
     recordWorkerRunning: false,
     updateStatus: resolveInitialMockUpdate(),
     updateDirty: false,
+    occupiedHotkeys: new Set<string>(),
   };
 }
 
@@ -334,6 +342,18 @@ let mockState: MockState = createInitialMockState();
 
 export function resetMockIpcState(): void {
   mockState = createInitialMockState();
+}
+
+export function setMockOccupiedHotkeys(
+  accelerators: string[],
+  platform?: PlatformOs,
+): void {
+  const os = resolveMockPlatform(platform);
+  mockState.occupiedHotkeys = new Set(
+    accelerators
+      .map((accel) => canonicalAcceleratorForPlatform(accel, os))
+      .filter(Boolean),
+  );
 }
 
 function buildMockMemorySnapshot(): MemorySnapshot {
@@ -373,6 +393,61 @@ export async function saveConfig(config: AppConfig): Promise<AppConfig> {
       mockState.platform.os,
     );
   }
+
+  const effectiveOs = resolveMockPlatform();
+  const prevHotkeys = mockState.config.hotkeys;
+  const hotkeyKeys = Object.keys(config.hotkeys) as HotkeyActionKey[];
+  const hotkeysChanged = hotkeyKeys.some(
+    (key) =>
+      canonicalAcceleratorForPlatform(config.hotkeys[key], effectiveOs) !==
+      canonicalAcceleratorForPlatform(prevHotkeys[key], effectiveOs),
+  );
+
+  if (hotkeysChanged) {
+    const seen = new Map<string, { action: HotkeyActionKey; changed: boolean }>();
+    for (const action of hotkeyKeys) {
+      const raw = config.hotkeys[action].trim();
+      if (!raw) {
+        continue;
+      }
+      const norm = canonicalAcceleratorForPlatform(raw, effectiveOs);
+      const changed =
+        norm !== canonicalAcceleratorForPlatform(prevHotkeys[action], effectiveOs);
+      const existing = seen.get(norm);
+      if (existing) {
+        const offending = changed && !existing.changed ? action : existing.changed && !changed ? existing.action : action;
+        const other = offending === action ? existing.action : action;
+        const err: HotkeyConflictError = {
+          code: "hotkey_conflict",
+          kind: "duplicate",
+          action: offending,
+          accelerator: raw,
+          conflicting_action: other,
+          message: `shortcut '${raw}' for '${offending}' duplicates '${other}'`,
+        };
+        throw new Error(JSON.stringify(err));
+      }
+      seen.set(norm, { action, changed });
+    }
+
+    // Check occupied shortcuts (prioritizing changed entries).
+    const sorted = [...seen.entries()].sort((a, b) => Number(b[1].changed) - Number(a[1].changed));
+    for (const [norm, info] of sorted) {
+      if (mockState.occupiedHotkeys.has(norm)) {
+        const raw = config.hotkeys[info.action].trim();
+        const err: HotkeyConflictError = {
+          code: "hotkey_conflict",
+          kind: "occupied",
+          action: info.action,
+          accelerator: raw,
+          conflicting_action: null,
+          message: `shortcut '${raw}' for '${info.action}' is already registered by another application`,
+        };
+        throw new Error(JSON.stringify(err));
+      }
+    }
+  }
+
   mockState.config = structuredClone(config);
   mockState.configDirty = true;
   return structuredClone(mockState.config);

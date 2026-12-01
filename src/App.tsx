@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  formatHotkeyDisplay,
+  parseHotkeyConflictError,
   resolveEffectiveLocale,
   resolveEffectiveTheme,
   resolveQueryOverrides,
@@ -33,6 +35,8 @@ import {
 import type {
   AppConfig,
   HistoryItem,
+  HotkeyActionKey,
+  HotkeyConflictError,
   MemorySnapshot,
   PermissionKind,
   PermissionStatus,
@@ -63,6 +67,15 @@ const TAB_TITLE_KEYS: Record<SettingsTabId, TranslationKey> = {
   "ocr-scroll": "ocrScroll.title",
   recording: "recording.title",
   memory: "memory.title",
+};
+
+const HOTKEY_ACTION_LABEL_KEYS: Record<HotkeyActionKey, TranslationKey> = {
+  capture_region: "hotkeys.captureRegion",
+  capture_last_region: "hotkeys.captureLastRegion",
+  pin_clipboard: "hotkeys.pinClipboard",
+  toggle_pins_clickthrough: "hotkeys.toggleClickthrough",
+  scroll_capture: "hotkeys.scrollCapture",
+  record_screen: "hotkeys.recordScreen",
 };
 
 function readSystemDarkPreference(): boolean {
@@ -116,6 +129,7 @@ function SettingsApp({
     ResolvedLocale | undefined
   >(queryOverrides.locale);
   const [toast, setToast] = useState<string | null>(null);
+  const [hotkeyError, setHotkeyError] = useState<HotkeyConflictError | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
   const previewMode = !isTauriRuntime();
@@ -258,6 +272,7 @@ function SettingsApp({
         if (!prev) {
           return prev;
         }
+        const prevSnapshot = prev;
         const next = updater(prev);
         if (next === prev) {
           return prev;
@@ -271,20 +286,54 @@ function SettingsApp({
         void saveConfig(next)
           .then(async (saved) => {
             setConfig(saved);
-            if (saved.history.enabled !== prev.history.enabled) {
+            setHotkeyError(null);
+            if (saved.history.enabled !== prevSnapshot.history.enabled) {
               const items = await getHistoryItems();
               setHistoryItems(items);
             }
             showToast(t("app.saved"));
           })
           .catch((err) => {
+            setConfig(prevSnapshot);
+            const conflict = parseHotkeyConflictError(err);
+            if (conflict) {
+              setHotkeyError(conflict);
+              const actionName = t(HOTKEY_ACTION_LABEL_KEYS[conflict.action]);
+              const shortcut =
+                formatHotkeyDisplay(conflict.accelerator, effectivePlatform) ||
+                conflict.accelerator;
+              if (conflict.kind === "occupied") {
+                showToast(
+                  t("hotkeys.errorOccupiedBanner", {
+                    action: actionName,
+                    shortcut,
+                  }),
+                );
+              } else if (conflict.kind === "duplicate" && conflict.conflicting_action) {
+                showToast(
+                  t("hotkeys.errorDuplicateBanner", {
+                    action: actionName,
+                    shortcut,
+                    other: t(HOTKEY_ACTION_LABEL_KEYS[conflict.conflicting_action]),
+                  }),
+                );
+              } else {
+                showToast(
+                  t("hotkeys.errorInvalidBanner", {
+                    action: actionName,
+                    shortcut,
+                  }),
+                );
+              }
+              return;
+            }
             const reason = err instanceof Error ? err.message : String(err);
             showToast(t("app.saveError", { reason }));
           });
         return next;
       });
     },
-    [showToast, t],
+    [effectivePlatform, showToast, t],
   );
 
   const handleToggleThemeQuick = useCallback(() => {
@@ -571,6 +620,7 @@ function SettingsApp({
               <HotkeysView
                 config={config}
                 platform={effectivePlatform}
+                hotkeyError={hotkeyError}
                 t={t}
                 onUpdateConfig={handleUpdateConfig}
                 onNotify={showToast}

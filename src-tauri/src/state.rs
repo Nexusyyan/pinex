@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,7 +14,8 @@ use pinex_core::clipboard::{
 };
 use pinex_core::config::{
     AppConfig, DataDirResolution, ImageFormat, LanguageSetting, RecordFormat as CoreRecordFormat,
-    ThemeSetting, config_path_in, format_filename,
+    ThemeSetting, atomic_write_bytes_with_swap, config_path_in, format_filename,
+    replace_file_atomic,
 };
 use pinex_core::geometry::RectI32;
 use pinex_core::history::{HistoryItem, HistoryStore};
@@ -111,57 +111,42 @@ pub fn load_host_config_from(data_dir: &Path) -> Result<HostAppConfig, String> {
 
 /// Atomically persists `HostAppConfig` to `data_dir/config.json`.
 pub fn save_host_config_to(data_dir: &Path, config: &HostAppConfig) -> Result<HostAppConfig, String> {
+    save_host_config_to_with_swap(data_dir, config, replace_file_atomic)
+}
+
+/// Testable variant of [`save_host_config_to`] accepting a custom atomic file replacement hook.
+pub(crate) fn save_host_config_to_with_swap<F>(
+    data_dir: &Path,
+    config: &HostAppConfig,
+    swap_fn: F,
+) -> Result<HostAppConfig, String>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     let clean = config.clone().sanitized();
     let payload = serde_json::to_string_pretty(&clean)
         .map_err(|err| format!("failed to serialize config: {err}"))?;
     let path = config_path_in(data_dir);
-    write_bytes_atomic(&path, payload.as_bytes())?;
+    write_bytes_atomic_with_swap(&path, payload.as_bytes(), swap_fn)?;
     Ok(clean)
 }
 
-/// Atomically writes `bytes` to `target` via a unique sibling temporary file and rename.
+/// Atomically writes `bytes` to `target` via a unique sibling temporary file and atomic overwrite
+/// replacement (never pre-deleting `target` on Windows).
 pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| format!("target path has no parent: {}", target.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|err| format!("failed to create directory '{}': {err}", parent.display()))?;
+    write_bytes_atomic_with_swap(target, bytes, replace_file_atomic)
+}
 
-    let file_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::new_v4()));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to write '{}': {err}", tmp_path.display()));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if target.exists() {
-            let _ = fs::remove_file(target);
-        }
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to rename '{}' to '{}': {err}",
-            tmp_path.display(),
-            target.display()
-        ));
-    }
-
-    Ok(())
+pub(crate) fn write_bytes_atomic_with_swap<F>(
+    target: &Path,
+    bytes: &[u8],
+    swap_fn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    atomic_write_bytes_with_swap(target, bytes, swap_fn)
+        .map_err(|err| format!("failed to atomically write '{}': {err}", target.display()))
 }
 
 /// Central application state managed by the Tauri v2 desktop host.
@@ -373,6 +358,15 @@ impl HostState {
         if let Ok(mut guard) = self.shortcut_map.write() {
             *guard = map;
         }
+    }
+
+    /// Returns a cloned snapshot of the currently registered global shortcuts.
+    #[must_use]
+    pub fn shortcut_map_snapshot(&self) -> HashMap<Shortcut, HotkeyAction> {
+        self.shortcut_map
+            .read()
+            .map(|map| map.clone())
+            .unwrap_or_default()
     }
 
     /// Resolves a pressed global shortcut to its configured [`HotkeyAction`].
@@ -899,6 +893,85 @@ mod tests {
         // Verify pinex-core can also load the exact same file cleanly.
         let core_only = pinex_core::config::load_config_from(dir.path()).expect("core load");
         assert_eq!(core_only, saved.core);
+    }
+
+    #[test]
+    fn failed_atomic_config_swap_preserves_previous_valid_config() {
+        use pinex_core::config::PinScrollAction;
+        use std::io;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut initial = HostAppConfig::default();
+        initial.core.output.jpeg_quality = 77;
+        initial.core.pin.scroll_action = PinScrollAction::Opacity;
+        initial.core.output.filename_template = "custom_keep_{yyyy}".to_string();
+        initial.scroll.mode = ScrollCaptureMode::Auto;
+
+        let saved_initial = save_host_config_to(dir.path(), &initial).expect("save initial config");
+        assert_eq!(load_host_config_from(dir.path()).unwrap(), saved_initial);
+
+        // Inject a failure on the final atomic swap step while attempting to save a new config.
+        let mut next = saved_initial.clone();
+        next.core.output.jpeg_quality = 42;
+        next.core.pin.scroll_action = PinScrollAction::Zoom;
+        next.core.output.filename_template = "should_not_persist".to_string();
+
+        let err = save_host_config_to_with_swap(dir.path(), &next, |_tmp, _target| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected final swap failure",
+            ))
+        })
+        .expect_err("injected swap failure must return Err");
+        assert!(err.contains("injected final swap failure"), "unexpected error: {err}");
+
+        // Next startup load MUST still read the exact intact previous config (never defaults!).
+        let reloaded = load_host_config_from(dir.path()).expect("reload after failed swap");
+        assert_eq!(reloaded, saved_initial);
+
+        // Temporary sibling file must have been cleaned up.
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover temp files found: {:?}",
+            leftover_tmps
+        );
+
+        // Real atomic overwrite replacement succeeds over existing config.json without pre-removing it.
+        let overwritten = save_host_config_to(dir.path(), &next).expect("real atomic overwrite");
+        assert_eq!(load_host_config_from(dir.path()).unwrap(), overwritten);
+
+        // On Windows, verify real Win32 MoveFileExW also preserves the prior valid file if the
+        // target is exclusively locked against delete/replace.
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+            let cfg_path = config_path_in(dir.path());
+            let lock_handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&cfg_path)
+                .expect("lock config.json without FILE_SHARE_DELETE");
+
+            let mut blocked = overwritten.clone();
+            blocked.core.output.jpeg_quality = 15;
+            let lock_err = save_host_config_to(dir.path(), &blocked)
+                .expect_err("MoveFileExW must fail cleanly when target denies delete sharing");
+            assert!(
+                !lock_err.is_empty(),
+                "expected OS error on locked atomic swap"
+            );
+            drop(lock_handle);
+
+            let still_intact = load_host_config_from(dir.path()).expect("reload intact config");
+            assert_eq!(still_intact, overwritten);
+        }
     }
 
     #[test]

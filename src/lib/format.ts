@@ -1,5 +1,7 @@
 import type {
   HotkeyActionKey,
+  HotkeyConflictError,
+  HotkeyErrorKind,
   HotkeysConfig,
   LanguagePref,
   OutputFormat,
@@ -294,14 +296,42 @@ export function recordHotkeyFromKeyEvent(event: {
   };
 }
 
+export function canonicalAcceleratorForPlatform(
+  raw: string,
+  platform: PlatformOs = "macos",
+): string {
+  const normalized = normalizeAccelerator(raw);
+  if (!normalized || platform !== "windows") {
+    return normalized;
+  }
+  const parts = normalized.split("+").map((token) =>
+    token === "CommandOrControl" ? "Control" : token,
+  );
+  const modifiers: string[] = [];
+  let keyToken = "";
+  for (const part of parts) {
+    if (part === "Control" || part === "Alt" || part === "Shift") {
+      if (!modifiers.includes(part)) {
+        modifiers.push(part);
+      }
+    } else {
+      keyToken = part;
+    }
+  }
+  const order = ["Control", "Alt", "Shift"];
+  modifiers.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+  return keyToken ? [...modifiers, keyToken].join("+") : modifiers.join("+");
+}
+
 export function detectHotkeyConflicts(
   hotkeys: HotkeysConfig,
+  platform: PlatformOs = "macos",
 ): Partial<Record<HotkeyActionKey, HotkeyActionKey[]>> {
   const byNormalized = new Map<string, HotkeyActionKey[]>();
   const keys = Object.keys(hotkeys) as HotkeyActionKey[];
 
   for (const actionKey of keys) {
-    const normalized = normalizeAccelerator(hotkeys[actionKey]);
+    const normalized = canonicalAcceleratorForPlatform(hotkeys[actionKey], platform);
     if (!normalized) {
       continue;
     }
@@ -319,6 +349,57 @@ export function detectHotkeyConflicts(
     }
   }
   return conflicts;
+}
+
+const VALID_HOTKEY_ACTIONS: ReadonlySet<string> = new Set<HotkeyActionKey>([
+  "capture_region",
+  "capture_last_region",
+  "pin_clipboard",
+  "toggle_pins_clickthrough",
+  "scroll_capture",
+  "record_screen",
+]);
+
+const VALID_HOTKEY_ERROR_KINDS: ReadonlySet<string> = new Set<HotkeyErrorKind>([
+  "invalid",
+  "duplicate",
+  "occupied",
+]);
+
+export function parseHotkeyConflictError(err: unknown): HotkeyConflictError | null {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Partial<HotkeyConflictError>;
+    if (
+      parsed.code !== "hotkey_conflict" ||
+      typeof parsed.kind !== "string" ||
+      !VALID_HOTKEY_ERROR_KINDS.has(parsed.kind) ||
+      typeof parsed.action !== "string" ||
+      !VALID_HOTKEY_ACTIONS.has(parsed.action) ||
+      typeof parsed.accelerator !== "string"
+    ) {
+      return null;
+    }
+    const conflictingAction =
+      typeof parsed.conflicting_action === "string" &&
+      VALID_HOTKEY_ACTIONS.has(parsed.conflicting_action)
+        ? (parsed.conflicting_action as HotkeyActionKey)
+        : null;
+    return {
+      code: "hotkey_conflict",
+      kind: parsed.kind as HotkeyErrorKind,
+      action: parsed.action as HotkeyActionKey,
+      accelerator: parsed.accelerator,
+      conflicting_action: conflictingAction,
+      message: typeof parsed.message === "string" ? parsed.message : trimmed,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function getDefaultHotkeys(platform: PlatformOs): HotkeysConfig {

@@ -24,7 +24,7 @@ use tauri::{
     AppHandle, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
-use crate::autostart::{self, is_autostart_isolated};
+use crate::autostart::is_autostart_isolated;
 use crate::commands::{self, SETTINGS_WINDOW_LABEL};
 use crate::native_bridge;
 use crate::state::{HostAppConfig, HostState, PlatformInfoDto, TrayStatusDto};
@@ -714,19 +714,7 @@ fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
         "save_config" => serde_json::from_value::<HostAppConfig>(req.params)
             .map_err(|e| format!("invalid config payload: {e}"))
             .and_then(|cfg| {
-                let (prev, saved) = state.save_config(cfg)?;
-                if saved.core.hotkeys != prev.core.hotkeys {
-                    commands::register_all_hotkeys(app, &state, &saved.core.hotkeys);
-                }
-                if saved.core.pin.scroll_action != prev.core.pin.scroll_action {
-                    native_bridge::set_all_pin_windows_scroll_action(app, saved.core.pin.scroll_action);
-                }
-                if saved.core.launch_at_login != prev.core.launch_at_login
-                    && let Err(err) = autostart::sync_launch_at_login(saved.core.launch_at_login)
-                {
-                    tracing::warn!(error = %err, "failed to sync launch_at_login");
-                }
-                tray::refresh_tray_status(app);
+                let saved = commands::apply_and_save_config(app, &state, cfg)?;
                 serde_json::to_value(saved).map_err(|e| e.to_string())
             }),
         "get_memory_stats" => {

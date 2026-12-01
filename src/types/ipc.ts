@@ -31,6 +31,17 @@ export interface HotkeysConfig {
 
 export type HotkeyActionKey = keyof HotkeysConfig;
 
+export type HotkeyErrorKind = "invalid" | "duplicate" | "occupied";
+
+export interface HotkeyConflictError {
+  code: "hotkey_conflict";
+  kind: HotkeyErrorKind;
+  action: HotkeyActionKey;
+  accelerator: string;
+  conflicting_action?: HotkeyActionKey | null;
+  message: string;
+}
+
 export interface CaptureConfig {
   window_snap: boolean;
   element_snap: boolean;

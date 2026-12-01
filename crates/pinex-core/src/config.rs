@@ -468,8 +468,55 @@ pub fn save_config(config: &AppConfig) -> CoreResult<()> {
     save_config_to(&dir, config)
 }
 
-/// Atomically writes bytes to `target` by flushing a temporary sibling file and renaming.
-pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> CoreResult<()> {
+/// Atomically replaces `target` with `tmp_path` without ever pre-removing `target`.
+///
+/// On Windows, uses Win32 `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`
+/// so an existing `target` remains intact if the swap fails or the process terminates mid-save.
+pub fn replace_file_atomic(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+
+        let src_wide: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both pointers reference valid null-terminated UTF-16 slices for the call duration.
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(tmp_path, target)
+    }
+}
+
+/// Atomically writes bytes to `target` by flushing a temporary sibling file and replacing
+/// `target` via `swap_fn` without deleting `target` beforehand.
+pub fn atomic_write_bytes_with_swap<F>(target: &Path, bytes: &[u8], swap_fn: F) -> CoreResult<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     let parent = target
         .parent()
         .ok_or_else(|| CoreError::Config(format!("path has no parent: {}", target.display())))?;
@@ -493,18 +540,17 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> CoreResult<()> 
         return Err(err);
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        if target.exists() {
-            let _ = fs::remove_file(target);
-        }
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, target) {
+    if let Err(err) = swap_fn(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(CoreError::Io(err));
     }
     Ok(())
+}
+
+/// Atomically writes bytes to `target` by flushing a temporary sibling file and performing an
+/// atomic overwrite replacement.
+pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> CoreResult<()> {
+    atomic_write_bytes_with_swap(target, bytes, replace_file_atomic)
 }
 
 /// Formats a screenshot filename from a template (`{yyyy}`, `{MM}`, `{dd}`, `{HH}`, `{mm}`, `{ss}`)
@@ -647,6 +693,29 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         // Ensure no leftover temporary files remain after atomic rename.
+        let entries: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["config.json"]);
+    }
+
+    #[test]
+    fn failed_atomic_swap_preserves_existing_file_and_cleans_temp() {
+        let tmp = TempDir::new().unwrap();
+        let target = config_path_in(tmp.path());
+        atomic_write_bytes(&target, b"{\"version\":1}").unwrap();
+
+        let err = atomic_write_bytes_with_swap(&target, b"{\"version\":2}", |_src, _dst| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated swap error",
+            ))
+        })
+        .expect_err("swap failure must propagate");
+        assert!(err.to_string().contains("simulated swap error"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"version\":1}");
+
         let entries: Vec<_> = fs::read_dir(tmp.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())

@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "../App";
-import { getConfig, resetMockIpcState } from "../lib/ipc";
+import { getConfig, resetMockIpcState, setMockOccupiedHotkeys } from "../lib/ipc";
 import zhCN from "../locales/zh-CN.json";
 
 describe("App Settings & Memory Diagnostics smoke tests", () => {
@@ -295,5 +295,47 @@ describe("App Settings & Memory Diagnostics smoke tests", () => {
       expect(saved.pin.scroll_action).toBe("opacity");
     });
     expect(screen.getByText(/Wheel: Adjust Opacity/i)).toBeInTheDocument();
+  });
+
+  it("reverts conflicting and OS-occupied hotkeys and displays structured conflict alert", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, "", "/?theme=light&locale=en&platform=windows&tab=hotkeys");
+    setMockOccupiedHotkeys(["Ctrl+Shift+X"], "windows");
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Hotkeys" })).toBeInTheDocument();
+
+    // 1. OS-occupied hotkey rejects save, preserves previous Ctrl+Shift+A, and shows alert banner.
+    const recordBtn = screen.getByRole("button", {
+      name: /Capture Region - Record/i,
+    });
+    await user.click(recordBtn);
+    fireEvent.keyDown(window, {
+      key: "X",
+      code: "KeyX",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+
+    const occupiedAlert = await screen.findByRole("alert");
+    expect(occupiedAlert).toHaveTextContent(/Capture Region/i);
+    expect(occupiedAlert).toHaveTextContent(/already in use/i);
+    expect((await getConfig("windows")).hotkeys.capture_region).toBe("Ctrl+Shift+A");
+
+    // 2. Duplicate hotkey (Ctrl+Shift+P already bound to Pin Clipboard) also rejects and reverts.
+    await user.click(recordBtn);
+    fireEvent.keyDown(window, {
+      key: "P",
+      code: "KeyP",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+
+    await waitFor(() => {
+      const dupAlert = screen.getByRole("alert");
+      expect(dupAlert).toHaveTextContent(/Capture Region/i);
+      expect(dupAlert).toHaveTextContent(/Pin Clipboard to Screen/i);
+    });
+    expect((await getConfig("windows")).hotkeys.capture_region).toBe("Ctrl+Shift+A");
   });
 });

@@ -1,13 +1,19 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
   detectHotkeyConflicts,
+  formatHotkeyDisplay,
   formatHotkeyKeycaps,
   getDefaultHotkeys,
   normalizeAccelerator,
   recordHotkeyFromKeyEvent,
 } from "../lib/format";
 import type { TranslationKey } from "../lib/i18n";
-import type { AppConfig, HotkeyActionKey, PlatformOs } from "../types/ipc";
+import type {
+  AppConfig,
+  HotkeyActionKey,
+  HotkeyConflictError,
+  PlatformOs,
+} from "../types/ipc";
 import { PaneHeader } from "../components/Controls";
 import {
   AlertIcon,
@@ -23,6 +29,7 @@ import {
 interface HotkeysViewProps {
   config: AppConfig;
   platform: PlatformOs;
+  hotkeyError?: HotkeyConflictError | null;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onUpdateConfig: (updater: (prev: AppConfig) => AppConfig) => void;
   onNotify: (message: string) => void;
@@ -77,14 +84,45 @@ const HOTKEY_ROWS: ReadonlyArray<HotkeyRowDef> = [
 export function HotkeysView({
   config,
   platform,
+  hotkeyError = null,
   t,
   onUpdateConfig,
-  onNotify,
 }: HotkeysViewProps) {
   const [recordingKey, setRecordingKey] = useState<HotkeyActionKey | null>(null);
-  const conflicts = detectHotkeyConflicts(config.hotkeys);
+  const conflicts = detectHotkeyConflicts(config.hotkeys, platform);
   const hasConflicts = Object.keys(conflicts).length > 0;
   const defaults = getDefaultHotkeys(platform);
+
+  const labelForAction = (key: HotkeyActionKey): string => {
+    const def = HOTKEY_ROWS.find((row) => row.key === key);
+    return def ? t(def.labelKey) : key;
+  };
+
+  const formatConflictBanner = (): string | null => {
+    if (hotkeyError) {
+      const action = labelForAction(hotkeyError.action);
+      const shortcut =
+        formatHotkeyDisplay(hotkeyError.accelerator, platform) ||
+        hotkeyError.accelerator;
+      if (hotkeyError.kind === "occupied") {
+        return t("hotkeys.errorOccupiedBanner", { action, shortcut });
+      }
+      if (hotkeyError.kind === "duplicate" && hotkeyError.conflicting_action) {
+        return t("hotkeys.errorDuplicateBanner", {
+          action,
+          shortcut,
+          other: labelForAction(hotkeyError.conflicting_action),
+        });
+      }
+      return t("hotkeys.errorInvalidBanner", { action, shortcut });
+    }
+    if (hasConflicts) {
+      return t("hotkeys.conflictBanner");
+    }
+    return null;
+  };
+
+  const bannerMessage = formatConflictBanner();
 
   useEffect(() => {
     if (!recordingKey) {
@@ -136,7 +174,6 @@ export function HotkeysView({
       ...prev,
       hotkeys: getDefaultHotkeys(platform),
     }));
-    onNotify(t("hotkeys.resetDone"));
   };
 
   const handleResetSingle = (key: HotkeyActionKey) => {
@@ -166,10 +203,10 @@ export function HotkeysView({
         }
       />
 
-      {hasConflicts ? (
+      {bannerMessage ? (
         <div className="inline-alert danger" role="alert">
           <AlertIcon size={15} className="inline-alert-icon" />
-          <span>{t("hotkeys.conflictBanner")}</span>
+          <span>{bannerMessage}</span>
         </div>
       ) : null}
 
@@ -178,11 +215,23 @@ export function HotkeysView({
           const isRecording = recordingKey === row.key;
           const accel = config.hotkeys[row.key];
           const keycaps = formatHotkeyKeycaps(accel, platform);
-          const isConflicting = Boolean(conflicts[row.key]);
+          const rowError = hotkeyError?.action === row.key ? hotkeyError : null;
+          const isConflicting = Boolean(conflicts[row.key]) || Boolean(rowError);
           const isDefault =
             normalizeAccelerator(accel) ===
             normalizeAccelerator(defaults[row.key]);
           const actionLabel = t(row.labelKey);
+          const rowErrorHint = rowError
+            ? rowError.kind === "occupied"
+              ? t("hotkeys.errorOccupiedHint", {
+                  shortcut:
+                    formatHotkeyDisplay(rowError.accelerator, platform) ||
+                    rowError.accelerator,
+                })
+              : rowError.kind === "invalid"
+                ? t("hotkeys.errorInvalidHint")
+                : t("hotkeys.conflictHint")
+            : t("hotkeys.conflictHint");
 
           return (
             <div key={row.key} className="setting-row">
@@ -195,7 +244,7 @@ export function HotkeysView({
                   <div
                     className={`setting-row-desc${isConflicting ? " text-danger" : ""}`}
                   >
-                    {isConflicting ? t("hotkeys.conflictHint") : t(row.descKey)}
+                    {isConflicting ? rowErrorHint : t(row.descKey)}
                   </div>
                 </div>
               </div>
