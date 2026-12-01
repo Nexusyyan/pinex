@@ -61,7 +61,7 @@ function buildMockPlatformInfo(os: PlatformOs): PlatformInfo {
   return {
     os,
     arch: isMac ? "aarch64" : "x86_64",
-    app_version: "0.1.3",
+    app_version: "0.1.4",
     portable_mode: false,
     data_dir: isMac
       ? "~/Library/Application Support/io.github.nexusyyan.pinex"
@@ -304,7 +304,7 @@ interface MockState {
 function resolveInitialMockUpdate(): UpdateStatusDto {
   const base: UpdateStatusDto = {
     phase: "idle",
-    current_version: "0.1.3",
+    current_version: "0.1.4",
     latest_version: null,
     release_notes: null,
     published_at: null,
