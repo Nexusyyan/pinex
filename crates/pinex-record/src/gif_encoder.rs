@@ -1,10 +1,13 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use gif::{Encoder, Frame, Repeat};
 
 use crate::RecordError;
+use crate::ring::{FrameRingBuffer, PopResult};
+use crate::timing::GifTimingScheduler;
 
 /// Configuration for the permissive-licensed streaming GIF encoder (`gif` + MIT `color_quant`).
 #[derive(Debug, Clone, Copy)]
@@ -134,5 +137,60 @@ impl<W: Write> StreamingGifEncoder<W> {
             .map_err(|err| RecordError::GifEncode(err.to_string()))?;
         writer.flush()?;
         Ok(count)
+    }
+}
+
+/// Consumes captured frames from `ring` and encodes a streaming GIF whose per-frame delays
+/// follow real capture timestamps (including proper final-frame duration), opening the output
+/// file lazily on the first frame so early producer failures never leave empty files behind.
+pub fn encode_gif_from_ring(
+    output_path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    ring: &FrameRingBuffer,
+) -> Result<u64, RecordError> {
+    let w = u16::try_from(width)
+        .map_err(|_| RecordError::InvalidConfig("GIF width exceeds u16::MAX".to_string()))?;
+    let h = u16::try_from(height)
+        .map_err(|_| RecordError::InvalidConfig("GIF height exceeds u16::MAX".to_string()))?;
+    let expected_bytes = (width as usize) * (height as usize) * 4;
+    let mut encoder: Option<StreamingGifEncoder<BufWriter<File>>> = None;
+    let mut scheduler = GifTimingScheduler::new(fps);
+
+    loop {
+        match ring.pop_frame(Duration::from_millis(50)) {
+            PopResult::Frame(frame) => {
+                if frame.rgba.len() != expected_bytes {
+                    continue;
+                }
+                if encoder.is_none() {
+                    encoder = Some(StreamingGifEncoder::open_file(
+                        output_path,
+                        GifEncoderConfig::new(w, h, fps),
+                    )?);
+                }
+                if let Some((ready, delay_cs)) = scheduler.push(frame)
+                    && let Some(enc) = encoder.as_mut()
+                {
+                    enc.write_rgba_frame(&ready.rgba, Some(delay_cs))?;
+                    ring.mark_encoded();
+                }
+            }
+            PopResult::Timeout => continue,
+            PopResult::Closed => break,
+        }
+    }
+
+    if let Some((last, delay_cs)) = scheduler.finish(ring.end_timestamp_ns())
+        && let Some(enc) = encoder.as_mut()
+    {
+        enc.write_rgba_frame(&last.rgba, Some(delay_cs))?;
+        ring.mark_encoded();
+    }
+
+    match encoder {
+        Some(enc) => enc.finish(),
+        None => Ok(0),
     }
 }

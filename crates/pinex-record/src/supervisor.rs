@@ -14,6 +14,11 @@ struct ActiveRecordWorker {
     stdout: Option<ChildStdout>,
 }
 
+enum WorkerSlot {
+    Running(ActiveRecordWorker),
+    Finished(Result<RecordWorkerSummary, RecordError>),
+}
+
 impl ActiveRecordWorker {
     fn is_alive(&mut self) -> bool {
         match self.child.try_wait() {
@@ -21,6 +26,12 @@ impl ActiveRecordWorker {
             Ok(None) => true,
             Err(_) => false,
         }
+    }
+
+    fn collect_exited(mut self) -> Result<RecordWorkerSummary, RecordError> {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+        read_summary_from_stdout(self.stdout.take())
     }
 
     fn stop_and_collect(mut self, wait_timeout: Duration) -> Result<RecordWorkerSummary, RecordError> {
@@ -53,29 +64,35 @@ impl ActiveRecordWorker {
             ));
         }
 
-        if let Some(stdout) = self.stdout.take() {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            while reader.read_line(&mut line)? > 0 {
-                let trimmed = line.trim();
-                if let Ok(summary) = serde_json::from_str::<RecordWorkerSummary>(trimmed) {
-                    if summary.ok {
-                        return Ok(summary);
-                    }
-                    return Err(RecordError::WorkerExited(
-                        summary
-                            .error
-                            .unwrap_or_else(|| "recorder worker reported failure".to_string()),
-                    ));
-                }
-                line.clear();
-            }
-        }
-
-        Err(RecordError::WorkerExited(
-            "recorder worker exited without emitting a summary".to_string(),
-        ))
+        read_summary_from_stdout(self.stdout.take())
     }
+}
+
+fn read_summary_from_stdout(
+    stdout: Option<ChildStdout>,
+) -> Result<RecordWorkerSummary, RecordError> {
+    if let Some(stdout) = stdout {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line)? > 0 {
+            let trimmed = line.trim();
+            if let Ok(summary) = serde_json::from_str::<RecordWorkerSummary>(trimmed) {
+                if summary.ok {
+                    return Ok(summary);
+                }
+                return Err(RecordError::WorkerExited(
+                    summary
+                        .error
+                        .unwrap_or_else(|| "recorder worker reported failure".to_string()),
+                ));
+            }
+            line.clear();
+        }
+    }
+
+    Err(RecordError::WorkerExited(
+        "recorder worker exited without emitting a summary".to_string(),
+    ))
 }
 
 /// Supervises the isolated `--worker record` subprocess so zero encoder/capture RAM lingers when idle.
@@ -83,7 +100,7 @@ pub struct RecordSupervisor {
     binary_path: Option<PathBuf>,
     custom_args: Option<Vec<OsString>>,
     extra_env: Vec<(OsString, OsString)>,
-    worker: Mutex<Option<ActiveRecordWorker>>,
+    worker: Mutex<Option<WorkerSlot>>,
 }
 
 impl RecordSupervisor {
@@ -140,17 +157,45 @@ impl RecordSupervisor {
     }
 
     /// Returns `true` while a recorder worker child process is actively running.
+    ///
+    /// If the worker has already exited (e.g. early capture init failure), its summary/error is
+    /// collected and retained until consumed by [`Self::stop`] or [`Self::take_finished_result`].
     pub fn is_worker_running(&self) -> bool {
         let Ok(mut guard) = self.worker.lock() else {
             return false;
         };
-        if let Some(active) = guard.as_mut() {
-            if active.is_alive() {
-                return true;
+        match guard.as_mut() {
+            Some(WorkerSlot::Running(active)) => {
+                if active.is_alive() {
+                    return true;
+                }
+                if let Some(WorkerSlot::Running(exited)) = guard.take() {
+                    let result = exited.collect_exited();
+                    *guard = Some(WorkerSlot::Finished(result));
+                }
+                false
             }
-            *guard = None;
+            Some(WorkerSlot::Finished(_)) | None => false,
         }
-        false
+    }
+
+    /// Consumes and returns the collected result of an already-exited worker, if any.
+    pub fn take_finished_result(&self) -> Option<Result<RecordWorkerSummary, RecordError>> {
+        let Ok(mut guard) = self.worker.lock() else {
+            return None;
+        };
+        if let Some(WorkerSlot::Running(active)) = guard.as_mut()
+            && !active.is_alive()
+            && let Some(WorkerSlot::Running(exited)) = guard.take()
+        {
+            return Some(exited.collect_exited());
+        }
+        if matches!(guard.as_ref(), Some(WorkerSlot::Finished(_)))
+            && let Some(WorkerSlot::Finished(res)) = guard.take()
+        {
+            return Some(res);
+        }
+        None
     }
 
     /// Spawns a fresh isolated recorder worker for `config`.
@@ -169,10 +214,12 @@ impl RecordSupervisor {
             .lock()
             .map_err(|_| RecordError::WorkerExited("supervisor lock poisoned".to_string()))?;
 
-        if let Some(active) = guard.as_mut() {
+        if let Some(WorkerSlot::Running(active)) = guard.as_mut() {
             if active.is_alive() {
                 return Err(RecordError::AlreadyRunning);
             }
+            *guard = None;
+        } else {
             *guard = None;
         }
 
@@ -208,25 +255,28 @@ impl RecordSupervisor {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
 
-        *guard = Some(ActiveRecordWorker {
+        *guard = Some(WorkerSlot::Running(ActiveRecordWorker {
             child,
             stdin,
             stdout,
-        });
+        }));
         Ok(())
     }
 
     /// Sends a graceful stop signal to the recorder worker, waits for container finalization,
-    /// and returns the worker's summary.
+    /// and returns the worker's summary (or surfaces any early worker error).
     pub fn stop(&self) -> Result<RecordWorkerSummary, RecordError> {
-        let active = {
+        let slot = {
             let mut guard = self
                 .worker
                 .lock()
                 .map_err(|_| RecordError::WorkerExited("supervisor lock poisoned".to_string()))?;
             guard.take().ok_or(RecordError::NotRunning)?
         };
-        active.stop_and_collect(Duration::from_secs(10))
+        match slot {
+            WorkerSlot::Running(active) => active.stop_and_collect(Duration::from_secs(10)),
+            WorkerSlot::Finished(result) => result,
+        }
     }
 }
 
@@ -239,7 +289,7 @@ impl Default for RecordSupervisor {
 impl Drop for RecordSupervisor {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.worker.lock()
-            && let Some(active) = guard.take()
+            && let Some(WorkerSlot::Running(active)) = guard.take()
         {
             let _ = active.stop_and_collect(Duration::from_secs(3));
         }

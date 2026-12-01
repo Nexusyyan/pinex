@@ -1,6 +1,7 @@
 pub mod gif_encoder;
 pub mod ring;
 pub mod supervisor;
+pub mod timing;
 pub mod worker;
 
 #[cfg(target_os = "macos")]
@@ -15,9 +16,12 @@ use pinex_core::RectI32;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use gif_encoder::{GifEncoderConfig, StreamingGifEncoder};
-pub use ring::{DEFAULT_RING_CAPACITY, FrameRingBuffer, PopResult, RecordedFrame, RingMetrics};
+pub use gif_encoder::{GifEncoderConfig, StreamingGifEncoder, encode_gif_from_ring};
+pub use ring::{
+    DEFAULT_RING_CAPACITY, FrameRingBuffer, PopResult, RecordedFrame, RingCloseGuard, RingMetrics,
+};
 pub use supervisor::RecordSupervisor;
+pub use timing::{GifTimingScheduler, MIN_SAMPLE_DURATION_100NS, Mp4TimingScheduler, SampleTiming};
 pub use worker::{
     RecordWorkerArgs, RecordWorkerSummary, parse_record_worker_args, run_record_worker,
 };

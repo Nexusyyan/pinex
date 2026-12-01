@@ -1,5 +1,6 @@
 #![cfg(target_os = "windows")]
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -27,9 +28,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::HSTRING;
 
-use crate::gif_encoder::{GifEncoderConfig, StreamingGifEncoder};
-use crate::ring::{FrameRingBuffer, PopResult, RecordedFrame, RingMetrics};
+use crate::gif_encoder::encode_gif_from_ring;
+use crate::ring::{FrameRingBuffer, PopResult, RecordedFrame, RingCloseGuard, RingMetrics};
+use crate::timing::{Mp4TimingScheduler, SampleTiming};
 use crate::{RecordConfig, RecordError, RecordFormat, RecordRegion};
+
+/// Frame capture source used by the Windows recording producer thread.
+pub trait WindowsFrameCapturer {
+    fn capture_rgba(&mut self) -> Result<Vec<u8>, RecordError>;
+}
 
 /// Records the Windows desktop/region to H.264 MP4 via Media Foundation `IMFSinkWriter`
 /// or streaming GIF, feeding a bounded 3-frame `FrameRingBuffer` until `stop_flag` is set.
@@ -37,6 +44,23 @@ pub fn record_windows(
     config: &RecordConfig,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<RingMetrics, RecordError> {
+    record_windows_with_factory(config, stop_flag, GdiFrameCapturer::new)
+}
+
+/// Testable Windows recording pipeline accepting a custom frame capturer factory.
+///
+/// Guarantees via [`RingCloseGuard`] that the frame ring is closed on every producer exit path
+/// (including early capture init failure or panic) and propagates the first capture error to
+/// the caller without hanging the encoder.
+pub fn record_windows_with_factory<C, F>(
+    config: &RecordConfig,
+    stop_flag: Arc<AtomicBool>,
+    capturer_factory: F,
+) -> Result<RingMetrics, RecordError>
+where
+    C: WindowsFrameCapturer,
+    F: FnOnce(RecordRegion) -> Result<C, RecordError> + Send + 'static,
+{
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -60,40 +84,71 @@ pub fn record_windows(
     let capture_thread = thread::Builder::new()
         .name("pinex-win-capture".to_string())
         .spawn(move || -> Result<(), RecordError> {
-            let mut capturer = GdiFrameCapturer::new(capture_region)?;
-            let interval = Duration::from_nanos(1_000_000_000 / (fps as u64));
+            let mut close_guard = RingCloseGuard::new(capture_ring.clone());
+            let mut capturer = capturer_factory(capture_region)?;
+            let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
             let started = Instant::now();
+            let mut first_error: Option<RecordError> = None;
 
             while !capture_stop.load(Ordering::Relaxed) && started.elapsed() < max_duration {
                 let tick = Instant::now();
-                if let Ok(rgba) = capturer.capture_rgba() {
-                    let frame = RecordedFrame {
-                        width: capture_region.width,
-                        height: capture_region.height,
-                        timestamp_ns: started.elapsed().as_nanos() as u64,
-                        rgba,
-                    };
-                    capture_ring.push_frame(frame);
+                let frame_ts_ns = tick.duration_since(started).as_nanos() as u64;
+                match capturer.capture_rgba() {
+                    Ok(rgba) => {
+                        let frame = RecordedFrame {
+                            width: capture_region.width,
+                            height: capture_region.height,
+                            timestamp_ns: frame_ts_ns,
+                            rgba,
+                        };
+                        capture_ring.push_frame(frame);
+                    }
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                        break;
+                    }
                 }
                 let elapsed = tick.elapsed();
                 if elapsed < interval {
-                    thread::sleep(interval - elapsed);
+                    let remaining = interval - elapsed;
+                    let mut slept = Duration::ZERO;
+                    while slept < remaining && !capture_stop.load(Ordering::Relaxed) {
+                        let step = (remaining - slept).min(Duration::from_millis(20));
+                        thread::sleep(step);
+                        slept += step;
+                    }
                 }
             }
-            capture_ring.close();
-            Ok(())
+            close_guard.set_end_timestamp_ns(started.elapsed().as_nanos() as u64);
+            close_guard.close_now();
+            match first_error {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         })?;
 
     let encode_result = match config.format {
-        RecordFormat::Gif => encode_gif_from_ring(&config.output_path, width, height, fps, &ring),
+        RecordFormat::Gif => {
+            encode_gif_from_ring(&config.output_path, width, height, fps, &ring).map(|_| ())
+        }
         RecordFormat::Mp4 => {
-            encode_mp4_media_foundation(&config.output_path, width, height, fps, &ring)
+            encode_mp4_from_ring(&config.output_path, width, height, fps, &ring)
         }
     };
 
     stop_flag.store(true, Ordering::Relaxed);
     ring.close();
-    let _ = capture_thread.join();
+    let capture_result = match capture_thread.join() {
+        Ok(res) => res,
+        Err(_) => Err(RecordError::Capture(
+            "Windows capture thread panicked".to_string(),
+        )),
+    };
+
+    // Always surface the root capture error ahead of secondary encoder outcomes.
+    capture_result?;
     encode_result?;
     Ok(ring.metrics())
 }
@@ -212,6 +267,12 @@ impl GdiFrameCapturer {
     }
 }
 
+impl WindowsFrameCapturer for GdiFrameCapturer {
+    fn capture_rgba(&mut self) -> Result<Vec<u8>, RecordError> {
+        GdiFrameCapturer::capture_rgba(self)
+    }
+}
+
 impl Drop for GdiFrameCapturer {
     fn drop(&mut self) {
         unsafe {
@@ -231,43 +292,102 @@ impl Drop for GdiFrameCapturer {
     }
 }
 
-fn encode_gif_from_ring(
-    output_path: &std::path::Path,
-    width: u32,
-    height: u32,
-    fps: u32,
-    ring: &FrameRingBuffer,
-) -> Result<(), RecordError> {
-    let w = u16::try_from(width)
-        .map_err(|_| RecordError::InvalidConfig("GIF width exceeds u16::MAX".to_string()))?;
-    let h = u16::try_from(height)
-        .map_err(|_| RecordError::InvalidConfig("GIF height exceeds u16::MAX".to_string()))?;
-    let mut encoder = StreamingGifEncoder::open_file(output_path, GifEncoderConfig::new(w, h, fps))?;
-    loop {
-        match ring.pop_frame(Duration::from_millis(50)) {
-            PopResult::Frame(frame) => {
-                encoder.write_rgba_frame(&frame.rgba, None)?;
-                ring.mark_encoded();
-            }
-            PopResult::Timeout => continue,
-            PopResult::Closed => break,
-        }
-    }
-    encoder.finish()?;
-    Ok(())
-}
-
 fn pack_u64(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
-fn encode_mp4_media_foundation(
-    output_path: &std::path::Path,
+unsafe fn write_mp4_sample(
+    writer: &IMFSinkWriter,
+    stream_index: u32,
+    width: u32,
+    height: u32,
+    frame: &RecordedFrame,
+    timing: SampleTiming,
+    bgra_scratch: &mut [u8],
+) -> Result<(), RecordError> {
+    let frame_bytes = bgra_scratch.len();
+    // Media Foundation RGB32 expects bottom-up BGRX rows.
+    let row_bytes = (width as usize) * 4;
+    for y in 0..(height as usize) {
+        let src_row = &frame.rgba[y * row_bytes..(y + 1) * row_bytes];
+        let dst_y = (height as usize) - 1 - y;
+        let dst_row = &mut bgra_scratch[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+        for (dst_px, src_px) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.as_chunks::<4>().0.iter())
+        {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = 255;
+        }
+    }
+
+    let buffer = unsafe { MFCreateMemoryBuffer(frame_bytes as u32) }
+        .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    unsafe {
+        buffer
+            .Lock(&mut ptr, None, None)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        std::ptr::copy_nonoverlapping(bgra_scratch.as_ptr(), ptr, frame_bytes);
+        buffer
+            .Unlock()
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        buffer
+            .SetCurrentLength(frame_bytes as u32)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+    }
+
+    let sample = unsafe { MFCreateSample() }
+        .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+    unsafe {
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        sample
+            .SetSampleTime(timing.pts_100ns)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        sample
+            .SetSampleDuration(timing.duration_100ns)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        writer
+            .WriteSample(stream_index, &sample)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Encodes captured frames from `ring` into an H.264 MP4 via Media Foundation using
+/// real capture timestamps for sample PTS and duration (including the final frame).
+///
+/// Waits for the first valid frame before opening the sink writer so early capture init
+/// failure returns promptly without writing an empty MP4 file.
+pub fn encode_mp4_from_ring(
+    output_path: &Path,
     width: u32,
     height: u32,
     fps: u32,
     ring: &FrameRingBuffer,
 ) -> Result<(), RecordError> {
+    let frame_bytes = (width as usize) * (height as usize) * 4;
+    let first_frame = loop {
+        match ring.pop_frame(Duration::from_millis(50)) {
+            PopResult::Frame(frame) => {
+                if frame.rgba.len() == frame_bytes {
+                    break Some(frame);
+                }
+            }
+            PopResult::Timeout => continue,
+            PopResult::Closed => break None,
+        }
+    };
+    let Some(first_frame) = first_frame else {
+        return Ok(());
+    };
+
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -352,10 +472,11 @@ fn encode_mp4_media_foundation(
                 .BeginWriting()
                 .map_err(|err| RecordError::Mp4Encode(format!("BeginWriting failed: {err}")))?;
 
-            let frame_duration_100ns = 10_000_000i64 / (fps.max(1) as i64);
-            let frame_bytes = (width as usize) * (height as usize) * 4;
             let mut bgra_scratch = vec![0u8; frame_bytes];
-            let mut sample_index = 0i64;
+            let mut scheduler = Mp4TimingScheduler::new(fps);
+            let mut encoded_samples = 0u64;
+
+            let _ = scheduler.push(first_frame);
 
             loop {
                 match ring.pop_frame(Duration::from_millis(50)) {
@@ -363,63 +484,40 @@ fn encode_mp4_media_foundation(
                         if frame.rgba.len() != frame_bytes {
                             continue;
                         }
-                        // Media Foundation RGB32 expects bottom-up BGRX rows.
-                        let row_bytes = (width as usize) * 4;
-                        for y in 0..(height as usize) {
-                            let src_row = &frame.rgba[y * row_bytes..(y + 1) * row_bytes];
-                            let dst_y = (height as usize) - 1 - y;
-                            let dst_row = &mut bgra_scratch[dst_y * row_bytes..(dst_y + 1) * row_bytes];
-                            for (dst_px, src_px) in dst_row
-                                .as_chunks_mut::<4>()
-                                .0
-                                .iter_mut()
-                                .zip(src_row.as_chunks::<4>().0.iter())
-                            {
-                                dst_px[0] = src_px[2];
-                                dst_px[1] = src_px[1];
-                                dst_px[2] = src_px[0];
-                                dst_px[3] = 255;
-                            }
+                        if let Some((ready, timing)) = scheduler.push(frame) {
+                            write_mp4_sample(
+                                &writer,
+                                stream_index,
+                                width,
+                                height,
+                                &ready,
+                                timing,
+                                &mut bgra_scratch,
+                            )?;
+                            encoded_samples += 1;
+                            ring.mark_encoded();
                         }
-
-                        let buffer = MFCreateMemoryBuffer(frame_bytes as u32)
-                            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-                        let mut ptr: *mut u8 = std::ptr::null_mut();
-                        buffer
-                            .Lock(&mut ptr, None, None)
-                            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-                        std::ptr::copy_nonoverlapping(bgra_scratch.as_ptr(), ptr, frame_bytes);
-                        buffer
-                            .Unlock()
-                            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-                        buffer
-                            .SetCurrentLength(frame_bytes as u32)
-                            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-
-                        let sample = MFCreateSample()
-                            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-                        sample
-                            .AddBuffer(&buffer)
-                            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-                        sample
-                            .SetSampleTime(sample_index * frame_duration_100ns)
-                            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-                        sample
-                            .SetSampleDuration(frame_duration_100ns)
-                            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-
-                        writer
-                            .WriteSample(stream_index, &sample)
-                            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-                        sample_index += 1;
-                        ring.mark_encoded();
                     }
                     PopResult::Timeout => continue,
                     PopResult::Closed => break,
                 }
             }
 
-            if sample_index > 0 {
+            if let Some((last, timing)) = scheduler.finish(ring.end_timestamp_ns()) {
+                write_mp4_sample(
+                    &writer,
+                    stream_index,
+                    width,
+                    height,
+                    &last,
+                    timing,
+                    &mut bgra_scratch,
+                )?;
+                encoded_samples += 1;
+                ring.mark_encoded();
+            }
+
+            if encoded_samples > 0 {
                 writer
                     .Finalize()
                     .map_err(|err| RecordError::Mp4Encode(format!("Finalize failed: {err}")))?;
@@ -432,5 +530,235 @@ fn encode_mp4_media_foundation(
             CoUninitialize();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::path::PathBuf;
+
+    struct DummyCapturer;
+
+    impl WindowsFrameCapturer for DummyCapturer {
+        fn capture_rgba(&mut self) -> Result<Vec<u8>, RecordError> {
+            Ok(vec![0u8; 64 * 64 * 4])
+        }
+    }
+
+    fn make_solid_frame(w: u32, h: u32, ts_ms: u64, shade: u8) -> RecordedFrame {
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = shade;
+            px[1] = shade.wrapping_add(40);
+            px[2] = shade.wrapping_add(80);
+            px[3] = 255;
+        }
+        RecordedFrame {
+            width: w,
+            height: h,
+            timestamp_ns: ts_ms * 1_000_000,
+            rgba,
+        }
+    }
+
+    /// Parses the MP4 `moov -> mvhd` box to extract real playback duration in milliseconds.
+    fn parse_mp4_mvhd_duration_ms(bytes: &[u8]) -> Option<u64> {
+        fn find_box<'a>(mut slice: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
+            while slice.len() >= 8 {
+                let size32 = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+                let kind = &slice[4..8];
+                let (box_len, header_len) = if size32 == 1 && slice.len() >= 16 {
+                    let size64 = u64::from_be_bytes([
+                        slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14],
+                        slice[15],
+                    ]) as usize;
+                    (size64, 16)
+                } else if size32 == 0 {
+                    (slice.len(), 8)
+                } else {
+                    (size32, 8)
+                };
+                if box_len < header_len || box_len > slice.len() {
+                    return None;
+                }
+                let payload = &slice[header_len..box_len];
+                if kind == target {
+                    return Some(payload);
+                }
+                slice = &slice[box_len..];
+            }
+            None
+        }
+
+        let moov = find_box(bytes, b"moov")?;
+        let mvhd = find_box(moov, b"mvhd")?;
+        let version = *mvhd.first()?;
+        if version == 0 && mvhd.len() >= 20 {
+            let timescale = u32::from_be_bytes([mvhd[12], mvhd[13], mvhd[14], mvhd[15]]) as u64;
+            let duration = u32::from_be_bytes([mvhd[16], mvhd[17], mvhd[18], mvhd[19]]) as u64;
+            return (duration.saturating_mul(1000) + timescale / 2).checked_div(timescale);
+        } else if version == 1 && mvhd.len() >= 32 {
+            let timescale = u32::from_be_bytes([mvhd[20], mvhd[21], mvhd[22], mvhd[23]]) as u64;
+            let duration = u64::from_be_bytes([
+                mvhd[24], mvhd[25], mvhd[26], mvhd[27], mvhd[28], mvhd[29], mvhd[30], mvhd[31],
+            ]);
+            return (duration.saturating_mul(1000) + timescale / 2).checked_div(timescale);
+        }
+        None
+    }
+
+    #[test]
+    fn capture_init_failure_exits_promptly_and_surfaces_error_for_gif_and_mp4() {
+        for (format, ext) in [(RecordFormat::Gif, "gif"), (RecordFormat::Mp4, "mp4")] {
+            let out_path: PathBuf = std::env::temp_dir().join(format!(
+                "pinex-init-fail-{}-{}.{ext}",
+                std::process::id(),
+                ext
+            ));
+            let _ = fs::remove_file(&out_path);
+            let cfg = RecordConfig {
+                format,
+                output_path: out_path.clone(),
+                region: Some(RecordRegion {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                }),
+                fps: 30,
+                max_duration_secs: 10,
+            };
+
+            let started = Instant::now();
+            let err = record_windows_with_factory(
+                &cfg,
+                Arc::new(AtomicBool::new(false)),
+                |_region| -> Result<DummyCapturer, RecordError> {
+                    Err(RecordError::Capture(
+                        "simulated GDI GetDC init failure".to_string(),
+                    ))
+                },
+            )
+            .expect_err("init failure must propagate error");
+
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "encoder hung on capture init failure ({:?}) for {:?}",
+                format,
+                started.elapsed()
+            );
+            assert!(
+                err.to_string().contains("simulated GDI GetDC init failure"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                !out_path.exists(),
+                "failed capture init should not leave empty output file behind"
+            );
+        }
+    }
+
+    #[test]
+    fn mp4_and_gif_preserve_capture_duration_when_frames_drop() {
+        // Known 10 FPS capture spanning 1200 ms (frames at 0, 100, ..., 1100 ms; end at 1200 ms).
+        // Push frames into a 3-frame ring so intermediate frames are genuinely evicted on backpressure,
+        // leaving non-uniform timestamps spanning the full 1200 ms capture window.
+        let w = 64u32;
+        let h = 64u32;
+        let fps = 10u32;
+        let end_ts_ns = 1_200_000_000u64;
+
+        let gif_path = std::env::temp_dir().join(format!(
+            "pinex-dropped-duration-{}.gif",
+            std::process::id()
+        ));
+        let mp4_path = std::env::temp_dir().join(format!(
+            "pinex-dropped-duration-{}.mp4",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&gif_path);
+        let _ = fs::remove_file(&mp4_path);
+
+        // Helper that deterministically creates a large dropped-frame gap inside a real 3-frame ring:
+        // 1. Push frame 0 (t=0ms) and wait until the consumer pops it.
+        // 2. Push frames 1..=11 (t=100..=1100ms) back-to-back into the 3-frame ring (evicting
+        //    most intermediate frames) and close with end timestamp 1200ms.
+        fn run_with_dropped_ring<F>(w: u32, h: u32, end_ts_ns: u64, encode: F) -> RingMetrics
+        where
+            F: FnOnce(&FrameRingBuffer) -> Result<(), RecordError>,
+        {
+            let ring = FrameRingBuffer::new();
+            let prod_ring = ring.clone();
+            let producer = thread::spawn(move || {
+                prod_ring.push_frame(make_solid_frame(w, h, 0, 20));
+                let wait_start = Instant::now();
+                while prod_ring.metrics().current_buffered > 0
+                    && wait_start.elapsed() < Duration::from_secs(2)
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                for idx in 1..=11u64 {
+                    prod_ring.push_frame(make_solid_frame(w, h, idx * 100, (idx * 20) as u8));
+                }
+                prod_ring.close_with_end_timestamp(end_ts_ns);
+            });
+            encode(&ring).expect("encode from dropped ring");
+            producer.join().expect("join producer");
+            ring.metrics()
+        }
+
+        let gif_out = gif_path.clone();
+        let gif_metrics = run_with_dropped_ring(w, h, end_ts_ns, move |ring| {
+            encode_gif_from_ring(&gif_out, w, h, fps, ring).map(|_| ())
+        });
+        assert!(
+            gif_metrics.frames_dropped >= 5,
+            "expected dropped frames in GIF ring, got {:?}",
+            gif_metrics
+        );
+        assert!(
+            gif_metrics.frames_encoded < gif_metrics.frames_received,
+            "encoded count must be smaller than received when frames drop"
+        );
+
+        let mut decoder = gif::DecodeOptions::new()
+            .read_info(File::open(&gif_path).expect("open encoded GIF"))
+            .expect("decode GIF header");
+        let mut gif_total_cs = 0u64;
+        let mut gif_frame_count = 0u64;
+        while let Some(frame) = decoder.read_next_frame().expect("read GIF frame") {
+            gif_total_cs += u64::from(frame.delay);
+            gif_frame_count += 1;
+        }
+        assert_eq!(gif_frame_count, gif_metrics.frames_encoded);
+        assert_eq!(
+            gif_total_cs, 120,
+            "GIF playback duration must equal 1200ms (120 cs) despite dropped frames, got {} cs",
+            gif_total_cs
+        );
+        let _ = fs::remove_file(&gif_path);
+
+        let mp4_out = mp4_path.clone();
+        let mp4_metrics = run_with_dropped_ring(w, h, end_ts_ns, move |ring| {
+            encode_mp4_from_ring(&mp4_out, w, h, fps, ring)
+        });
+        assert!(
+            mp4_metrics.frames_dropped >= 5,
+            "expected dropped frames in MP4 ring, got {:?}",
+            mp4_metrics
+        );
+        let mp4_bytes = fs::read(&mp4_path).expect("read encoded MP4");
+        let mp4_duration_ms =
+            parse_mp4_mvhd_duration_ms(&mp4_bytes).expect("parse MP4 mvhd duration");
+        assert!(
+            (1100..=1300).contains(&mp4_duration_ms),
+            "MP4 playback duration must match ~1200ms capture duration despite {} dropped frames (encoded={}), got {}ms",
+            mp4_metrics.frames_dropped,
+            mp4_metrics.frames_encoded,
+            mp4_duration_ms
+        );
+        let _ = fs::remove_file(&mp4_path);
     }
 }

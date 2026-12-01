@@ -46,6 +46,7 @@ struct RingState {
     queue: VecDeque<RecordedFrame>,
     capacity: usize,
     closed: bool,
+    end_timestamp_ns: Option<u64>,
     frames_received: u64,
     frames_encoded: u64,
     frames_dropped: u64,
@@ -76,6 +77,7 @@ impl FrameRingBuffer {
                     queue: VecDeque::with_capacity(cap),
                     capacity: cap,
                     closed: false,
+                    end_timestamp_ns: None,
                     frames_received: 0,
                     frames_encoded: 0,
                     frames_dropped: 0,
@@ -180,6 +182,32 @@ impl FrameRingBuffer {
         self.inner.not_empty.notify_all();
     }
 
+    /// Marks the ring closed and records the real capture end timestamp in nanoseconds so
+    /// encoders can derive the exact final-frame duration.
+    pub fn close_with_end_timestamp(&self, end_timestamp_ns: u64) {
+        let mut guard = match self.inner.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.closed = true;
+        guard.end_timestamp_ns = Some(
+            guard
+                .end_timestamp_ns
+                .map_or(end_timestamp_ns, |prev| prev.max(end_timestamp_ns)),
+        );
+        self.inner.not_empty.notify_all();
+    }
+
+    /// Returns the recorded capture end timestamp in nanoseconds, if provided on close.
+    #[must_use]
+    pub fn end_timestamp_ns(&self) -> Option<u64> {
+        let guard = match self.inner.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.end_timestamp_ns
+    }
+
     /// Drops all currently queued frames immediately, counting them as dropped.
     pub fn clear(&self) {
         let drained: Vec<RecordedFrame> = {
@@ -215,6 +243,52 @@ impl FrameRingBuffer {
 impl Default for FrameRingBuffer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// RAII guard guaranteeing [`FrameRingBuffer::close`] (or [`FrameRingBuffer::close_with_end_timestamp`])
+/// runs on every producer exit path, including early init failure or panic unwinding.
+pub struct RingCloseGuard {
+    ring: FrameRingBuffer,
+    end_timestamp_ns: Option<u64>,
+    closed: bool,
+}
+
+impl RingCloseGuard {
+    #[must_use]
+    pub fn new(ring: FrameRingBuffer) -> Self {
+        Self {
+            ring,
+            end_timestamp_ns: None,
+            closed: false,
+        }
+    }
+
+    /// Attaches the real capture end timestamp to be published when closing the ring.
+    pub fn set_end_timestamp_ns(&mut self, end_timestamp_ns: u64) {
+        self.end_timestamp_ns = Some(end_timestamp_ns);
+    }
+
+    /// Explicitly closes the ring now (disarming the destructor).
+    pub fn close_now(mut self) {
+        self.close_inner();
+    }
+
+    fn close_inner(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            if let Some(ts) = self.end_timestamp_ns {
+                self.ring.close_with_end_timestamp(ts);
+            } else {
+                self.ring.close();
+            }
+        }
+    }
+}
+
+impl Drop for RingCloseGuard {
+    fn drop(&mut self) {
+        self.close_inner();
     }
 }
 

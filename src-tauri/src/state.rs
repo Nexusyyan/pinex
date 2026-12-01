@@ -488,6 +488,10 @@ impl HostState {
             let _ = self.memory_snapshot();
             return Ok(Some(summary));
         }
+        if let Some(finished) = self.record_supervisor.take_finished_result() {
+            let _ = self.memory_snapshot();
+            return finished.map(Some).map_err(|err| err.to_string());
+        }
 
         let cfg = self.get_config()?;
         let format = match cfg.core.record.format {

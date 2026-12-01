@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::gif_encoder::{GifEncoderConfig, StreamingGifEncoder};
-use crate::ring::{FrameRingBuffer, PopResult, RecordedFrame, RingMetrics};
+use crate::gif_encoder::encode_gif_from_ring;
+use crate::ring::{FrameRingBuffer, RecordedFrame, RingCloseGuard, RingMetrics};
 use crate::{RecordConfig, RecordError, RecordFormat, RecordRegion};
 
 /// CLI arguments parsed by the isolated recorder worker entrypoint.
@@ -252,10 +252,6 @@ fn run_synthetic_gif_recording(
 ) -> Result<RingMetrics, RecordError> {
     let width = config.region.map_or(160, |r| r.width).clamp(16, 1920);
     let height = config.region.map_or(120, |r| r.height).clamp(16, 1080);
-    let w_u16 = u16::try_from(width)
-        .map_err(|_| RecordError::InvalidConfig("width exceeds u16::MAX".to_string()))?;
-    let h_u16 = u16::try_from(height)
-        .map_err(|_| RecordError::InvalidConfig("height exceeds u16::MAX".to_string()))?;
 
     let ring = FrameRingBuffer::new();
     let producer_ring = ring.clone();
@@ -265,6 +261,9 @@ fn run_synthetic_gif_recording(
     let producer = thread::Builder::new()
         .name("pinex-synthetic-producer".to_string())
         .spawn(move || {
+            let mut close_guard = RingCloseGuard::new(producer_ring.clone());
+            let step_ns = 1_000_000_000 / u64::from(fps);
+            let mut pushed = 0u64;
             for idx in 0..frame_count.max(1) {
                 if idx > 0 && producer_stop.load(Ordering::Relaxed) {
                     break;
@@ -282,32 +281,21 @@ fn run_synthetic_gif_recording(
                 producer_ring.push_frame(RecordedFrame {
                     width,
                     height,
-                    timestamp_ns: (idx as u64) * (1_000_000_000 / (fps as u64)),
+                    timestamp_ns: u64::from(idx) * step_ns,
                     rgba,
                 });
+                pushed = u64::from(idx) + 1;
                 thread::sleep(Duration::from_millis(5));
             }
-            producer_ring.close();
+            close_guard.set_end_timestamp_ns(pushed * step_ns);
+            close_guard.close_now();
         })?;
 
-    let mut encoder = StreamingGifEncoder::open_file(
-        &config.output_path,
-        GifEncoderConfig::new(w_u16, h_u16, fps),
-    )?;
-
-    loop {
-        match ring.pop_frame(Duration::from_millis(50)) {
-            PopResult::Frame(frame) => {
-                encoder.write_rgba_frame(&frame.rgba, None)?;
-                ring.mark_encoded();
-            }
-            PopResult::Timeout => continue,
-            PopResult::Closed => break,
-        }
-    }
-
+    let encode_res = encode_gif_from_ring(&config.output_path, width, height, fps, &ring);
+    stop_flag.store(true, Ordering::Relaxed);
+    ring.close();
     let _ = producer.join();
-    encoder.finish()?;
+    encode_res?;
     Ok(ring.metrics())
 }
 

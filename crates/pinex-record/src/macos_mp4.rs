@@ -30,8 +30,8 @@ use objc2_screen_capture_kit::{
     SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
-use crate::gif_encoder::{GifEncoderConfig, StreamingGifEncoder};
-use crate::ring::{FrameRingBuffer, PopResult, RecordedFrame, RingMetrics};
+use crate::gif_encoder::encode_gif_from_ring;
+use crate::ring::{FrameRingBuffer, RecordedFrame, RingMetrics};
 use crate::{RecordConfig, RecordError, RecordFormat};
 
 /// Thread-safe wrapper for Objective-C handles moved into the ScreenCaptureKit serial queue.
@@ -286,32 +286,12 @@ fn record_macos_inner(
             let ring = FrameRingBuffer::new();
             let consumer_ring = ring.clone();
             let out_path = config.output_path.clone();
-            let w_u16 = u16::try_from(target_w).map_err(|_| {
-                RecordError::InvalidConfig("GIF width exceeds u16::MAX".to_string())
-            })?;
-            let h_u16 = u16::try_from(target_h).map_err(|_| {
-                RecordError::InvalidConfig("GIF height exceeds u16::MAX".to_string())
-            })?;
 
             let handle = thread::Builder::new()
                 .name("pinex-macos-gif".to_string())
                 .spawn(move || -> Result<(), RecordError> {
-                    let mut encoder = StreamingGifEncoder::open_file(
-                        &out_path,
-                        GifEncoderConfig::new(w_u16, h_u16, fps),
-                    )?;
-                    loop {
-                        match consumer_ring.pop_frame(Duration::from_millis(50)) {
-                            PopResult::Frame(frame) => {
-                                encoder.write_rgba_frame(&frame.rgba, None)?;
-                                consumer_ring.mark_encoded();
-                            }
-                            PopResult::Timeout => continue,
-                            PopResult::Closed => break,
-                        }
-                    }
-                    encoder.finish()?;
-                    Ok(())
+                    encode_gif_from_ring(&out_path, target_w, target_h, fps, &consumer_ring)
+                        .map(|_| ())
                 })?;
 
             (
@@ -376,8 +356,8 @@ fn record_macos_inner(
                 live_bytes: 0,
             }
         }
-        CaptureSink::Gif { ring, .. } => {
-            ring.close();
+        CaptureSink::Gif { ring, started } => {
+            ring.close_with_end_timestamp(started.elapsed().as_nanos() as u64);
             if let Some(handle) = gif_worker {
                 handle
                     .join()
