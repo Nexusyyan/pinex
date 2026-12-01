@@ -668,6 +668,7 @@ fn format_macos_shortcut(raw: &str) -> String {
     match raw {
         "Ctrl+Z" => "\u{2318}Z".to_string(),
         "Ctrl+Shift+Z" => "\u{21E7}\u{2318}Z".to_string(),
+        "Shift+S" => "\u{21E7}S".to_string(),
         other => other.to_string(),
     }
 }
@@ -1382,6 +1383,24 @@ fn draw_toolbar_icon(
             p.lineToPoint(NSPoint::new(cx + 6.2, cy + 5.8));
             p.lineToPoint(NSPoint::new(cx + 6.2, cy + 2.5));
             stroke_path(&p, 1.55);
+        }
+        ToolbarAction::SaveAs => {
+            let p = NSBezierPath::bezierPath();
+            // Folder outline
+            p.moveToPoint(NSPoint::new(cx - 6.0, cy - 4.6));
+            p.lineToPoint(NSPoint::new(cx - 1.5, cy - 4.6));
+            p.lineToPoint(NSPoint::new(cx, cy - 2.8));
+            p.lineToPoint(NSPoint::new(cx + 6.0, cy - 2.8));
+            p.lineToPoint(NSPoint::new(cx + 6.0, cy + 5.2));
+            p.lineToPoint(NSPoint::new(cx - 6.0, cy + 5.2));
+            p.closePath();
+            // Export arrow inside folder
+            p.moveToPoint(NSPoint::new(cx, cy - 0.8));
+            p.lineToPoint(NSPoint::new(cx, cy + 3.2));
+            p.moveToPoint(NSPoint::new(cx - 2.4, cy + 1.0));
+            p.lineToPoint(NSPoint::new(cx, cy + 3.4));
+            p.lineToPoint(NSPoint::new(cx + 2.4, cy + 1.0));
+            stroke_path(&p, 1.5);
         }
         ToolbarAction::Cancel => {
             let p = NSBezierPath::bezierPath();

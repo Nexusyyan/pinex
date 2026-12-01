@@ -302,6 +302,16 @@ export function DownloadUpdateIcon(props: IconProps) {
   );
 }
 
+export function SaveAsIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M3 5.75A1.5 1.5 0 0 1 4.5 4.25h3.25l1.5 1.75h6.25A1.5 1.5 0 0 1 17 7.5v7A1.5 1.5 0 0 1 15.5 16h-11A1.5 1.5 0 0 1 3 14.5v-8.75z" />
+      <path d="M10 8.5v4.5" />
+      <path d="M7.75 10.75 10 13l2.25-2.25" />
+    </BaseIcon>
+  );
+}
+
 export function MinimizeGlyph() {
   return (
     <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">

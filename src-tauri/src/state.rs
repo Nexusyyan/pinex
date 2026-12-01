@@ -35,6 +35,8 @@ use serde::{Deserialize, Serialize};
 use tauri_plugin_global_shortcut::Shortcut;
 use uuid::Uuid;
 
+use crate::save_dialog::{NativeSaveAsDialog, SaveAsDialog, SaveAsResult};
+
 /// Scroll capture preferences exposed to the Settings UI alongside [`AppConfig`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -129,6 +131,20 @@ where
     let path = config_path_in(data_dir);
     write_bytes_atomic_with_swap(&path, payload.as_bytes(), swap_fn)?;
     Ok(clean)
+}
+
+/// Encodes `image` using one of Pinex's three built-in encoders (PNG, JPEG, or WebP).
+pub fn encode_image_for_format(
+    image: &RgbaBuffer,
+    format: ImageFormat,
+    jpeg_quality: u8,
+) -> Result<Vec<u8>, String> {
+    match format {
+        ImageFormat::Png => image.encode_png(),
+        ImageFormat::Jpeg => image.encode_jpeg(jpeg_quality),
+        ImageFormat::Webp => image.encode_webp(),
+    }
+    .map_err(|err| err.to_string())
 }
 
 /// Atomically writes `bytes` to `target` via a unique sibling temporary file and atomic overwrite
@@ -331,6 +347,23 @@ impl HostState {
         hist.list().map_err(|err| err.to_string())
     }
 
+    /// Exports an active floating pin via `dialog` (one-off Save As without mutating defaults).
+    pub fn save_pin_as_with_dialog<D: SaveAsDialog>(
+        &self,
+        pin_id: u64,
+        dialog: &D,
+    ) -> Result<Option<SaveAsResult>, String> {
+        let baked = self
+            .pin_manager
+            .lock()
+            .map_err(|_| "pin manager lock poisoned".to_string())?
+            .get_mut(pin_id)
+            .ok_or_else(|| format!("active pin #{pin_id} was not found"))?
+            .render_baked_rgba()
+            .map_err(|err| err.to_string())?;
+        self.save_image_as_with_dialog(&baked, "pin", dialog)
+    }
+
     /// Clears all archived history thumbnails and metadata.
     pub fn clear_history(&self) -> Result<(), String> {
         let hist = self
@@ -380,9 +413,14 @@ impl HostState {
 
     /// Writes `image` to the OS clipboard in Palex-compatible public PNG/CF_DIBV5 formats.
     pub fn copy_image(&self, image: &RgbaBuffer, label: &str) -> Result<(), String> {
-        write_clipboard_image_rgba(image).map_err(|err| err.to_string())?;
+        self.copy_image_without_history(image)?;
         self.record_history_best_effort(image, None, Some(label.to_string()));
         Ok(())
+    }
+
+    /// Writes `image` to the OS clipboard without creating an additional history archive entry.
+    pub fn copy_image_without_history(&self, image: &RgbaBuffer) -> Result<(), String> {
+        write_clipboard_image_rgba(image).map_err(|err| err.to_string())
     }
 
     /// Writes UTF-8 text (e.g., OCR output or sampled HEX color) to the OS clipboard.
@@ -395,7 +433,7 @@ impl HostState {
         read_clipboard_image().map_err(|err| err.to_string())
     }
 
-    /// Encodes and atomically saves `image` into the configured output directory.
+    /// Encodes and atomically saves `image` into the configured output directory (Quick Save).
     pub fn save_image(&self, image: &RgbaBuffer, label: &str) -> Result<PathBuf, String> {
         let cfg = self.get_config()?;
         let output_dir = self.resolve_output_dir(&cfg);
@@ -404,13 +442,8 @@ impl HostState {
         let filename = format_filename(&cfg.core.output.filename_template, unix_secs, ext);
         let target = unique_output_path(&output_dir, &filename);
 
-        let encoded = match cfg.core.output.format {
-            ImageFormat::Png => image.encode_png(),
-            ImageFormat::Jpeg => image.encode_jpeg(cfg.core.output.jpeg_quality),
-            ImageFormat::Webp => image.encode_webp(),
-        }
-        .map_err(|err| err.to_string())?;
-
+        let encoded =
+            encode_image_for_format(image, cfg.core.output.format, cfg.core.output.jpeg_quality)?;
         write_bytes_atomic(&target, &encoded)?;
         self.record_history_best_effort(
             image,
@@ -418,6 +451,70 @@ impl HostState {
             Some(label.to_string()),
         );
         Ok(target)
+    }
+
+    /// Encodes and atomically saves `image` to an explicit one-off `target` path and `format`
+    /// without ever mutating saved default output format or directory settings.
+    pub fn save_image_to_path(
+        &self,
+        image: &RgbaBuffer,
+        target: &Path,
+        format: ImageFormat,
+        label: &str,
+    ) -> Result<SaveAsResult, String> {
+        let cfg = self.get_config()?;
+        let final_path = ImageFormat::ensure_matching_extension(target.to_path_buf(), format);
+        let encoded = encode_image_for_format(image, format, cfg.core.output.jpeg_quality)?;
+        write_bytes_atomic(&final_path, &encoded)?;
+        let path_str = final_path.to_string_lossy().into_owned();
+        self.record_history_best_effort(image, Some(path_str.clone()), Some(label.to_string()));
+        Ok(SaveAsResult {
+            path: path_str,
+            format,
+            bytes_written: encoded.len(),
+        })
+    }
+
+    /// Prompts `dialog` for a one-off Save-As destination and format, writing only on confirmation
+    /// and never modifying saved default Quick Save settings.
+    pub fn save_image_as_with_dialog<D: SaveAsDialog>(
+        &self,
+        image: &RgbaBuffer,
+        label: &str,
+        dialog: &D,
+    ) -> Result<Option<SaveAsResult>, String> {
+        let cfg = self.get_config()?;
+        let initial_dir = self.resolve_output_dir(&cfg);
+        let suggested = format_filename(
+            &cfg.core.output.filename_template,
+            now_unix_secs(),
+            cfg.core.output.format.extension(),
+        );
+        let Some(selection) = dialog.prompt_save_as(
+            initial_dir.is_dir().then_some(initial_dir.as_path()),
+            &suggested,
+            cfg.core.output.format,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let (final_path, chosen_format) = ImageFormat::resolve_save_as_target(
+            selection.path,
+            selection.filter_format,
+            cfg.core.output.format,
+        );
+        self.save_image_to_path(image, &final_path, chosen_format, label)
+            .map(Some)
+    }
+
+    /// Prompts the native OS Save-As dialog to export `image` once without changing defaults.
+    pub fn save_image_as(
+        &self,
+        image: &RgbaBuffer,
+        label: &str,
+    ) -> Result<Option<SaveAsResult>, String> {
+        self.save_image_as_with_dialog(image, label, &NativeSaveAsDialog)
     }
 
     /// Runs ephemeral OCR + QR recognition via `OcrSupervisor` without touching OS UI/clipboard.
@@ -1010,5 +1107,157 @@ mod tests {
         let final_snap = state.memory_snapshot();
         assert_eq!(final_snap.active_pins, 0);
         assert_eq!(final_snap.pin_pixel_bytes, 0);
+    }
+
+    struct StubSaveAsDialog {
+        selection: Option<crate::save_dialog::SaveAsSelection>,
+    }
+
+    impl SaveAsDialog for StubSaveAsDialog {
+        fn prompt_save_as(
+            &self,
+            _initial_dir: Option<&Path>,
+            _suggested_filename: &str,
+            _default_format: ImageFormat,
+        ) -> Result<Option<crate::save_dialog::SaveAsSelection>, String> {
+            Ok(self.selection.clone())
+        }
+    }
+
+    fn make_patterned_image(width: u32, height: u32) -> RgbaBuffer {
+        let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+        for y in 0..height {
+            let row = (y as usize) * (width as usize) * 4;
+            for x in 0..width {
+                let idx = row + (x as usize) * 4;
+                pixels[idx] = ((x * 255) / width.max(1)) as u8;
+                pixels[idx + 1] = ((y * 255) / height.max(1)) as u8;
+                pixels[idx + 2] = (((x ^ y) & 0xFF) as u8).wrapping_add(37);
+                pixels[idx + 3] = 255;
+            }
+        }
+        let mut buf = RgbaBuffer::from_raw(width, height, pixels).expect("patterned buf");
+        // Stamp unmistakable corner & center markers for exact pixel verification.
+        buf.set_pixel(0, 0, [250, 12, 34, 255]);
+        buf.set_pixel(width - 1, 0, [12, 240, 56, 255]);
+        buf.set_pixel(0, height - 1, [34, 56, 245, 255]);
+        buf.set_pixel(width / 2, height / 2, [245, 210, 15, 255]);
+        buf
+    }
+
+    #[test]
+    fn save_as_one_off_export_preserves_defaults_validates_jpeg_and_cancel_writes_nothing() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let data_dir = root.path().join("data");
+        let default_dir = root.path().join("default_out");
+        let one_off_dir = root.path().join("one_off_out");
+        let cancel_dir = root.path().join("cancel_out");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::create_dir_all(&one_off_dir).unwrap();
+        fs::create_dir_all(&cancel_dir).unwrap();
+
+        let mut cfg = HostAppConfig::default();
+        cfg.core.output.format = ImageFormat::Png;
+        cfg.core.output.save_dir = Some(default_dir.to_string_lossy().into_owned());
+        cfg.core.history.enabled = false;
+
+        let state = HostState::new(
+            DataDirResolution {
+                path: data_dir.clone(),
+                portable_mode: false,
+                from_env: true,
+            },
+            cfg,
+            Box::new(MockCaptureBackend::new_4k()),
+        );
+
+        let img = make_patterned_image(160, 96);
+
+        // 1. Default is PNG -> Save As with JPEG filter & stale `.png` name writes valid JPEG `.jpg`.
+        let jpeg_dialog = StubSaveAsDialog {
+            selection: Some(crate::save_dialog::SaveAsSelection {
+                path: one_off_dir.join("email_attachment.png"),
+                filter_format: Some(ImageFormat::Jpeg),
+            }),
+        };
+        let jpeg_res = state
+            .save_image_as_with_dialog(&img, "capture", &jpeg_dialog)
+            .expect("save-as jpeg")
+            .expect("confirmed dialog");
+        assert_eq!(jpeg_res.format, ImageFormat::Jpeg);
+        assert!(jpeg_res.path.ends_with("email_attachment.jpg"));
+        let jpeg_bytes = fs::read(&jpeg_res.path).expect("read jpeg file");
+        assert!(
+            jpeg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "expected JPEG SOI header bytes"
+        );
+        let decoded_jpeg = RgbaBuffer::decode_bytes(&jpeg_bytes).expect("decode jpeg");
+        assert_eq!((decoded_jpeg.width(), decoded_jpeg.height()), (160, 96));
+
+        // Saved default format & save_dir MUST remain completely untouched.
+        let cfg_after_save_as = state.get_config().expect("get config");
+        assert_eq!(cfg_after_save_as.core.output.format, ImageFormat::Png);
+        assert_eq!(
+            cfg_after_save_as.core.output.save_dir.as_deref(),
+            Some(default_dir.to_string_lossy().as_ref())
+        );
+
+        // Zero history writes when history is disabled.
+        assert!(
+            !data_dir.join("history").exists(),
+            "disabled history must write zero files"
+        );
+
+        // 2. Save As WebP without extension appends `.webp` and writes valid lossless WebP.
+        let webp_dialog = StubSaveAsDialog {
+            selection: Some(crate::save_dialog::SaveAsSelection {
+                path: one_off_dir.join("release-v1.2"),
+                filter_format: Some(ImageFormat::Webp),
+            }),
+        };
+        let webp_res = state
+            .save_image_as_with_dialog(&img, "capture", &webp_dialog)
+            .expect("save-as webp")
+            .expect("confirmed webp");
+        assert_eq!(webp_res.format, ImageFormat::Webp);
+        assert!(webp_res.path.ends_with("release-v1.2.webp"));
+        let webp_bytes = fs::read(&webp_res.path).expect("read webp");
+        assert_eq!(&webp_bytes[0..4], b"RIFF");
+        assert_eq!(&webp_bytes[8..12], b"WEBP");
+        let decoded_webp = RgbaBuffer::decode_bytes(&webp_bytes).expect("decode webp");
+        assert_eq!(decoded_webp.pixels(), img.pixels());
+
+        // 3. Next Quick Save STILL writes a valid PNG into the default directory.
+        let quick_path = state.save_image(&img, "capture").expect("quick save png");
+        assert_eq!(quick_path.parent(), Some(default_dir.as_path()));
+        assert_eq!(
+            quick_path.extension().and_then(|e| e.to_str()),
+            Some("png")
+        );
+        let png_bytes = fs::read(&quick_path).expect("read quick-saved png");
+        assert_eq!(
+            &png_bytes[0..8],
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        );
+
+        // 4. Cancelling Save As leaves ZERO new files created anywhere on disk.
+        let before_default_count = fs::read_dir(&default_dir).unwrap().count();
+        let before_one_off_count = fs::read_dir(&one_off_dir).unwrap().count();
+        let cancel_dialog = StubSaveAsDialog { selection: None };
+        let cancelled = state
+            .save_image_as_with_dialog(&img, "capture", &cancel_dialog)
+            .expect("cancelled save-as returns Ok(None)");
+        assert!(cancelled.is_none());
+        assert_eq!(fs::read_dir(&cancel_dir).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_dir(&default_dir).unwrap().count(),
+            before_default_count
+        );
+        assert_eq!(
+            fs::read_dir(&one_off_dir).unwrap().count(),
+            before_one_off_count
+        );
+        assert!(!data_dir.join("history").exists());
     }
 }

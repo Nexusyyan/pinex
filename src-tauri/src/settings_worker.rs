@@ -27,6 +27,7 @@ use tauri::{
 use crate::autostart::is_autostart_isolated;
 use crate::commands::{self, SETTINGS_WINDOW_LABEL};
 use crate::native_bridge;
+use crate::save_dialog::SaveAsResult;
 use crate::state::{HostAppConfig, HostState, PlatformInfoDto, TrayStatusDto};
 use crate::tray::{self, TRAY_POPUP_HEIGHT, TRAY_POPUP_LABEL, TRAY_POPUP_WIDTH};
 use crate::updater::{self, UpdateStatusDto};
@@ -461,10 +462,7 @@ impl SettingsSupervisor {
                             let Some(req) = decode_rpc_line::<RpcRequest>(&line) else {
                                 continue;
                             };
-                            let response = handle_parent_rpc(&app_handle, req);
-                            if let Ok(mut out) = stdin_arc.lock()
-                                && write_rpc_line(&mut *out, &response).is_err()
-                            {
+                            if !dispatch_parent_rpc(&app_handle, &stdin_arc, req) {
                                 break;
                             }
                         }
@@ -650,10 +648,7 @@ impl TraySupervisor {
                             let Some(req) = decode_rpc_line::<RpcRequest>(&line) else {
                                 continue;
                             };
-                            let response = handle_parent_rpc(&app_handle, req);
-                            if let Ok(mut out) = stdin_arc.lock()
-                                && write_rpc_line(&mut *out, &response).is_err()
-                            {
+                            if !dispatch_parent_rpc(&app_handle, &stdin_arc, req) {
                                 break;
                             }
                         }
@@ -694,6 +689,35 @@ impl Drop for TraySupervisor {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn is_interactive_dialog_rpc(method: &str) -> bool {
+    matches!(method, "save_pin_as" | "save_clipboard_as")
+}
+
+fn dispatch_parent_rpc(
+    app: &AppHandle,
+    stdin_arc: &Arc<Mutex<BufWriter<ChildStdin>>>,
+    req: RpcRequest,
+) -> bool {
+    if is_interactive_dialog_rpc(&req.method) {
+        let app_clone = app.clone();
+        let out_clone = Arc::clone(stdin_arc);
+        let _ = thread::Builder::new()
+            .name("pinex-rpc-dialog".to_string())
+            .spawn(move || {
+                let response = handle_parent_rpc(&app_clone, req);
+                if let Ok(mut out) = out_clone.lock() {
+                    let _ = write_rpc_line(&mut *out, &response);
+                }
+            });
+        return true;
+    }
+    let response = handle_parent_rpc(app, req);
+    if let Ok(mut out) = stdin_arc.lock() {
+        return write_rpc_line(&mut *out, &response).is_ok();
+    }
+    false
 }
 
 fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
@@ -743,6 +767,20 @@ fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
         "get_history_items" => state
             .get_history_items()
             .and_then(|items| serde_json::to_value(items).map_err(|e| e.to_string())),
+        "save_pin_as" => req
+            .params
+            .get("pin_id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing pin_id".to_string())
+            .and_then(|pin_id| {
+                let res = commands::save_pin_as_action(&state, pin_id)?;
+                tray::refresh_tray_status(app);
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }),
+        "save_clipboard_as" => commands::save_clipboard_as_action(&state).and_then(|res| {
+            tray::refresh_tray_status(app);
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }),
         "clear_history" => state.clear_history().map(|()| Value::Null),
         "get_platform_info" => {
             serde_json::to_value(state.platform_info()).map_err(|e| e.to_string())
@@ -857,6 +895,15 @@ impl ChildRpcClient {
     }
 
     fn call<R: for<'de> Deserialize<'de>>(&self, method: &str, params: Value) -> Result<R, String> {
+        self.call_with_timeout(method, params, Duration::from_secs(10))
+    }
+
+    fn call_with_timeout<R: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<R, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
@@ -887,7 +934,7 @@ impl ChildRpcClient {
         }
 
         let value = rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(timeout)
             .map_err(|_| format!("timed out waiting for parent RPC '{method}'"))??;
 
         serde_json::from_value(value)
@@ -1273,6 +1320,8 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
             close_all_pins,
             release_idle_pin_caches,
             get_history_items,
+            save_pin_as,
+            save_clipboard_as,
             clear_history,
             get_platform_info,
             check_permissions,
@@ -1481,6 +1530,8 @@ pub fn run_tray_worker(args: TrayWorkerArgs) -> i32 {
             close_all_pins,
             release_idle_pin_caches,
             get_history_items,
+            save_pin_as,
+            save_clipboard_as,
             clear_history,
             get_platform_info,
             check_permissions,
@@ -1555,6 +1606,39 @@ async fn get_history_items(
     rpc: State<'_, Arc<ChildRpcClient>>,
 ) -> Result<Vec<pinex_core::history::HistoryItem>, String> {
     worker_get_history_items(rpc).await
+}
+
+#[tauri::command]
+async fn save_pin_as(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    pin_id: u64,
+) -> Result<Option<SaveAsResult>, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        client.call_with_timeout(
+            "save_pin_as",
+            json!({ "pin_id": pin_id }),
+            Duration::from_secs(600),
+        )
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn save_clipboard_as(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<Option<SaveAsResult>, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        client.call_with_timeout(
+            "save_clipboard_as",
+            Value::Null,
+            Duration::from_secs(600),
+        )
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))?
 }
 
 #[tauri::command]

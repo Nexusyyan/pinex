@@ -205,6 +205,7 @@
   "outputPalex.formatDesc": "Default file format when saving captures to disk.",
   "outputPalex.jpegQualityLabel": "JPEG Quality",
   "outputPalex.jpegQualityDesc": "Balance visual crispness and output file size for JPEG exports.",
+  "outputPalex.saveAsNote": "Quick Save (S) always uses the default folder and format above. Use Save As (Shift+S in the capture toolbar or pin menu) for a one-off folder or PNG/JPEG/WebP export without changing defaults.",
   "outputPalex.palexGroup": "Palex Clipboard Integration",
   "outputPalex.palexLabel": "Palex-Compatible Clipboard Writes",
   "outputPalex.palexDesc": "Write standard PNG + bitmap representations without concealed or transient pasteboard markers so Palex and clipboard managers record every capture reliably.",

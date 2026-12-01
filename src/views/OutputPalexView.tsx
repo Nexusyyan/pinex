@@ -24,6 +24,7 @@ import {
   ArrowRightIcon,
   FileImageIcon,
   InfoIcon,
+  SaveAsIcon,
   TrashIcon,
 } from "../components/Icons";
 
@@ -201,6 +202,11 @@ export function OutputPalexView({
               }
             />
           ) : null}
+
+          <div className="card-footnote">
+            <SaveAsIcon size={14} className="card-footnote-icon" />
+            <span>{t("outputPalex.saveAsNote")}</span>
+          </div>
         </div>
       </section>
 

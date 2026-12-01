@@ -909,8 +909,32 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
                         tracing::warn!(error = %err, "failed to save captured image");
                     }
                     if copy_also {
-                        let _ = state.copy_image(&image, "capture");
+                        let _ = state.copy_image_without_history(&image);
                     }
+                }
+                CaptureCommitAction::SaveAs => {
+                    let copy_also = state
+                        .get_config()
+                        .map(|c| c.core.capture.copy_on_finish)
+                        .unwrap_or(true);
+                    let app_handle = app.clone();
+                    let shared = Arc::clone(&state);
+                    let _ = thread::Builder::new()
+                        .name("pinex-save-as".to_string())
+                        .spawn(move || {
+                            match shared.save_image_as(&image, "capture") {
+                                Ok(Some(_)) => {
+                                    if copy_also {
+                                        let _ = shared.copy_image_without_history(&image);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "failed to save capture via Save As");
+                                }
+                            }
+                            tray::refresh_tray_status(&app_handle);
+                        });
                 }
                 CaptureCommitAction::Pin => {
                     if let Err(err) = commands::create_pin_from_image(app, &state, region, image) {
@@ -1002,8 +1026,37 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
                                 );
                             }
                             if copy_also {
-                                let _ = state.copy_image(&updated_image, "pin-annotate");
+                                let _ = state.copy_image_without_history(&updated_image);
                             }
+                        }
+                        CaptureCommitAction::SaveAs => {
+                            let copy_also = state
+                                .get_config()
+                                .map(|c| c.core.capture.copy_on_finish)
+                                .unwrap_or(true);
+                            let app_handle = app.clone();
+                            let shared = Arc::clone(&state);
+                            let _ = thread::Builder::new()
+                                .name("pinex-pin-annotate-save-as".to_string())
+                                .spawn(move || {
+                                    match shared.save_image_as(&updated_image, "pin-annotate") {
+                                        Ok(Some(_)) => {
+                                            if copy_also {
+                                                let _ = shared
+                                                    .copy_image_without_history(&updated_image);
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                pin_id,
+                                                error = %err,
+                                                "failed to save annotated pin image via Save As"
+                                            );
+                                        }
+                                    }
+                                    tray::refresh_tray_status(&app_handle);
+                                });
                         }
                         CaptureCommitAction::Ocr => {
                             spawn_ocr_job(app.clone(), Arc::clone(&state), bounds, updated_image);
@@ -1167,6 +1220,25 @@ fn handle_pin_context_action(
                 .and_then(|mut pins| pins.get_mut(pin_id)?.render_baked_rgba().ok());
             if let Some(img) = baked {
                 let _ = state.save_image(&img, "pin");
+            }
+        }
+        PinContextAction::SaveAs => {
+            let baked = state
+                .pin_manager
+                .lock()
+                .ok()
+                .and_then(|mut pins| pins.get_mut(pin_id)?.render_baked_rgba().ok());
+            if let Some(img) = baked {
+                let app_handle = app.clone();
+                let shared = Arc::clone(state);
+                let _ = thread::Builder::new()
+                    .name("pinex-pin-save-as".to_string())
+                    .spawn(move || {
+                        if let Err(err) = shared.save_image_as(&img, "pin") {
+                            tracing::warn!(pin_id, error = %err, "failed to save pin via Save As");
+                        }
+                        tray::refresh_tray_status(&app_handle);
+                    });
             }
         }
         PinContextAction::Ocr => {

@@ -205,6 +205,7 @@
   "outputPalex.formatDesc": "保存截图到磁盘时使用的默认编码格式。",
   "outputPalex.jpegQualityLabel": "JPEG 质量",
   "outputPalex.jpegQualityDesc": "导出 JPEG 时平衡画质清晰度与文件体积。",
+  "outputPalex.saveAsNote": "快捷保存（S）始终沿用上方默认目录与格式；如需临时换目录或导出 PNG/JPEG/WebP，请使用工具栏或贴图右键菜单的「另存为（Shift+S）」，不会改动默认配置。",
   "outputPalex.palexGroup": "Palex 剪贴板协同",
   "outputPalex.palexLabel": "Palex 兼容剪贴板写入",
   "outputPalex.palexDesc": "写入标准 PNG 与位图格式，不附加隐藏/临时标记，确保 Palex 等剪贴板历史工具可靠收录每一次截图。",

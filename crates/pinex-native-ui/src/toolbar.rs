@@ -65,10 +65,12 @@ pub struct HudLabels {
     pub action_record: String,
     pub action_pin: String,
     pub action_save: String,
+    pub action_save_as: String,
     pub action_copy: String,
     pub action_cancel: String,
     pub pin_copy: String,
     pub pin_save: String,
+    pub pin_save_as: String,
     pub pin_annotate: String,
     pub pin_ocr: String,
     pub pin_opacity: String,
@@ -211,6 +213,7 @@ pub enum ToolbarAction {
     Record,
     Pin,
     Save,
+    SaveAs,
     Copy,
     Cancel,
 }
@@ -332,6 +335,7 @@ impl ToolbarLayout {
             (ToolbarAction::Record, &labels.action_record, "", false, true, false),
             (ToolbarAction::Pin, &labels.action_pin, "P", false, true, false),
             (ToolbarAction::Save, &labels.action_save, "S", false, true, false),
+            (ToolbarAction::SaveAs, &labels.action_save_as, "Shift+S", false, true, false),
             (ToolbarAction::Cancel, &labels.action_cancel, "Esc", false, true, false),
             (ToolbarAction::Copy, &labels.action_copy, "Enter", false, true, true),
         ];

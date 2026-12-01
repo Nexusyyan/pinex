@@ -5,6 +5,7 @@ pub mod autostart;
 pub mod cli;
 pub mod commands;
 pub mod native_bridge;
+pub mod save_dialog;
 pub mod settings_worker;
 pub mod state;
 pub mod tray;
@@ -127,6 +128,8 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             commands::close_all_pins,
             commands::release_idle_pin_caches,
             commands::get_history_items,
+            commands::save_pin_as,
+            commands::save_clipboard_as,
             commands::clear_history,
             commands::get_platform_info,
             commands::check_permissions,

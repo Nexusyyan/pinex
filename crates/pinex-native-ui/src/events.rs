@@ -15,6 +15,7 @@ pub enum CaptureCommitAction {
     Copy,
     Pin,
     Save,
+    SaveAs,
     Ocr,
     ScrollCapture,
     Record,
@@ -26,6 +27,7 @@ pub enum CaptureCommitAction {
 pub enum PinContextAction {
     Copy,
     Save,
+    SaveAs,
     ToggleAnnotate,
     Ocr,
     SetOpacity(f32),

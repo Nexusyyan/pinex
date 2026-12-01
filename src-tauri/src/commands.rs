@@ -33,6 +33,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::autostart;
 use crate::native_bridge;
+use crate::save_dialog::{NativeSaveAsDialog, SaveAsResult};
 use crate::state::{HostAppConfig, HostState, HotkeyAction, PlatformInfoDto, TrayStatusDto};
 use crate::tray;
 use crate::updater::{self, UpdateStatusDto};
@@ -560,6 +561,19 @@ pub fn reveal_app_in_finder_action() -> Result<(), String> {
         let _ = target;
         Ok(())
     }
+}
+
+/// Opens the native Save-As dialog to export an active pin once without changing defaults.
+pub fn save_pin_as_action(state: &HostState, pin_id: u64) -> Result<Option<SaveAsResult>, String> {
+    state.save_pin_as_with_dialog(pin_id, &NativeSaveAsDialog)
+}
+
+/// Opens the native Save-As dialog to export the current clipboard image once without changing defaults.
+pub fn save_clipboard_as_action(state: &HostState) -> Result<Option<SaveAsResult>, String> {
+    let Some(image) = state.read_clipboard_image()? else {
+        return Err("no image currently in clipboard".to_string());
+    };
+    state.save_image_as(&image, "clipboard")
 }
 
 /// Cleanly relaunches Pinex (required on macOS after toggling Screen Recording TCC).
@@ -1593,6 +1607,33 @@ pub async fn release_idle_pin_caches(
 #[tauri::command]
 pub fn get_history_items(state: State<'_, Arc<HostState>>) -> Result<Vec<HistoryItem>, String> {
     state.get_history_items()
+}
+
+#[tauri::command]
+pub async fn save_pin_as(
+    app: AppHandle,
+    state: State<'_, Arc<HostState>>,
+    pin_id: u64,
+) -> Result<Option<SaveAsResult>, String> {
+    let shared = Arc::clone(state.inner());
+    let outcome = tauri::async_runtime::spawn_blocking(move || save_pin_as_action(&shared, pin_id))
+        .await
+        .map_err(|err| format!("pin save-as task failed: {err}"))?;
+    tray::refresh_tray_status(&app);
+    outcome
+}
+
+#[tauri::command]
+pub async fn save_clipboard_as(
+    app: AppHandle,
+    state: State<'_, Arc<HostState>>,
+) -> Result<Option<SaveAsResult>, String> {
+    let shared = Arc::clone(state.inner());
+    let outcome = tauri::async_runtime::spawn_blocking(move || save_clipboard_as_action(&shared))
+        .await
+        .map_err(|err| format!("clipboard save-as task failed: {err}"))?;
+    tray::refresh_tray_status(&app);
+    outcome
 }
 
 #[tauri::command]

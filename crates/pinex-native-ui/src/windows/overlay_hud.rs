@@ -2253,6 +2253,24 @@ fn draw_toolbar_icon(
             pb.line_to(cx + 5.8 * s, cy + 3.0 * s);
             stroke_path(pixmap, pb.finish(), 1.5 * s, color);
         }
+        ToolbarAction::SaveAs => {
+            let mut pb = PathBuilder::new();
+            // Folder outline
+            pb.move_to(cx - 6.0 * s, cy - 4.5 * s);
+            pb.line_to(cx - 1.5 * s, cy - 4.5 * s);
+            pb.line_to(cx, cy - 2.8 * s);
+            pb.line_to(cx + 6.0 * s, cy - 2.8 * s);
+            pb.line_to(cx + 6.0 * s, cy + 5.2 * s);
+            pb.line_to(cx - 6.0 * s, cy + 5.2 * s);
+            pb.close();
+            // Small export arrow inside folder
+            pb.move_to(cx, cy - 0.8 * s);
+            pb.line_to(cx, cy + 3.2 * s);
+            pb.move_to(cx - 2.4 * s, cy + 1.0 * s);
+            pb.line_to(cx, cy + 3.4 * s);
+            pb.line_to(cx + 2.4 * s, cy + 1.0 * s);
+            stroke_path(pixmap, pb.finish(), 1.45 * s, color);
+        }
         ToolbarAction::Cancel => {
             let mut pb = PathBuilder::new();
             pb.move_to(cx - 4.8 * s, cy - 4.8 * s);

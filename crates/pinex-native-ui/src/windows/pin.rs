@@ -58,6 +58,7 @@ static PIN_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
 const CMD_COPY: u32 = 1001;
 const CMD_SAVE: u32 = 1002;
+const CMD_SAVE_AS: u32 = 1015;
 const CMD_ANNOTATE: u32 = 1003;
 const CMD_OCR: u32 = 1004;
 const CMD_OPACITY_100: u32 = 1005;
@@ -674,10 +675,14 @@ unsafe extern "system" fn pin_wnd_proc(
             let vk = wparam.0 as u16;
             let ctrl_down =
                 unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
+            let shift_down =
+                unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
             let action = if vk == VK_ESCAPE.0 {
                 Some(PinContextAction::Close)
             } else if ctrl_down && vk == b'C' as u16 {
                 Some(PinContextAction::Copy)
+            } else if ctrl_down && shift_down && vk == b'S' as u16 {
+                Some(PinContextAction::SaveAs)
             } else if ctrl_down && vk == b'S' as u16 {
                 Some(PinContextAction::Save)
             } else {
@@ -732,6 +737,7 @@ fn show_pin_context_menu(hwnd: HWND, state: &mut PinWindowState) {
     let items: &[(u32, Option<&str>)] = &[
         (CMD_COPY, Some(&labels.pin_copy)),
         (CMD_SAVE, Some(&labels.pin_save)),
+        (CMD_SAVE_AS, Some(&labels.pin_save_as)),
         (CMD_ANNOTATE, Some(&labels.pin_annotate)),
         (CMD_OCR, Some(&labels.pin_ocr)),
         (0, None),
@@ -788,6 +794,7 @@ fn show_pin_context_menu(hwnd: HWND, state: &mut PinWindowState) {
     let action = match selected.0 as u32 {
         CMD_COPY => Some(PinContextAction::Copy),
         CMD_SAVE => Some(PinContextAction::Save),
+        CMD_SAVE_AS => Some(PinContextAction::SaveAs),
         CMD_ANNOTATE => Some(PinContextAction::ToggleAnnotate),
         CMD_OCR => Some(PinContextAction::Ocr),
         CMD_OPACITY_100 => Some(PinContextAction::SetOpacity(1.0)),

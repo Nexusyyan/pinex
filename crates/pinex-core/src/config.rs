@@ -89,6 +89,73 @@ impl ImageFormat {
             Self::Webp => "webp",
         }
     }
+
+    /// Parses a file extension (with or without leading dot, case-insensitive) into an [`ImageFormat`].
+    #[must_use]
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        match clean.as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "webp" => Some(Self::Webp),
+            _ => None,
+        }
+    }
+
+    /// Detects an [`ImageFormat`] from `path`'s extension, if it is a supported image format.
+    #[must_use]
+    pub fn from_path(path: &Path) -> Option<Self> {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .and_then(Self::from_extension)
+    }
+
+    /// Ensures `path` carries a file extension consistent with `format`.
+    ///
+    /// - If `path` already ends in an extension matching `format` (e.g. `.jpeg` or `.jpg` for JPEG),
+    ///   it is kept unchanged.
+    /// - If `path` ends in a different known image extension (e.g. `.png` when JPEG was selected),
+    ///   that extension is replaced with `format.extension()`.
+    /// - If `path` has no extension or a non-image dot segment (e.g. `release-v1.2`), `.{ext}` is
+    ///   appended so user dots in the stem are never truncated.
+    #[must_use]
+    pub fn ensure_matching_extension(path: PathBuf, format: Self) -> PathBuf {
+        match Self::from_path(&path) {
+            Some(existing) if existing == format => path,
+            Some(_) => {
+                let mut updated = path;
+                updated.set_extension(format.extension());
+                updated
+            }
+            None => {
+                let mut os = path.into_os_string();
+                os.push(".");
+                os.push(format.extension());
+                PathBuf::from(os)
+            }
+        }
+    }
+
+    /// Reconciles a Save-As dialog selection into a final `(path, format)` pair whose file
+    /// extension always matches the selected encoder.
+    #[must_use]
+    pub fn resolve_save_as_target(
+        selected_path: PathBuf,
+        filter_format: Option<Self>,
+        initial_format: Self,
+    ) -> (PathBuf, Self) {
+        let ext_fmt = Self::from_path(&selected_path);
+        let chosen = match (filter_format, ext_fmt) {
+            // Explicit filter dropdown change takes priority over a stale suggested extension.
+            (Some(filter), _) if filter != initial_format => filter,
+            // Otherwise honor an explicit image extension typed by the user.
+            (_, Some(ext)) => ext,
+            (Some(filter), None) => filter,
+            (None, None) => initial_format,
+        };
+        let final_path = Self::ensure_matching_extension(selected_path, chosen);
+        (final_path, chosen)
+    }
 }
 
 /// Screen recording container format.
@@ -728,5 +795,44 @@ mod tests {
         // 2026-01-15 08:05:09 UTC = 1768464309
         let name = format_filename("pinex_{yyyy}{MM}{dd}_{HH}{mm}{ss}", 1_768_464_309, "png");
         assert_eq!(name, "pinex_20260115_080509.png");
+    }
+
+    #[test]
+    fn resolve_save_as_target_keeps_extension_consistent_with_encoder() {
+        // Switching filter dropdown from PNG to JPEG replaces stale .png extension.
+        let (path, fmt) = ImageFormat::resolve_save_as_target(
+            PathBuf::from("capture.png"),
+            Some(ImageFormat::Jpeg),
+            ImageFormat::Png,
+        );
+        assert_eq!(fmt, ImageFormat::Jpeg);
+        assert_eq!(path, PathBuf::from("capture.jpg"));
+
+        // Typing .jpeg directly with unchanged PNG filter selects JPEG and preserves .jpeg.
+        let (path, fmt) = ImageFormat::resolve_save_as_target(
+            PathBuf::from("email.jpeg"),
+            Some(ImageFormat::Png),
+            ImageFormat::Png,
+        );
+        assert_eq!(fmt, ImageFormat::Jpeg);
+        assert_eq!(path, PathBuf::from("email.jpeg"));
+
+        // Non-image dot in filename stem is preserved when appending the chosen extension.
+        let (path, fmt) = ImageFormat::resolve_save_as_target(
+            PathBuf::from("release-v1.2"),
+            Some(ImageFormat::Webp),
+            ImageFormat::Png,
+        );
+        assert_eq!(fmt, ImageFormat::Webp);
+        assert_eq!(path, PathBuf::from("release-v1.2.webp"));
+
+        // Missing extension falls back to filter/initial format.
+        let (path, fmt) = ImageFormat::resolve_save_as_target(
+            PathBuf::from("plain_name"),
+            None,
+            ImageFormat::Png,
+        );
+        assert_eq!(fmt, ImageFormat::Png);
+        assert_eq!(path, PathBuf::from("plain_name.png"));
     }
 }

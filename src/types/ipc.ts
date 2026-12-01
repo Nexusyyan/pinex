@@ -142,6 +142,12 @@ export interface HistoryItem {
   label?: string | null;
 }
 
+export interface SaveAsResult {
+  path: string;
+  format: OutputFormat;
+  bytes_written: number;
+}
+
 export interface PlatformInfo {
   os: PlatformOs;
   arch: string;

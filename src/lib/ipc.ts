@@ -11,6 +11,7 @@ import type {
   PinSummary,
   PlatformInfo,
   PlatformOs,
+  SaveAsResult,
   SettingsTabId,
   TrayStatusDto,
   UpdateStatusDto,
@@ -218,6 +219,7 @@ interface MockState {
   updateStatus: UpdateStatusDto;
   updateDirty: boolean;
   occupiedHotkeys: Set<string>;
+  nextMockSaveAsResult: SaveAsResult | null | undefined;
 }
 
 function resolveInitialMockUpdate(): UpdateStatusDto {
@@ -335,6 +337,7 @@ function createInitialMockState(): MockState {
     updateStatus: resolveInitialMockUpdate(),
     updateDirty: false,
     occupiedHotkeys: new Set<string>(),
+    nextMockSaveAsResult: undefined,
   };
 }
 
@@ -354,6 +357,10 @@ export function setMockOccupiedHotkeys(
       .map((accel) => canonicalAcceleratorForPlatform(accel, os))
       .filter(Boolean),
   );
+}
+
+export function setMockNextSaveAsResult(result: SaveAsResult | null | undefined): void {
+  mockState.nextMockSaveAsResult = result;
 }
 
 function buildMockMemorySnapshot(): MemorySnapshot {
@@ -505,6 +512,44 @@ export async function getHistoryItems(): Promise<HistoryItem[]> {
     mockState.history = buildMockHistoryItems(os);
   }
   return structuredClone(mockState.history);
+}
+
+export async function savePinAs(pinId: number): Promise<SaveAsResult | null> {
+  if (isTauriRuntime()) {
+    return await invoke<SaveAsResult | null>("save_pin_as", { pinId });
+  }
+  if (mockState.nextMockSaveAsResult !== undefined) {
+    const res = mockState.nextMockSaveAsResult;
+    mockState.nextMockSaveAsResult = undefined;
+    return res;
+  }
+  const isMac = resolveMockPlatform() === "macos";
+  return {
+    path: isMac
+      ? `~/Desktop/pin_${pinId}.jpg`
+      : `C:\\Users\\demo\\Desktop\\pin_${pinId}.jpg`,
+    format: "jpeg",
+    bytes_written: 256_000,
+  };
+}
+
+export async function saveClipboardAs(): Promise<SaveAsResult | null> {
+  if (isTauriRuntime()) {
+    return await invoke<SaveAsResult | null>("save_clipboard_as");
+  }
+  if (mockState.nextMockSaveAsResult !== undefined) {
+    const res = mockState.nextMockSaveAsResult;
+    mockState.nextMockSaveAsResult = undefined;
+    return res;
+  }
+  const isMac = resolveMockPlatform() === "macos";
+  return {
+    path: isMac
+      ? "~/Desktop/clipboard_export.jpg"
+      : "C:\\Users\\demo\\Desktop\\clipboard_export.jpg",
+    format: "jpeg",
+    bytes_written: 198_400,
+  };
 }
 
 export async function clearHistory(): Promise<void> {

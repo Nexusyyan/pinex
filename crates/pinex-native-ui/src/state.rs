@@ -953,6 +953,7 @@ impl CaptureController {
                     match ch {
                         'c' => self.commit_action(CaptureCommitAction::Copy),
                         't' => self.commit_action(CaptureCommitAction::Pin),
+                        's' if modifiers.shift => self.commit_action(CaptureCommitAction::SaveAs),
                         's' => self.commit_action(CaptureCommitAction::Save),
                         'z' if modifiers.shift => {
                             if self.doc.redo() {
@@ -984,6 +985,7 @@ impl CaptureController {
                             point: self.cursor_pos,
                         },
                         'p' => self.commit_action(CaptureCommitAction::Pin),
+                        's' if modifiers.shift => self.commit_action(CaptureCommitAction::SaveAs),
                         's' => self.commit_action(CaptureCommitAction::Save),
                         'o' => self.commit_action(CaptureCommitAction::Ocr),
                         '1' => self.select_tool(AnnotationTool::Rect),
@@ -1069,6 +1071,7 @@ impl CaptureController {
             }
             ToolbarAction::Pin => self.commit_action(CaptureCommitAction::Pin),
             ToolbarAction::Save => self.commit_action(CaptureCommitAction::Save),
+            ToolbarAction::SaveAs => self.commit_action(CaptureCommitAction::SaveAs),
             ToolbarAction::Copy => self.commit_action(CaptureCommitAction::Copy),
             ToolbarAction::Cancel => {
                 self.phase = CapturePhase::Cancelled;
@@ -1468,6 +1471,40 @@ mod tests {
         assert_eq!(
             ctrl.on_key_down(KeyCode::Char('s'), Modifiers::default()),
             ControllerOutcome::Committed(CaptureCommitAction::Save)
+        );
+
+        let mut ctrl = CaptureController::new(screen);
+        ctrl.begin_with_region(RectI32::new(0, 0, 200, 200), UiLocale::En);
+        assert_eq!(
+            ctrl.on_key_down(
+                KeyCode::Char('s'),
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            ),
+            ControllerOutcome::Committed(CaptureCommitAction::SaveAs)
+        );
+
+        let mut ctrl = CaptureController::new(screen);
+        ctrl.begin_with_region(RectI32::new(0, 0, 200, 200), UiLocale::En);
+        assert_eq!(
+            ctrl.on_key_down(
+                KeyCode::Char('s'),
+                Modifiers {
+                    cmd_or_ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                }
+            ),
+            ControllerOutcome::Committed(CaptureCommitAction::SaveAs)
+        );
+
+        let mut ctrl = CaptureController::new(screen);
+        ctrl.begin_with_region(RectI32::new(0, 0, 200, 200), UiLocale::En);
+        assert_eq!(
+            ctrl.apply_toolbar_action(ToolbarAction::SaveAs),
+            ControllerOutcome::Committed(CaptureCommitAction::SaveAs)
         );
 
         let mut ctrl = CaptureController::new(screen);

@@ -35,6 +35,7 @@ use crate::toolbar::{UiLocale, hud_labels};
 
 const TAG_COPY: NSInteger = 1;
 const TAG_SAVE: NSInteger = 2;
+const TAG_SAVE_AS: NSInteger = 15;
 const TAG_ANNOTATE: NSInteger = 3;
 const TAG_OCR: NSInteger = 4;
 const TAG_OPACITY_100: NSInteger = 5;
@@ -206,6 +207,7 @@ define_class!(
                 let action = match tag {
                     TAG_COPY => Some(PinContextAction::Copy),
                     TAG_SAVE => Some(PinContextAction::Save),
+                    TAG_SAVE_AS => Some(PinContextAction::SaveAs),
                     TAG_ANNOTATE => Some(PinContextAction::ToggleAnnotate),
                     TAG_OCR => Some(PinContextAction::Ocr),
                     TAG_OPACITY_100 => Some(PinContextAction::SetOpacity(1.0)),
@@ -276,6 +278,7 @@ impl PinexPinContentView {
 
         add_item(&labels.pin_copy, TAG_COPY);
         add_item(&labels.pin_save, TAG_SAVE);
+        add_item(&labels.pin_save_as, TAG_SAVE_AS);
         add_item(&labels.pin_annotate, TAG_ANNOTATE);
         add_item(&labels.pin_ocr, TAG_OCR);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
