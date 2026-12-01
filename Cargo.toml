@@ -29,9 +29,10 @@ tracing = "0.1"
 
 [profile.release]
 opt-level = "s"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 4
 strip = true
+panic = "abort"
 
 # Keep pixel-processing and software-rasterizer crates at opt-level 3 for AVX2/SIMD throughput.
 [profile.release.package.tiny-skia]

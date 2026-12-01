@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -34,8 +38,9 @@ jobs:
         run: |
           PKG_VER=$(node -p "require('./package.json').version")
           TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          if [ "$PKG_VER" != "$TAURI_VER" ]; then
-            echo "Version mismatch: package.json=$PKG_VER vs tauri.conf.json=$TAURI_VER" >&2
+          CARGO_VER=$(node -e 'const fs=require("node:fs");const m=fs.readFileSync("./Cargo.toml","utf8").match(/^version\s*=\s*"([^"]+)"/m);if(!m)process.exit(1);console.log(m[1]);')
+          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ]; then
+            echo "Version mismatch: package.json=$PKG_VER vs tauri.conf.json=$TAURI_VER vs Cargo.toml=$CARGO_VER" >&2
             exit 1
           fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -67,22 +72,90 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "pinex-macos-arm64"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Verify pure 7-bit ASCII source files
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const exts = new Set([
+            '.rs',
+            '.toml',
+            '.ts',
+            '.tsx',
+            '.js',
+            '.jsx',
+            '.mjs',
+            '.cjs',
+            '.css',
+            '.ps1',
+            '.yml',
+            '.yaml',
+          ]);
+          const skipDirs = new Set([
+            'target',
+            'node_modules',
+            'dist',
+            'dist-release',
+            'release-artifacts',
+            'release-stage',
+            '.git',
+          ]);
+          const offending = [];
+
+          function isAuditedFile(relPath, ext) {
+            if (exts.has(ext)) return true;
+            if (ext === '.json' && relPath.startsWith('src-tauri/')) return true;
+            return false;
+          }
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const fullPath = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                if (!skipDirs.has(entry.name)) {
+                  walk(fullPath);
+                }
+                continue;
+              }
+              if (!entry.isFile()) continue;
+              const relPath = path.relative('.', fullPath).split(path.sep).join('/');
+              const ext = path.extname(entry.name).toLowerCase();
+              if (!isAuditedFile(relPath, ext)) continue;
+              const buf = fs.readFileSync(fullPath);
+              for (let i = 0; i < buf.length; i += 1) {
+                if (buf[i] > 127) {
+                  offending.push(relPath);
+                  break;
+                }
+              }
+            }
+          }
+
+          walk('.');
+          if (offending.length > 0) {
+            console.error('Non-ASCII bytes found in:\n' + offending.join('\n'));
+            process.exit(1);
+          }
+          console.log('OK: all audited source files are pure 7-bit ASCII');
+          EOF
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
 
-      - name: Verify frontend and Rust gates
+      - name: Run fast pre-release checks
+        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
+        # pnpm tauri build runs beforeBuildCommand (pnpm build) automatically.
         run: |
           pnpm typecheck
           pnpm test
-          pnpm build
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
 
       - name: Import macOS code signing certificate (optional)
         id: codesign
@@ -239,8 +312,9 @@ jobs:
         run: |
           PKG_VER=$(node -p "require('./package.json').version")
           TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          if [ "$PKG_VER" != "$TAURI_VER" ]; then
-            echo "Version mismatch: package.json=$PKG_VER vs tauri.conf.json=$TAURI_VER" >&2
+          CARGO_VER=$(node -e 'const fs=require("node:fs");const m=fs.readFileSync("./Cargo.toml","utf8").match(/^version\s*=\s*"([^"]+)"/m);if(!m)process.exit(1);console.log(m[1]);')
+          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ]; then
+            echo "Version mismatch: package.json=$PKG_VER vs tauri.conf.json=$TAURI_VER vs Cargo.toml=$CARGO_VER" >&2
             exit 1
           fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -272,22 +346,90 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "pinex-win-release"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Verify pure 7-bit ASCII source files
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const exts = new Set([
+            '.rs',
+            '.toml',
+            '.ts',
+            '.tsx',
+            '.js',
+            '.jsx',
+            '.mjs',
+            '.cjs',
+            '.css',
+            '.ps1',
+            '.yml',
+            '.yaml',
+          ]);
+          const skipDirs = new Set([
+            'target',
+            'node_modules',
+            'dist',
+            'dist-release',
+            'release-artifacts',
+            'release-stage',
+            '.git',
+          ]);
+          const offending = [];
+
+          function isAuditedFile(relPath, ext) {
+            if (exts.has(ext)) return true;
+            if (ext === '.json' && relPath.startsWith('src-tauri/')) return true;
+            return false;
+          }
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const fullPath = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                if (!skipDirs.has(entry.name)) {
+                  walk(fullPath);
+                }
+                continue;
+              }
+              if (!entry.isFile()) continue;
+              const relPath = path.relative('.', fullPath).split(path.sep).join('/');
+              const ext = path.extname(entry.name).toLowerCase();
+              if (!isAuditedFile(relPath, ext)) continue;
+              const buf = fs.readFileSync(fullPath);
+              for (let i = 0; i < buf.length; i += 1) {
+                if (buf[i] > 127) {
+                  offending.push(relPath);
+                  break;
+                }
+              }
+            }
+          }
+
+          walk('.');
+          if (offending.length > 0) {
+            console.error('Non-ASCII bytes found in:\n' + offending.join('\n'));
+            process.exit(1);
+          }
+          console.log('OK: all audited source files are pure 7-bit ASCII');
+          EOF
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
 
-      - name: Verify frontend and Rust gates
+      - name: Run fast pre-release checks
+        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
+        # pnpm tauri build runs beforeBuildCommand (pnpm build) automatically.
         run: |
           pnpm typecheck
           pnpm test
-          pnpm build
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
 
       - name: Build Windows NSIS installer and signed updater artifact
         env:
