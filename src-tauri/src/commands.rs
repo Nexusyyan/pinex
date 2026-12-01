@@ -1,7 +1,7 @@
 //! Tauri v2 IPC commands, ephemeral Settings window lifecycle, and global shortcut registration.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -15,7 +15,7 @@ use std::time::Duration;
 use pinex_capture::{PermissionKind, PermissionStatus};
 use pinex_core::config::{HotkeyConfig, PinDoubleClickAction};
 use pinex_core::geometry::RectI32;
-use pinex_core::history::HistoryItem;
+use pinex_core::history::{HistoryEntry, HistoryPreview};
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_core::memory::MemorySnapshot;
 use pinex_native_ui::PinSummary;
@@ -34,7 +34,9 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use crate::autostart;
 use crate::native_bridge;
 use crate::save_dialog::{NativeSaveAsDialog, SaveAsResult};
-use crate::state::{HostAppConfig, HostState, HotkeyAction, PlatformInfoDto, TrayStatusDto};
+use crate::state::{
+    HistoryActionResult, HostAppConfig, HostState, HotkeyAction, PlatformInfoDto, TrayStatusDto,
+};
 use crate::tray;
 use crate::updater::{self, UpdateStatusDto};
 
@@ -531,17 +533,18 @@ pub fn resolve_app_bundle_or_exe() -> Option<PathBuf> {
     Some(exe)
 }
 
-/// Reveals `Pinex.app` in Finder (macOS) or `pinex.exe` in Explorer (Windows).
-pub fn reveal_app_in_finder_action() -> Result<(), String> {
-    let target = resolve_app_bundle_or_exe()
-        .ok_or_else(|| "failed to resolve application bundle path".to_string())?;
+/// Reveals an existing file or bundle in Finder (macOS) or Explorer (Windows).
+pub fn reveal_path_in_file_manager(target: &Path) -> Result<(), String> {
+    if !target.exists() {
+        return Err(format!("file no longer exists on disk: '{}'", target.display()));
+    }
     #[cfg(target_os = "macos")]
     {
         let status = std::process::Command::new("/usr/bin/open")
             .arg("-R")
-            .arg(&target)
+            .arg(target)
             .status()
-            .map_err(|err| format!("failed to reveal app in Finder: {err}"))?;
+            .map_err(|err| format!("failed to reveal file in Finder: {err}"))?;
         if !status.success() {
             return Err(format!("open -R exited with {status}"));
         }
@@ -549,11 +552,12 @@ pub fn reveal_app_in_finder_action() -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let arg = format!("/select,{}", target.display());
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(target.as_os_str());
         std::process::Command::new("explorer.exe")
             .arg(arg)
             .spawn()
-            .map_err(|err| format!("failed to reveal app in Explorer: {err}"))?;
+            .map_err(|err| format!("failed to reveal file in Explorer: {err}"))?;
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -561,6 +565,39 @@ pub fn reveal_app_in_finder_action() -> Result<(), String> {
         let _ = target;
         Ok(())
     }
+}
+
+/// Reveals `Pinex.app` in Finder (macOS) or `pinex.exe` in Explorer (Windows).
+pub fn reveal_app_in_finder_action() -> Result<(), String> {
+    let target = resolve_app_bundle_or_exe()
+        .ok_or_else(|| "failed to resolve application bundle path".to_string())?;
+    reveal_path_in_file_manager(&target)
+}
+
+/// Reveals a saved capture history entry's original image file in Finder or File Explorer.
+pub fn reveal_history_item_action(state: &HostState, id: &str) -> Result<(), String> {
+    let path = state.resolve_history_original_path(id)?;
+    reveal_path_in_file_manager(&path)
+}
+
+/// Loads the full-resolution original image for a history entry and opens it as a floating pin.
+pub fn pin_history_original_action(
+    app: &AppHandle,
+    state: &HostState,
+    id: &str,
+) -> Result<HistoryActionResult, String> {
+    let (entry, rgba) = state.load_history_original(id)?;
+    let width = rgba.width();
+    let height = rgba.height();
+    let bounds = compute_clipboard_pin_bounds(state, width, height);
+    let pin_id = create_pin_from_image(app, state, bounds, rgba)?;
+    Ok(HistoryActionResult {
+        id: entry.item.id,
+        width,
+        height,
+        pin_id: Some(pin_id),
+        path: entry.item.saved_path,
+    })
 }
 
 /// Opens the native Save-As dialog to export an active pin once without changing defaults.
@@ -574,6 +611,14 @@ pub fn save_clipboard_as_action(state: &HostState) -> Result<Option<SaveAsResult
         return Err("no image currently in clipboard".to_string());
     };
     state.save_image_as(&image, "clipboard")
+}
+
+/// Opens the native Save-As dialog to export a saved history original once without changing defaults.
+pub fn save_history_item_as_action(
+    state: &HostState,
+    id: &str,
+) -> Result<Option<SaveAsResult>, String> {
+    state.save_history_item_as_with_dialog(id, &NativeSaveAsDialog)
 }
 
 /// Cleanly relaunches Pinex (required on macOS after toggling Screen Recording TCC).
@@ -1605,8 +1650,60 @@ pub async fn release_idle_pin_caches(
 }
 
 #[tauri::command]
-pub fn get_history_items(state: State<'_, Arc<HostState>>) -> Result<Vec<HistoryItem>, String> {
+pub fn get_history_items(state: State<'_, Arc<HostState>>) -> Result<Vec<HistoryEntry>, String> {
     state.get_history_items()
+}
+
+#[tauri::command]
+pub fn get_history_preview(
+    state: State<'_, Arc<HostState>>,
+    id: String,
+) -> Result<HistoryPreview, String> {
+    state.get_history_preview(&id)
+}
+
+#[tauri::command]
+pub async fn reveal_history_item(
+    state: State<'_, Arc<HostState>>,
+    id: String,
+) -> Result<(), String> {
+    reveal_history_item_action(state.inner(), &id)
+}
+
+#[tauri::command]
+pub async fn copy_history_original(
+    state: State<'_, Arc<HostState>>,
+    id: String,
+) -> Result<HistoryActionResult, String> {
+    let shared = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || shared.copy_history_original(&id))
+        .await
+        .map_err(|err| format!("history copy task failed: {err}"))?
+}
+
+#[tauri::command]
+pub async fn pin_history_original(
+    app: AppHandle,
+    state: State<'_, Arc<HostState>>,
+    id: String,
+) -> Result<HistoryActionResult, String> {
+    pin_history_original_action(&app, state.inner(), &id)
+}
+
+#[tauri::command]
+pub async fn save_history_item_as(
+    app: AppHandle,
+    state: State<'_, Arc<HostState>>,
+    id: String,
+) -> Result<Option<SaveAsResult>, String> {
+    let shared = Arc::clone(state.inner());
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        save_history_item_as_action(&shared, &id)
+    })
+    .await
+    .map_err(|err| format!("history save-as task failed: {err}"))?;
+    tray::refresh_tray_status(&app);
+    outcome
 }
 
 #[tauri::command]

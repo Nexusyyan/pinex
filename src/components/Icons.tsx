@@ -302,6 +302,15 @@ export function DownloadUpdateIcon(props: IconProps) {
   );
 }
 
+export function EyeIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M2.5 10s2.85-4.75 7.5-4.75S17.5 10 17.5 10s-2.85 4.75-7.5 4.75S2.5 10 2.5 10z" />
+      <circle cx="10" cy="10" r="2.25" />
+    </BaseIcon>
+  );
+}
+
 export function SaveAsIcon(props: IconProps) {
   return (
     <BaseIcon {...props}>

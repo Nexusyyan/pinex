@@ -28,7 +28,9 @@ use crate::autostart::is_autostart_isolated;
 use crate::commands::{self, SETTINGS_WINDOW_LABEL};
 use crate::native_bridge;
 use crate::save_dialog::SaveAsResult;
-use crate::state::{HostAppConfig, HostState, PlatformInfoDto, TrayStatusDto};
+use crate::state::{
+    HistoryActionResult, HostAppConfig, HostState, PlatformInfoDto, TrayStatusDto,
+};
 use crate::tray::{self, TRAY_POPUP_HEIGHT, TRAY_POPUP_LABEL, TRAY_POPUP_WIDTH};
 use crate::updater::{self, UpdateStatusDto};
 
@@ -692,7 +694,10 @@ impl Drop for TraySupervisor {
 }
 
 fn is_interactive_dialog_rpc(method: &str) -> bool {
-    matches!(method, "save_pin_as" | "save_clipboard_as")
+    matches!(
+        method,
+        "save_history_item_as" | "save_pin_as" | "save_clipboard_as"
+    )
 }
 
 fn dispatch_parent_rpc(
@@ -767,6 +772,44 @@ fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
         "get_history_items" => state
             .get_history_items()
             .and_then(|items| serde_json::to_value(items).map_err(|e| e.to_string())),
+        "get_history_preview" => req
+            .params
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing history item id".to_string())
+            .and_then(|id| state.get_history_preview(id))
+            .and_then(|preview| serde_json::to_value(preview).map_err(|e| e.to_string())),
+        "reveal_history_item" => req
+            .params
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing history item id".to_string())
+            .and_then(|id| commands::reveal_history_item_action(&state, id))
+            .map(|()| Value::Null),
+        "copy_history_original" => req
+            .params
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing history item id".to_string())
+            .and_then(|id| state.copy_history_original(id))
+            .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string())),
+        "pin_history_original" => req
+            .params
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing history item id".to_string())
+            .and_then(|id| commands::pin_history_original_action(app, &state, id))
+            .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string())),
+        "save_history_item_as" => req
+            .params
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing history item id".to_string())
+            .and_then(|id| {
+                let res = commands::save_history_item_as_action(&state, id)?;
+                tray::refresh_tray_status(app);
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }),
         "save_pin_as" => req
             .params
             .get("pin_id")
@@ -1013,7 +1056,7 @@ async fn worker_release_idle_pin_caches(
 #[tauri::command]
 async fn worker_get_history_items(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<Vec<pinex_core::history::HistoryItem>, String> {
+) -> Result<Vec<pinex_core::history::HistoryEntry>, String> {
     let client = Arc::clone(rpc.inner());
     tauri::async_runtime::spawn_blocking(move || client.call("get_history_items", Value::Null))
         .await
@@ -1320,6 +1363,11 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
             close_all_pins,
             release_idle_pin_caches,
             get_history_items,
+            get_history_preview,
+            reveal_history_item,
+            copy_history_original,
+            pin_history_original,
+            save_history_item_as,
             save_pin_as,
             save_clipboard_as,
             clear_history,
@@ -1530,6 +1578,11 @@ pub fn run_tray_worker(args: TrayWorkerArgs) -> i32 {
             close_all_pins,
             release_idle_pin_caches,
             get_history_items,
+            get_history_preview,
+            reveal_history_item,
+            copy_history_original,
+            pin_history_original,
+            save_history_item_as,
             save_pin_as,
             save_clipboard_as,
             clear_history,
@@ -1604,8 +1657,78 @@ async fn release_idle_pin_caches(
 #[tauri::command]
 async fn get_history_items(
     rpc: State<'_, Arc<ChildRpcClient>>,
-) -> Result<Vec<pinex_core::history::HistoryItem>, String> {
+) -> Result<Vec<pinex_core::history::HistoryEntry>, String> {
     worker_get_history_items(rpc).await
+}
+
+#[tauri::command]
+async fn get_history_preview(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    id: String,
+) -> Result<pinex_core::history::HistoryPreview, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        client.call("get_history_preview", json!({ "id": id }))
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn reveal_history_item(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    id: String,
+) -> Result<(), String> {
+    let client = Arc::clone(rpc.inner());
+    let _: Value = tauri::async_runtime::spawn_blocking(move || {
+        client.call("reveal_history_item", json!({ "id": id }))
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))??;
+    Ok(())
+}
+
+#[tauri::command]
+async fn copy_history_original(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    id: String,
+) -> Result<HistoryActionResult, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        client.call("copy_history_original", json!({ "id": id }))
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn pin_history_original(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    id: String,
+) -> Result<HistoryActionResult, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        client.call("pin_history_original", json!({ "id": id }))
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn save_history_item_as(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+    id: String,
+) -> Result<Option<SaveAsResult>, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        client.call_with_timeout(
+            "save_history_item_as",
+            json!({ "id": id }),
+            Duration::from_secs(600),
+        )
+    })
+    .await
+    .map_err(|e| format!("rpc join error: {e}"))?
 }
 
 #[tauri::command]

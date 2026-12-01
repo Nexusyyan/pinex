@@ -13,6 +13,7 @@ import {
   clearHistory,
   closeAllPins,
   closeSettingsWindow,
+  copyHistoryOriginal,
   getConfig,
   getHistoryItems,
   getMemoryStats,
@@ -23,12 +24,15 @@ import {
   listActivePins,
   openPermissionSettings,
   openReleasesPage,
+  pinHistoryOriginal,
   quitApp,
   relaunchApp,
   releaseIdlePinCaches,
   requestPermission,
   revealAppInFinder,
+  revealHistoryItem,
   saveConfig,
+  saveHistoryItemAs,
   triggerCapture,
   triggerPinClipboard,
 } from "./lib/ipc";
@@ -514,6 +518,106 @@ function SettingsApp({
     });
   }, [showToast, t]);
 
+  const handleRefreshHistory = useCallback(() => {
+    void getHistoryItems()
+      .then((items) => {
+        setHistoryItems(items);
+        showToast(t("outputPalex.historyRefreshed"));
+      })
+      .catch((err) => {
+        const reason = err instanceof Error ? err.message : String(err);
+        showToast(t("outputPalex.historyActionFailedToast", { reason }));
+      });
+  }, [showToast, t]);
+
+  const handleCopyHistoryOriginal = useCallback(
+    async (item: HistoryItem) => {
+      try {
+        const res = await copyHistoryOriginal(item.id);
+        showToast(
+          t("outputPalex.historyCopiedToast", {
+            width: res.width,
+            height: res.height,
+          }),
+        );
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        showToast(t("outputPalex.historyActionFailedToast", { reason }));
+        const latest = await getHistoryItems().catch(() => null);
+        if (latest) {
+          setHistoryItems(latest);
+        }
+      }
+    },
+    [showToast, t],
+  );
+
+  const handlePinHistoryOriginal = useCallback(
+    async (item: HistoryItem) => {
+      try {
+        const res = await pinHistoryOriginal(item.id);
+        await refreshTelemetry();
+        showToast(
+          t("outputPalex.historyPinnedToast", {
+            width: res.width,
+            height: res.height,
+          }),
+        );
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        showToast(t("outputPalex.historyActionFailedToast", { reason }));
+        const latest = await getHistoryItems().catch(() => null);
+        if (latest) {
+          setHistoryItems(latest);
+        }
+      }
+    },
+    [refreshTelemetry, showToast, t],
+  );
+
+  const handleRevealHistoryItem = useCallback(
+    async (item: HistoryItem) => {
+      try {
+        await revealHistoryItem(item.id);
+        showToast(t("outputPalex.historyRevealedToast"));
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        showToast(t("outputPalex.historyActionFailedToast", { reason }));
+        const latest = await getHistoryItems().catch(() => null);
+        if (latest) {
+          setHistoryItems(latest);
+        }
+      }
+    },
+    [showToast, t],
+  );
+
+  const handleSaveHistoryItemAs = useCallback(
+    async (item: HistoryItem) => {
+      try {
+        const res = await saveHistoryItemAs(item.id);
+        if (!res) {
+          showToast(t("outputPalex.historySaveAsCancelledToast"));
+          return;
+        }
+        const latest = await getHistoryItems().catch(() => null);
+        if (latest) {
+          setHistoryItems(latest);
+        }
+        showToast(
+          t("outputPalex.historySavedAsToast", {
+            format: res.format.toUpperCase(),
+            path: res.path,
+          }),
+        );
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        showToast(t("outputPalex.historyActionFailedToast", { reason }));
+      }
+    },
+    [showToast, t],
+  );
+
   const handleReleaseIdleCaches = useCallback(() => {
     void releaseIdlePinCaches().then(async (mem) => {
       setMemory(mem);
@@ -644,7 +748,12 @@ function SettingsApp({
                 historyItems={historyItems}
                 t={t}
                 onUpdateConfig={handleUpdateConfig}
+                onRefreshHistory={handleRefreshHistory}
                 onClearHistory={handleClearHistory}
+                onCopyHistoryOriginal={handleCopyHistoryOriginal}
+                onPinHistoryOriginal={handlePinHistoryOriginal}
+                onRevealHistoryItem={handleRevealHistoryItem}
+                onSaveHistoryItemAs={handleSaveHistoryItemAs}
               />
             ) : null}
 

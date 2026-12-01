@@ -2,7 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppConfig,
+  HistoryActionResult,
   HistoryItem,
+  HistoryOriginalState,
+  HistoryPreviewDto,
   HotkeyActionKey,
   HotkeyConflictError,
   MemorySnapshot,
@@ -66,40 +69,114 @@ function buildMockPlatformInfo(os: PlatformOs): PlatformInfo {
   };
 }
 
+function buildMockSvgDataUrl(
+  bgStart: string,
+  bgEnd: string,
+  accent: string,
+  badge: string,
+  dims: string,
+): string {
+  const svg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="270" viewBox="0 0 480 270">',
+    "<defs>",
+    '<linearGradient id="g" x1="0" y1="0" x2="1" y2="1">',
+    `<stop offset="0%" stop-color="${bgStart}"/>`,
+    `<stop offset="100%" stop-color="${bgEnd}"/>`,
+    "</linearGradient>",
+    "</defs>",
+    '<rect width="480" height="270" rx="8" fill="url(#g)"/>',
+    '<rect x="28" y="24" width="424" height="222" rx="6" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.18)"/>',
+    `<rect x="44" y="42" width="118" height="24" rx="4" fill="${accent}"/>`,
+    `<text x="56" y="58" fill="#ffffff" font-family="system-ui,sans-serif" font-size="12" font-weight="600">${badge}</text>`,
+    `<text x="44" y="128" fill="#f8fafc" font-family="monospace" font-size="22" font-weight="700">${dims}</text>`,
+    '<rect x="44" y="152" width="220" height="10" rx="3" fill="rgba(255,255,255,0.22)"/>',
+    '<rect x="44" y="172" width="160" height="10" rx="3" fill="rgba(255,255,255,0.14)"/>',
+    '<rect x="44" y="192" width="280" height="10" rx="3" fill="rgba(255,255,255,0.14)"/>',
+    "</svg>",
+  ].join("");
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
 function buildMockHistoryItems(os: PlatformOs): HistoryItem[] {
   const isMac = os === "macos";
   return [
     {
       id: "hist-01",
       created_at_ms: Date.now() - 4 * 60 * 1000,
-      width: 1920,
-      height: 1080,
+      width: 3840,
+      height: 2160,
       format: "webp",
-      file_size_bytes: 482_304,
+      file_size_bytes: 34_816,
       thumbnail_path: isMac
         ? "~/Library/Application Support/io.github.nexusyyan.pinex/history/hist-01.webp"
         : "C:\\Users\\demo\\AppData\\Roaming\\pinex\\history\\hist-01.webp",
       saved_path: isMac
-        ? "~/Pictures/pinex/pinex_20261128_194800.png"
-        : "C:\\Users\\demo\\Pictures\\pinex\\pinex_20261128_194800.png",
+        ? "~/Pictures/pinex/pinex_20261201_194800.png"
+        : "C:\\Users\\demo\\Pictures\\pinex\\pinex_20261201_194800.png",
       label: "capture",
+      original_state: "original_available",
+      original_format: "png",
+      original_file_size_bytes: 2_845_120,
+      thumbnail_available: true,
     },
     {
       id: "hist-02",
-      created_at_ms: Date.now() - 28 * 60 * 1000,
-      width: 1120,
-      height: 4680,
+      created_at_ms: Date.now() - 18 * 60 * 1000,
+      width: 1920,
+      height: 1080,
       format: "webp",
-      file_size_bytes: 1_248_910,
+      file_size_bytes: 21_440,
       thumbnail_path: isMac
         ? "~/Library/Application Support/io.github.nexusyyan.pinex/history/hist-02.webp"
         : "C:\\Users\\demo\\AppData\\Roaming\\pinex\\history\\hist-02.webp",
+      saved_path: null,
+      label: "capture",
+      original_state: "thumbnail_only",
+      original_format: null,
+      original_file_size_bytes: null,
+      thumbnail_available: true,
+    },
+    {
+      id: "hist-03",
+      created_at_ms: Date.now() - 42 * 60 * 1000,
+      width: 2560,
+      height: 1440,
+      format: "webp",
+      file_size_bytes: 26_112,
+      thumbnail_path: isMac
+        ? "~/Library/Application Support/io.github.nexusyyan.pinex/history/hist-03.webp"
+        : "C:\\Users\\demo\\AppData\\Roaming\\pinex\\history\\hist-03.webp",
       saved_path: isMac
-        ? "~/Pictures/pinex/pinex_20261128_192412.png"
-        : "C:\\Users\\demo\\Pictures\\pinex\\pinex_20261128_192412.png",
-      label: "scroll",
+        ? "~/Pictures/pinex/pinex_20261201_181500.jpg"
+        : "C:\\Users\\demo\\Pictures\\pinex\\pinex_20261201_181500.jpg",
+      label: "capture",
+      original_state: "original_missing",
+      original_format: "jpeg",
+      original_file_size_bytes: null,
+      thumbnail_available: true,
     },
   ];
+}
+
+function normalizeHistoryItem(raw: Partial<HistoryItem> & Pick<HistoryItem, "id">): HistoryItem {
+  const hasSavedPath = Boolean(raw.saved_path && raw.saved_path.trim().length > 0);
+  const inferredState: HistoryOriginalState =
+    raw.original_state ?? (hasSavedPath ? "original_available" : "thumbnail_only");
+  return {
+    id: raw.id,
+    created_at_ms: raw.created_at_ms ?? Date.now(),
+    width: raw.width ?? 0,
+    height: raw.height ?? 0,
+    format: raw.format ?? "webp",
+    file_size_bytes: raw.file_size_bytes ?? 0,
+    thumbnail_path: raw.thumbnail_path ?? "",
+    saved_path: raw.saved_path ?? null,
+    label: raw.label ?? null,
+    original_state: inferredState,
+    original_format: raw.original_format ?? null,
+    original_file_size_bytes: raw.original_file_size_bytes ?? null,
+    thumbnail_available: raw.thumbnail_available ?? true,
+  };
 }
 
 export function createDefaultConfig(platform: PlatformOs = "macos"): AppConfig {
@@ -219,6 +296,8 @@ interface MockState {
   updateStatus: UpdateStatusDto;
   updateDirty: boolean;
   occupiedHotkeys: Set<string>;
+  lastCopiedHistoryId: string | null;
+  lastRevealedHistoryId: string | null;
   nextMockSaveAsResult: SaveAsResult | null | undefined;
 }
 
@@ -337,6 +416,8 @@ function createInitialMockState(): MockState {
     updateStatus: resolveInitialMockUpdate(),
     updateDirty: false,
     occupiedHotkeys: new Set<string>(),
+    lastCopiedHistoryId: null,
+    lastRevealedHistoryId: null,
     nextMockSaveAsResult: undefined,
   };
 }
@@ -357,6 +438,26 @@ export function setMockOccupiedHotkeys(
       .map((accel) => canonicalAcceleratorForPlatform(accel, os))
       .filter(Boolean),
   );
+}
+
+export function markMockHistoryOriginalMissing(id: string): void {
+  mockState.history = mockState.history.map((item) =>
+    item.id === id
+      ? {
+          ...item,
+          original_state: "original_missing",
+          original_file_size_bytes: null,
+        }
+      : item,
+  );
+}
+
+export function getMockLastCopiedHistoryId(): string | null {
+  return mockState.lastCopiedHistoryId;
+}
+
+export function getMockLastRevealedHistoryId(): string | null {
+  return mockState.lastRevealedHistoryId;
 }
 
 export function setMockNextSaveAsResult(result: SaveAsResult | null | undefined): void {
@@ -502,7 +603,10 @@ export async function releaseIdlePinCaches(): Promise<MemorySnapshot> {
 
 export async function getHistoryItems(): Promise<HistoryItem[]> {
   if (isTauriRuntime()) {
-    return await invoke<HistoryItem[]>("get_history_items");
+    const raw = await invoke<Array<Partial<HistoryItem> & Pick<HistoryItem, "id">>>(
+      "get_history_items",
+    );
+    return raw.map(normalizeHistoryItem);
   }
   if (!mockState.config.history.enabled || mockState.historyCleared) {
     return [];
@@ -512,6 +616,155 @@ export async function getHistoryItems(): Promise<HistoryItem[]> {
     mockState.history = buildMockHistoryItems(os);
   }
   return structuredClone(mockState.history);
+}
+
+export async function getHistoryPreview(id: string): Promise<HistoryPreviewDto> {
+  if (isTauriRuntime()) {
+    const raw = await invoke<HistoryPreviewDto>("get_history_preview", { id });
+    return {
+      ...raw,
+      entry: normalizeHistoryItem(raw.entry),
+    };
+  }
+  const entry = mockState.history.find((item) => item.id === id);
+  if (!entry) {
+    throw new Error(`history entry '${id}' was not found`);
+  }
+  const palette =
+    entry.original_state === "original_available"
+      ? { bg1: "#0f2942", bg2: "#123f3c", accent: "#0f7b0f", badge: "ORIGINAL 4K" }
+      : entry.original_state === "original_missing"
+        ? { bg1: "#3a2510", bg2: "#1f242c", accent: "#9d5d00", badge: "MISSING FILE" }
+        : { bg1: "#1f2937", bg2: "#111827", accent: "#0067c0", badge: "THUMBNAIL" };
+  const previewW = 480;
+  const previewH =
+    entry.width > 0 ? Math.max(120, Math.round((previewW * entry.height) / entry.width)) : 270;
+  return {
+    entry: structuredClone(entry),
+    data_url: entry.thumbnail_available
+      ? buildMockSvgDataUrl(
+          palette.bg1,
+          palette.bg2,
+          palette.accent,
+          palette.badge,
+          `${entry.width} x ${entry.height}`,
+        )
+      : null,
+    preview_width: previewW,
+    preview_height: previewH,
+  };
+}
+
+export async function revealHistoryItem(id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("reveal_history_item", { id });
+    return;
+  }
+  const entry = mockState.history.find((item) => item.id === id);
+  if (!entry) {
+    throw new Error(`history entry '${id}' was not found`);
+  }
+  if (entry.original_state === "thumbnail_only") {
+    throw new Error("history entry is thumbnail-only and has no saved original file");
+  }
+  if (entry.original_state === "original_missing") {
+    throw new Error("original image file was moved or deleted from disk");
+  }
+  mockState.lastRevealedHistoryId = id;
+}
+
+export async function copyHistoryOriginal(id: string): Promise<HistoryActionResult> {
+  if (isTauriRuntime()) {
+    return await invoke<HistoryActionResult>("copy_history_original", { id });
+  }
+  const entry = mockState.history.find((item) => item.id === id);
+  if (!entry) {
+    throw new Error(`history entry '${id}' was not found`);
+  }
+  if (entry.original_state === "thumbnail_only") {
+    throw new Error("history entry is thumbnail-only and has no saved original file");
+  }
+  if (entry.original_state === "original_missing") {
+    throw new Error("original image file was moved or deleted from disk");
+  }
+  mockState.lastCopiedHistoryId = id;
+  return {
+    id: entry.id,
+    width: entry.width,
+    height: entry.height,
+    pin_id: null,
+    path: entry.saved_path ?? null,
+  };
+}
+
+export async function pinHistoryOriginal(id: string): Promise<HistoryActionResult> {
+  if (isTauriRuntime()) {
+    return await invoke<HistoryActionResult>("pin_history_original", { id });
+  }
+  const entry = mockState.history.find((item) => item.id === id);
+  if (!entry) {
+    throw new Error(`history entry '${id}' was not found`);
+  }
+  if (entry.original_state === "thumbnail_only") {
+    throw new Error("history entry is thumbnail-only and has no saved original file");
+  }
+  if (entry.original_state === "original_missing") {
+    throw new Error("original image file was moved or deleted from disk");
+  }
+  const nextId =
+    mockState.pins.reduce(
+      (maxId, pin) => (typeof pin.id === "number" ? Math.max(maxId, pin.id) : maxId),
+      0,
+    ) + 1;
+  mockState.pins = [
+    ...mockState.pins,
+    {
+      id: nextId,
+      width: entry.width,
+      height: entry.height,
+      x: 180 + nextId * 24,
+      y: 140 + nextId * 24,
+      scale: 1.0,
+      opacity: mockState.config.pin.default_opacity,
+      rotation: 0,
+      flip_h: false,
+      flip_v: false,
+      click_through: false,
+      collapsed: false,
+      compressed: false,
+      memory_bytes: entry.width * entry.height * 4,
+    },
+  ];
+  return {
+    id: entry.id,
+    width: entry.width,
+    height: entry.height,
+    pin_id: nextId,
+    path: entry.saved_path ?? null,
+  };
+}
+
+export async function saveHistoryItemAs(id: string): Promise<SaveAsResult | null> {
+  if (isTauriRuntime()) {
+    return await invoke<SaveAsResult | null>("save_history_item_as", { id });
+  }
+  const entry = mockState.history.find((item) => item.id === id);
+  if (!entry || entry.original_state !== "original_available") {
+    throw new Error("original image file is unavailable for Save As");
+  }
+  if (mockState.nextMockSaveAsResult !== undefined) {
+    const res = mockState.nextMockSaveAsResult;
+    mockState.nextMockSaveAsResult = undefined;
+    return res;
+  }
+  const isMac = resolveMockPlatform() === "macos";
+  return {
+    path: isMac
+      ? "~/Desktop/pinex_export.jpg"
+      : "C:\\Users\\demo\\Desktop\\pinex_export.jpg",
+    format: "jpeg",
+    bytes_written: 412_880,
+  };
 }
 
 export async function savePinAs(pinId: number): Promise<SaveAsResult | null> {

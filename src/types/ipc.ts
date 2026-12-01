@@ -130,6 +130,11 @@ export interface PinSummary {
   memory_bytes: number;
 }
 
+export type HistoryOriginalState =
+  | "original_available"
+  | "thumbnail_only"
+  | "original_missing";
+
 export interface HistoryItem {
   id: string;
   created_at_ms: number;
@@ -140,6 +145,25 @@ export interface HistoryItem {
   thumbnail_path: string;
   saved_path?: string | null;
   label?: string | null;
+  original_state: HistoryOriginalState;
+  original_format?: string | null;
+  original_file_size_bytes?: number | null;
+  thumbnail_available: boolean;
+}
+
+export interface HistoryPreviewDto {
+  entry: HistoryItem;
+  data_url: string | null;
+  preview_width: number;
+  preview_height: number;
+}
+
+export interface HistoryActionResult {
+  id: string;
+  width: number;
+  height: number;
+  pin_id?: number | null;
+  path?: string | null;
 }
 
 export interface SaveAsResult {

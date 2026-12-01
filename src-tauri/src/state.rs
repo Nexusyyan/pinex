@@ -18,7 +18,9 @@ use pinex_core::config::{
     replace_file_atomic,
 };
 use pinex_core::geometry::RectI32;
-use pinex_core::history::{HistoryItem, HistoryStore};
+use pinex_core::history::{
+    HistoryEntry, HistoryOriginalState, HistoryPreview, HistoryStore,
+};
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_core::memory::{MemorySnapshot, MemoryTracker};
 use pinex_native_ui::{PinManager, PinSummary, UiLocale, UiTheme};
@@ -96,6 +98,16 @@ pub struct TrayStatusDto {
     pub platform: PlatformInfoDto,
     #[serde(default)]
     pub available_update_version: Option<String>,
+}
+
+/// Receipt returned after re-copying or re-pinning an original image from History.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryActionResult {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub pin_id: Option<u64>,
+    pub path: Option<String>,
 }
 
 /// Loads `HostAppConfig` from `data_dir/config.json`, falling back to sanitized defaults if absent.
@@ -338,13 +350,134 @@ impl HostState {
         compressed
     }
 
-    /// Lists recorded history items (always empty when history is disabled).
-    pub fn get_history_items(&self) -> Result<Vec<HistoryItem>, String> {
+    /// Lists recorded history entries with live original/missing/thumbnail status
+    /// (always empty with zero disk touches when history is disabled).
+    pub fn get_history_items(&self) -> Result<Vec<HistoryEntry>, String> {
         let hist = self
             .history
             .lock()
             .map_err(|_| "history lock poisoned".to_string())?;
-        hist.list().map_err(|err| err.to_string())
+        hist.list_entries().map_err(|err| err.to_string())
+    }
+
+    /// Loads the inline thumbnail/fallback preview for a single history entry without disk writes.
+    pub fn get_history_preview(&self, id: &str) -> Result<HistoryPreview, String> {
+        let hist = self
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        hist.load_preview(id).map_err(|err| err.to_string())
+    }
+
+    /// Resolves and verifies the on-disk original file path for a history entry.
+    pub fn resolve_history_original_path(&self, id: &str) -> Result<PathBuf, String> {
+        let entry = {
+            let hist = self
+                .history
+                .lock()
+                .map_err(|_| "history lock poisoned".to_string())?;
+            hist.get_entry(id)
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| format!("history entry '{id}' was not found"))?
+        };
+        match entry.original_state {
+            HistoryOriginalState::OriginalAvailable => {
+                let raw = entry
+                    .item
+                    .saved_path
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .ok_or_else(|| format!("history entry '{id}' has no original file path"))?;
+                Ok(PathBuf::from(raw))
+            }
+            HistoryOriginalState::ThumbnailOnly => Err(
+                "history entry is thumbnail-only and has no saved original file".to_string(),
+            ),
+            HistoryOriginalState::OriginalMissing => {
+                Err("original image file was moved or deleted from disk".to_string())
+            }
+        }
+    }
+
+    /// Loads and decodes the full-resolution original image referenced by history entry `id`.
+    pub fn load_history_original(&self, id: &str) -> Result<(HistoryEntry, RgbaBuffer), String> {
+        let hist = self
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        hist.load_original_image(id).map_err(|err| err.to_string())
+    }
+
+    /// Re-copies the full-resolution original image from history entry `id` via a custom clipboard
+    /// writer (without recording a duplicate history item or writing extra disk files).
+    pub fn copy_history_original_with<F>(
+        &self,
+        id: &str,
+        writer: F,
+    ) -> Result<HistoryActionResult, String>
+    where
+        F: FnOnce(&RgbaBuffer) -> Result<(), String>,
+    {
+        let (entry, rgba) = self.load_history_original(id)?;
+        writer(&rgba)?;
+        Ok(HistoryActionResult {
+            id: entry.item.id,
+            width: rgba.width(),
+            height: rgba.height(),
+            pin_id: None,
+            path: entry.item.saved_path,
+        })
+    }
+
+    /// Re-copies the full-resolution original image from history entry `id` to the OS clipboard.
+    pub fn copy_history_original(&self, id: &str) -> Result<HistoryActionResult, String> {
+        self.copy_history_original_with(id, |img| self.copy_image_without_history(img))
+    }
+
+    /// Loads the full-resolution original image from history entry `id` and inserts a pin into
+    /// `PinManager` (testable pure host-state path without native OS window creation).
+    pub fn pin_history_original_in_state(
+        &self,
+        id: &str,
+        bounds: RectI32,
+    ) -> Result<(HistoryActionResult, RgbaBuffer), String> {
+        let (entry, rgba) = self.load_history_original(id)?;
+        let width = rgba.width();
+        let height = rgba.height();
+        let cfg = self.get_config()?;
+        let opacity = cfg.core.pin.default_opacity;
+        let display_image = rgba.clone();
+
+        let pin_id = {
+            let mut pins = self
+                .pin_manager
+                .lock()
+                .map_err(|_| "pin manager lock poisoned".to_string())?;
+            pins.create_pin(bounds, rgba, opacity)
+        };
+        let _ = self.memory_snapshot();
+
+        Ok((
+            HistoryActionResult {
+                id: entry.item.id,
+                width,
+                height,
+                pin_id: Some(pin_id),
+                path: entry.item.saved_path,
+            },
+            display_image,
+        ))
+    }
+
+    /// Exports an existing saved history original via `dialog` (one-off Save As without mutating
+    /// default Quick Save settings).
+    pub fn save_history_item_as_with_dialog<D: SaveAsDialog>(
+        &self,
+        id: &str,
+        dialog: &D,
+    ) -> Result<Option<SaveAsResult>, String> {
+        let (_entry, rgba) = self.load_history_original(id)?;
+        self.save_image_as_with_dialog(&rgba, "history-export", dialog)
     }
 
     /// Exports an active floating pin via `dialog` (one-off Save As without mutating defaults).
@@ -1259,5 +1392,136 @@ mod tests {
             before_one_off_count
         );
         assert!(!data_dir.join("history").exists());
+    }
+
+    #[test]
+    fn history_4k_recopy_repin_missing_and_legacy_thumbnail_acceptance() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let data_dir = root.path().join("data");
+        let out_dir = root.path().join("captures");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let mut cfg = HostAppConfig::default();
+        cfg.core.output.format = ImageFormat::Png;
+        cfg.core.output.save_dir = Some(out_dir.to_string_lossy().into_owned());
+        cfg.core.history.enabled = true;
+        cfg.core.history.max_items = 20;
+        cfg.core.history.max_disk_mb = 32;
+
+        let state = HostState::new(
+            DataDirResolution {
+                path: data_dir.clone(),
+                portable_mode: false,
+                from_env: true,
+            },
+            cfg,
+            Box::new(MockCaptureBackend::new_4k()),
+        );
+
+        // 1. Save a genuine 4K (3840x2160) non-uniform capture.
+        let img_4k = make_patterned_image(3840, 2160);
+        let saved_4k_path = state.save_image(&img_4k, "capture").expect("save 4k png");
+
+        let entries = state.get_history_items().expect("list history");
+        assert_eq!(entries.len(), 1);
+        let entry_id = entries[0].item.id.clone();
+        assert_eq!(
+            entries[0].original_state,
+            HistoryOriginalState::OriginalAvailable
+        );
+        assert_eq!((entries[0].item.width, entries[0].item.height), (3840, 2160));
+        assert_eq!(entries[0].original_format.as_deref(), Some("png"));
+        assert!(entries[0].thumbnail_available);
+
+        // 2. Overwrite simulated clipboard with a tiny 16x16 image, then re-copy original from history.
+        let mut clipboard_slot =
+            RgbaBuffer::new_solid(16, 16, [255, 0, 0, 255]).expect("overwrite clipboard");
+        assert_eq!((clipboard_slot.width(), clipboard_slot.height()), (16, 16));
+
+        let copy_receipt = state
+            .copy_history_original_with(&entry_id, |rgba| {
+                clipboard_slot = rgba.clone();
+                Ok(())
+            })
+            .expect("re-copy 4k original");
+        assert_eq!((copy_receipt.width, copy_receipt.height), (3840, 2160));
+        assert_eq!((clipboard_slot.width(), clipboard_slot.height()), (3840, 2160));
+        assert_eq!(clipboard_slot.pixels(), img_4k.pixels());
+        // Re-copying from history must NOT create a duplicate history record.
+        assert_eq!(state.get_history_items().unwrap().len(), 1);
+
+        // 3. Re-pin original 4K image from history and verify pin pixels match original 4K image.
+        let (pin_receipt, _display_img) = state
+            .pin_history_original_in_state(&entry_id, RectI32::new(40, 40, 1280, 720))
+            .expect("re-pin 4k original");
+        let pin_id = pin_receipt.pin_id.expect("pin id assigned");
+        assert_eq!((pin_receipt.width, pin_receipt.height), (3840, 2160));
+        let pinned_rgba = state
+            .pin_manager
+            .lock()
+            .unwrap()
+            .get_mut(pin_id)
+            .expect("pin exists")
+            .render_baked_rgba()
+            .expect("render baked 4k pin");
+        assert_eq!((pinned_rgba.width(), pinned_rgba.height()), (3840, 2160));
+        assert_eq!(pinned_rgba.pixels(), img_4k.pixels());
+
+        // 4. Move the saved 4K original away -> state immediately flips to OriginalMissing while
+        // thumbnail preview remains viewable.
+        let moved_path = root.path().join("moved_elsewhere.png");
+        fs::rename(&saved_4k_path, &moved_path).expect("move original file");
+
+        let after_move = state.get_history_items().expect("list after move");
+        assert_eq!(
+            after_move[0].original_state,
+            HistoryOriginalState::OriginalMissing
+        );
+        assert!(after_move[0].thumbnail_available);
+        assert!(state.resolve_history_original_path(&entry_id).is_err());
+        assert!(
+            state
+                .copy_history_original_with(&entry_id, |_| Ok(()))
+                .is_err()
+        );
+        assert!(
+            state
+                .pin_history_original_in_state(&entry_id, RectI32::new(0, 0, 200, 200))
+                .is_err()
+        );
+        let missing_preview = state
+            .get_history_preview(&entry_id)
+            .expect("preview still works when original moved");
+        assert!(
+            missing_preview
+                .data_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/webp;base64,"))
+        );
+        assert!(missing_preview.preview_width <= 480);
+        assert!(missing_preview.preview_height <= 480);
+
+        // 5. Record a thumbnail-only entry (no saved_path) -> clearly marked ThumbnailOnly,
+        // preview opens cleanly, original actions reject cleanly.
+        let thumb_only_img = make_patterned_image(640, 360);
+        state.record_history_best_effort(&thumb_only_img, None, Some("copy".to_string()));
+        let all_entries = state.get_history_items().expect("list all entries");
+        assert_eq!(all_entries.len(), 2);
+        let thumb_entry = &all_entries[0];
+        assert_eq!(
+            thumb_entry.original_state,
+            HistoryOriginalState::ThumbnailOnly
+        );
+        assert!(thumb_entry.item.saved_path.is_none());
+        let thumb_preview = state
+            .get_history_preview(&thumb_entry.item.id)
+            .expect("thumbnail-only preview opens cleanly");
+        assert!(thumb_preview.data_url.is_some());
+        assert!(
+            state
+                .copy_history_original_with(&thumb_entry.item.id, |_| Ok(()))
+                .is_err()
+        );
     }
 }
