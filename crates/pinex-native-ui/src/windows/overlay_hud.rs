@@ -633,6 +633,7 @@ pub(crate) fn paint_overlay_frame(
             );
 
             if phase_annotating
+                && state.controller.pin_edit_id().is_none()
                 && clear_r.width >= scale_i32(16, dpi_scale)
                 && clear_r.height >= scale_i32(16, dpi_scale)
             {

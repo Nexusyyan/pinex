@@ -154,6 +154,11 @@ impl CaptureSession {
         &self.frames
     }
 
+    /// Mutable access to captured display frames (e.g. compositing a pin image for annotation).
+    pub fn frames_mut(&mut self) -> &mut [DisplayFrame] {
+        &mut self.frames
+    }
+
     /// Returns the primary display frame, falling back to the first display if none is primary.
     pub fn primary_frame(&self) -> Option<&DisplayFrame> {
         self.frames

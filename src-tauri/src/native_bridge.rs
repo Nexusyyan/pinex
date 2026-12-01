@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
 
-use pinex_capture::CaptureSession;
-use pinex_core::geometry::RectI32;
+use pinex_canvas::doc::AnnotationDoc;
+use pinex_capture::{CaptureBackend, CaptureSession, DisplayFrame};
+use pinex_core::config::PinScrollAction;
+use pinex_core::geometry::{DisplayInfo, RectI32};
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_native_ui::{
     CaptureCommitAction, NativeUiCallback, NativeUiEvent, OcrPanelAction, OcrPanelCallback,
@@ -164,6 +166,98 @@ pub fn open_capture_overlay_with_mode(
             scroll_pick_mode,
             callback,
         );
+        Ok(())
+    }
+}
+
+/// Opens the native zero-WebView annotation overlay locked onto an existing pin window.
+pub fn open_pin_annotation_overlay(
+    app: &AppHandle,
+    session: CaptureSession,
+    pin_id: PinId,
+    pin_bounds: RectI32,
+    theme: UiTheme,
+    locale: UiLocale,
+) -> Result<(), String> {
+    let app_handle = app.clone();
+    let callback = make_native_ui_callback(app.clone());
+
+    #[cfg(target_os = "macos")]
+    {
+        app_handle
+            .run_on_main_thread(move || {
+                let Some(mtm) = objc2::MainThreadMarker::new() else {
+                    tracing::warn!("open_pin_annotation_overlay invoked off macOS main thread");
+                    return;
+                };
+                MAC_OVERLAY.with(|slot| {
+                    if let Some(existing) = slot.borrow_mut().take() {
+                        existing.close();
+                    }
+                    match pinex_native_ui::macos::PinexOverlayPanel::open_pin_annotation(
+                        mtm,
+                        session,
+                        pin_id,
+                        pin_bounds,
+                        theme,
+                        locale,
+                        Some(callback),
+                    ) {
+                        Ok(panel) => {
+                            *slot.borrow_mut() = Some(panel);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                pin_id,
+                                error = %err,
+                                "failed to open macOS pin annotation overlay"
+                            );
+                        }
+                    }
+                });
+            })
+            .map_err(|err| {
+                format!("failed to dispatch pin annotation overlay to main thread: {err}")
+            })
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        app_handle
+            .run_on_main_thread(move || {
+                WIN_OVERLAY.with(|slot| {
+                    if let Some(mut existing) = slot.borrow_mut().take() {
+                        existing.close();
+                    }
+                    match pinex_native_ui::windows::OverlayHwnd::open_pin_annotation(
+                        session,
+                        pin_id,
+                        pin_bounds,
+                        theme,
+                        locale,
+                        Some(callback),
+                    ) {
+                        Ok(hwnd) => {
+                            *slot.borrow_mut() = Some(hwnd);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                pin_id,
+                                error = %err,
+                                "failed to open Windows pin annotation overlay"
+                            );
+                        }
+                    }
+                });
+            })
+            .map_err(|err| {
+                format!("failed to dispatch pin annotation overlay to main thread: {err}")
+            })
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app_handle, session, pin_id, pin_bounds, theme, locale, callback);
         Ok(())
     }
 }
@@ -484,6 +578,7 @@ pub fn close_capture_overlay(app: &AppHandle) {
 }
 
 /// Creates a native floating pin window for `(pin_id, bounds, image)` on the OS main thread.
+#[allow(clippy::too_many_arguments)]
 pub fn open_pin_window(
     app: &AppHandle,
     pin_id: PinId,
@@ -492,6 +587,7 @@ pub fn open_pin_window(
     opacity: f32,
     locale: UiLocale,
     double_click_closes: bool,
+    scroll_action: PinScrollAction,
 ) -> Result<(), String> {
     let callback = make_native_ui_callback(app.clone());
 
@@ -511,6 +607,7 @@ pub fn open_pin_window(
                     opacity,
                     locale,
                     double_click_closes,
+                    scroll_action,
                     Some(callback),
                 ) {
                     Ok(panel) => {
@@ -536,6 +633,7 @@ pub fn open_pin_window(
                     opacity,
                     locale,
                     double_click_closes,
+                    scroll_action,
                     Some(callback),
                 ) {
                     Ok(hwnd) => {
@@ -560,6 +658,7 @@ pub fn open_pin_window(
             opacity,
             locale,
             double_click_closes,
+            scroll_action,
             callback,
         );
         Ok(())
@@ -706,6 +805,34 @@ pub fn set_all_pin_windows_click_through(app: &AppHandle, enabled: bool) {
     }
 }
 
+/// Synchronizes configured scroll wheel behavior (`Zoom` vs `Opacity`) for ALL native pin windows.
+pub fn set_all_pin_windows_scroll_action(app: &AppHandle, scroll_action: PinScrollAction) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            MAC_PINS.with(|map| {
+                for panel in map.borrow().values() {
+                    panel.set_scroll_action(scroll_action);
+                }
+            });
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            WIN_PINS.with(|map| {
+                for hwnd in map.borrow_mut().values_mut() {
+                    hwnd.set_scroll_action(scroll_action);
+                }
+            });
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, scroll_action);
+    }
+}
+
 /// Synchronizes collapsed thumbnail-bar state for a native pin window.
 pub fn set_pin_window_collapsed(app: &AppHandle, pin_id: PinId, collapsed: bool) {
     #[cfg(target_os = "windows")]
@@ -839,6 +966,66 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
         }
         NativeUiEvent::PinActionRequested { pin_id, action } => {
             handle_pin_context_action(app, &state, pin_id, action);
+            tray::refresh_tray_status(app);
+        }
+        NativeUiEvent::PinAnnotationCommitted {
+            pin_id,
+            action,
+            doc,
+            selection,
+            style_scale,
+        } => {
+            close_capture_overlay(app);
+            match commit_pin_annotation_in_state(&state, pin_id, &doc, selection, style_scale) {
+                Ok(Some((bounds, updated_image))) => {
+                    update_pin_window_image(app, pin_id, bounds, updated_image.clone());
+                    match action {
+                        CaptureCommitAction::Copy => {
+                            if let Err(err) = state.copy_image(&updated_image, "pin-annotate") {
+                                tracing::warn!(
+                                    pin_id,
+                                    error = %err,
+                                    "failed to copy annotated pin image"
+                                );
+                            }
+                        }
+                        CaptureCommitAction::Save => {
+                            let copy_also = state
+                                .get_config()
+                                .map(|c| c.core.capture.copy_on_finish)
+                                .unwrap_or(true);
+                            if let Err(err) = state.save_image(&updated_image, "pin-annotate") {
+                                tracing::warn!(
+                                    pin_id,
+                                    error = %err,
+                                    "failed to save annotated pin image"
+                                );
+                            }
+                            if copy_also {
+                                let _ = state.copy_image(&updated_image, "pin-annotate");
+                            }
+                        }
+                        CaptureCommitAction::Ocr => {
+                            spawn_ocr_job(app.clone(), Arc::clone(&state), bounds, updated_image);
+                        }
+                        CaptureCommitAction::CopyHexColor(hex) => {
+                            let _ = state.copy_text(&hex);
+                        }
+                        CaptureCommitAction::Pin
+                        | CaptureCommitAction::ScrollCapture
+                        | CaptureCommitAction::Record => {}
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(pin_id, error = %err, "failed to commit pin annotation");
+                }
+            }
+            tray::refresh_tray_status(app);
+        }
+        NativeUiEvent::PinAnnotationCancelled { pin_id } => {
+            close_capture_overlay(app);
+            cancel_pin_annotation_in_state(&state, pin_id);
             tray::refresh_tray_status(app);
         }
         NativeUiEvent::OcrRequested { region, image } => {
@@ -994,11 +1181,35 @@ fn handle_pin_context_action(
             }
         }
         PinContextAction::ToggleAnnotate => {
-            if let Ok(mut pins) = state.pin_manager.lock()
-                && let Some(pin) = pins.get_mut(pin_id)
-            {
-                pin.annotating = !pin.annotating;
-                pin.touch();
+            match begin_pin_annotation_in_state(state, pin_id) {
+                Ok(None) => {
+                    close_capture_overlay(app);
+                }
+                Ok(Some(start)) => {
+                    if start.was_collapsed {
+                        set_pin_window_collapsed(app, pin_id, false);
+                    }
+                    let theme = state.resolve_ui_theme();
+                    let locale = state.resolve_ui_locale();
+                    if let Err(err) = open_pin_annotation_overlay(
+                        app,
+                        start.session,
+                        start.pin_id,
+                        start.bounds,
+                        theme,
+                        locale,
+                    ) {
+                        tracing::warn!(
+                            pin_id,
+                            error = %err,
+                            "failed to launch pin annotation overlay"
+                        );
+                        cancel_pin_annotation_in_state(state, pin_id);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(pin_id, error = %err, "failed to enter pin annotation mode");
+                }
             }
         }
         PinContextAction::SetOpacity(opacity) => {
@@ -1078,16 +1289,385 @@ fn handle_pin_context_action(
             }
         }
         PinContextAction::Close => {
+            let was_annotating = state
+                .pin_manager
+                .lock()
+                .ok()
+                .and_then(|pins| pins.get(pin_id).map(|p| p.annotating))
+                .unwrap_or(false);
             if let Ok(mut pins) = state.pin_manager.lock() {
                 pins.destroy_pin(pin_id);
+            }
+            if was_annotating {
+                close_capture_overlay(app);
             }
             close_pin_window(app, pin_id);
         }
         PinContextAction::CloseAll => {
+            let any_annotating = state
+                .pin_manager
+                .lock()
+                .ok()
+                .is_some_and(|pins| pins.summaries().iter().any(|s| {
+                    pins.get(s.id).is_some_and(|p| p.annotating)
+                }));
             if let Ok(mut pins) = state.pin_manager.lock() {
                 let _ = pins.close_all();
             }
+            if any_annotating {
+                close_capture_overlay(app);
+            }
             close_all_pin_windows(app);
         }
+    }
+}
+
+/// Prepared backdrop session and bounds for entering pin annotation mode.
+pub struct PinAnnotationSessionStart {
+    pub pin_id: PinId,
+    pub bounds: RectI32,
+    pub was_collapsed: bool,
+    pub session: CaptureSession,
+}
+
+/// Transitions `pin_id` into or out of interactive annotation mode inside `HostState`.
+///
+/// Returns `Ok(None)` when toggling off an already-annotating pin (or if `pin_id` does not exist),
+/// and `Ok(Some(start))` with a ready `CaptureSession` containing the pin pixels at `bounds`
+/// when entering annotation mode.
+pub fn begin_pin_annotation_in_state(
+    state: &HostState,
+    pin_id: PinId,
+) -> Result<Option<PinAnnotationSessionStart>, String> {
+    let prep = {
+        let mut pins = state
+            .pin_manager
+            .lock()
+            .map_err(|_| "pin manager lock poisoned".to_string())?;
+        let Some(pin) = pins.get_mut(pin_id) else {
+            return Ok(None);
+        };
+        if pin.annotating {
+            pin.cancel_annotation();
+            return Ok(None);
+        }
+        let was_collapsed = pin.collapsed;
+        let (bounds, rendered) = pin.begin_annotation().map_err(|e| e.to_string())?;
+        pins.clear_other_annotating(Some(pin_id));
+        (bounds, rendered, was_collapsed)
+    };
+
+    let (bounds, pin_image, was_collapsed) = prep;
+    let (session, edit_bounds) =
+        build_pin_annotation_session(state.capture_backend(), bounds, &pin_image);
+    Ok(Some(PinAnnotationSessionStart {
+        pin_id,
+        bounds: edit_bounds,
+        was_collapsed,
+        session,
+    }))
+}
+
+/// Commits an annotation document onto `pin_id` inside `HostState`, updating its canonical RGBA
+/// pixels and returning `(bounds, updated_image)` for native window redraw and Copy/Save.
+pub fn commit_pin_annotation_in_state(
+    state: &HostState,
+    pin_id: PinId,
+    doc: &AnnotationDoc,
+    selection: RectI32,
+    style_scale: f32,
+) -> Result<Option<(RectI32, RgbaBuffer)>, String> {
+    let mut pins = state
+        .pin_manager
+        .lock()
+        .map_err(|_| "pin manager lock poisoned".to_string())?;
+    let Some(pin) = pins.get_mut(pin_id) else {
+        return Ok(None);
+    };
+    let updated = pin
+        .commit_annotation_doc(doc, selection, style_scale)
+        .map_err(|e| e.to_string())?;
+    Ok(Some((pin.bounds, updated)))
+}
+
+/// Clears annotation edit state for `pin_id` without altering its pixels.
+pub fn cancel_pin_annotation_in_state(state: &HostState, pin_id: PinId) {
+    if let Ok(mut pins) = state.pin_manager.lock()
+        && let Some(pin) = pins.get_mut(pin_id)
+    {
+        pin.cancel_annotation();
+    }
+}
+
+/// Builds a `CaptureSession` suitable for annotating `pin_image` at `pin_bounds`.
+///
+/// Uses a live desktop capture backdrop when available and covering `pin_bounds`, compositing
+/// `pin_image` sharply onto `pin_bounds`; otherwise falls back to a self-contained single-display
+/// backdrop padded cleanly around `pin_bounds` so pin annotation works even without OS capture access.
+pub fn build_pin_annotation_session(
+    backend: &dyn CaptureBackend,
+    pin_bounds: RectI32,
+    pin_image: &RgbaBuffer,
+) -> (CaptureSession, RectI32) {
+    let safe_bounds = RectI32::new(
+        pin_bounds.x,
+        pin_bounds.y,
+        pin_bounds.width.max(32),
+        pin_bounds.height.max(32),
+    );
+
+    if let Ok(mut session) = backend.capture_all_displays(&[], false) {
+        let vb = session.virtual_bounds();
+        if safe_bounds.x >= vb.x
+            && safe_bounds.y >= vb.y
+            && safe_bounds.right() <= vb.right()
+            && safe_bounds.bottom() <= vb.bottom()
+        {
+            for frame in session.frames_mut() {
+                composite_pin_into_frame(frame, safe_bounds, pin_image);
+            }
+            return (session, safe_bounds);
+        }
+    }
+
+    // Fallback: build a self-contained backdrop display enclosing `safe_bounds` with margin for the toolbar.
+    let pad = 180;
+    let display_bounds = backend
+        .list_displays()
+        .ok()
+        .and_then(|displays| {
+            let cx = safe_bounds.x + safe_bounds.width / 2;
+            let cy = safe_bounds.y + safe_bounds.height / 2;
+            displays
+                .iter()
+                .find(|d| {
+                    cx >= d.bounds.x
+                        && cy >= d.bounds.y
+                        && cx < d.bounds.right()
+                        && cy < d.bounds.bottom()
+                })
+                .or_else(|| displays.first())
+                .map(|d| d.bounds)
+        })
+        .filter(|b| {
+            safe_bounds.x >= b.x
+                && safe_bounds.y >= b.y
+                && safe_bounds.right() <= b.right()
+                && safe_bounds.bottom() <= b.bottom()
+        })
+        .unwrap_or_else(|| {
+            RectI32::new(
+                safe_bounds.x - pad,
+                safe_bounds.y - pad,
+                (safe_bounds.width + pad * 2).max(640),
+                (safe_bounds.height + pad * 2).max(400),
+            )
+        });
+
+    let buf = RgbaBuffer::new_solid(
+        display_bounds.width.max(1) as u32,
+        display_bounds.height.max(1) as u32,
+        [0x1C, 0x1F, 0x24, 0xFF],
+    )
+    .expect("fallback pin annotation backdrop allocation");
+
+    let mut frame = DisplayFrame {
+        display: DisplayInfo {
+            id: 1,
+            name: "PinAnnotation".to_string(),
+            bounds: display_bounds,
+            scale_factor: 1.0,
+            is_primary: true,
+        },
+        buffer: buf,
+    };
+    composite_pin_into_frame(&mut frame, safe_bounds, pin_image);
+    (CaptureSession::new(vec![frame], Vec::new()), safe_bounds)
+}
+
+fn composite_pin_into_frame(frame: &mut DisplayFrame, target: RectI32, overlay: &RgbaBuffer) {
+    let fb = frame.display.bounds;
+    let x0 = target.x.max(fb.x);
+    let y0 = target.y.max(fb.y);
+    let x1 = target.right().min(fb.right());
+    let y1 = target.bottom().min(fb.bottom());
+    if x1 <= x0 || y1 <= y0 || overlay.width() == 0 || overlay.height() == 0 {
+        return;
+    }
+
+    let sx = frame.effective_scale_x();
+    let sy = frame.effective_scale_y();
+    let dst_w = frame.buffer.width();
+    let dst_h = frame.buffer.height();
+    let px_x0 = (((f64::from(x0 - fb.x)) * sx).floor() as i64).clamp(0, i64::from(dst_w)) as u32;
+    let px_y0 = (((f64::from(y0 - fb.y)) * sy).floor() as i64).clamp(0, i64::from(dst_h)) as u32;
+    let px_x1 = (((f64::from(x1 - fb.x)) * sx).ceil() as i64).clamp(0, i64::from(dst_w)) as u32;
+    let px_y1 = (((f64::from(y1 - fb.y)) * sy).ceil() as i64).clamp(0, i64::from(dst_h)) as u32;
+
+    let src_w = overlay.width();
+    let src_h = overlay.height();
+    let src_pixels = overlay.pixels();
+    let dst_pixels = frame.buffer.pixels_mut();
+    let target_w = f64::from(target.width.max(1));
+    let target_h = f64::from(target.height.max(1));
+
+    for dy in px_y0..px_y1 {
+        let logical_y = f64::from(fb.y) + (f64::from(dy) / sy);
+        let rel_y = ((logical_y - f64::from(target.y)) / target_h).clamp(0.0, 0.999_999);
+        let src_y = ((rel_y * f64::from(src_h)).floor() as u32).min(src_h - 1);
+        let dst_row = (dy as usize) * (dst_w as usize) * 4;
+        let src_row = (src_y as usize) * (src_w as usize) * 4;
+
+        for dx in px_x0..px_x1 {
+            let logical_x = f64::from(fb.x) + (f64::from(dx) / sx);
+            let rel_x = ((logical_x - f64::from(target.x)) / target_w).clamp(0.0, 0.999_999);
+            let src_x = ((rel_x * f64::from(src_w)).floor() as u32).min(src_w - 1);
+            let s_off = src_row + (src_x as usize) * 4;
+            let d_off = dst_row + (dx as usize) * 4;
+            dst_pixels[d_off..d_off + 4].copy_from_slice(&src_pixels[s_off..s_off + 4]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pinex_capture::mock::MockCaptureBackend;
+    use pinex_core::config::DataDirResolution;
+    use pinex_core::geometry::PointI32;
+    use pinex_native_ui::{
+        CaptureController, ControllerOutcome, KeyCode, Modifiers, MouseButton,
+    };
+
+    use crate::state::HostAppConfig;
+
+    fn test_host_state() -> (tempfile::TempDir, HostState) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let res = DataDirResolution {
+            path: dir.path().to_path_buf(),
+            portable_mode: false,
+            from_env: true,
+        };
+        let state = HostState::new(
+            res,
+            HostAppConfig::default(),
+            Box::new(MockCaptureBackend::new_4k()),
+        );
+        (dir, state)
+    }
+
+    #[test]
+    fn toggle_annotate_flow_enters_edit_commits_stroke_and_updates_pin_pixels() {
+        let (_dir, state) = test_host_state();
+        let bounds = RectI32::new(200, 160, 160, 120);
+        let original = RgbaBuffer::new_solid(160, 120, [240, 240, 240, 255]).expect("solid pin");
+
+        let pin_id = {
+            let mut pins = state.pin_manager.lock().expect("pin lock");
+            pins.create_pin(bounds, original.clone(), 1.0)
+        };
+
+        // 1. Entering ToggleAnnotate starts a real pin annotation session with pin pixels composited at `bounds`.
+        let start = begin_pin_annotation_in_state(&state, pin_id)
+            .expect("begin pin annotation")
+            .expect("should enter annotation mode");
+        assert_eq!(start.pin_id, pin_id);
+        assert_eq!(start.bounds, bounds);
+        assert!(
+            state
+                .pin_manager
+                .lock()
+                .unwrap()
+                .get(pin_id)
+                .unwrap()
+                .annotating
+        );
+
+        let cropped_preview = start
+            .session
+            .crop_virtual_rect(&bounds)
+            .expect("pin area must exist in annotation session");
+        assert_eq!(
+            cropped_preview.get_pixel(10, 10),
+            Some([240, 240, 240, 255])
+        );
+
+        // 2. Drive the native CaptureController in pin edit mode: draw a stroke and commit with Copy.
+        let mut controller = CaptureController::new(start.session.virtual_bounds());
+        controller.begin_pin_annotation(pin_id, start.bounds, UiLocale::En);
+        let _ = controller.on_mouse_down(
+            PointI32::new(bounds.x + 20, bounds.y + 60),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        let _ = controller.on_mouse_move(PointI32::new(bounds.x + 80, bounds.y + 60));
+        let _ = controller.on_mouse_move(PointI32::new(bounds.x + 140, bounds.y + 60));
+        let _ = controller.on_mouse_up(
+            PointI32::new(bounds.x + 140, bounds.y + 60),
+            MouseButton::Left,
+        );
+        assert_eq!(
+            controller.on_key_down(KeyCode::Enter, Modifiers::default()),
+            ControllerOutcome::Committed(CaptureCommitAction::Copy)
+        );
+
+        // 3. Commit the strokes back onto HostState's pin and compare pixels against original.
+        let (updated_bounds, updated_img) = commit_pin_annotation_in_state(
+            &state,
+            pin_id,
+            controller.doc(),
+            start.bounds,
+            controller.ui_scale(),
+        )
+        .expect("commit pin annotation")
+        .expect("pin must exist");
+        assert_eq!(updated_bounds, bounds);
+        assert_ne!(updated_img.pixels(), original.pixels());
+        assert!(
+            !state
+                .pin_manager
+                .lock()
+                .unwrap()
+                .get(pin_id)
+                .unwrap()
+                .annotating
+        );
+
+        // Stroke pixel at center (80, 60) changed to red; untouched corner (4, 4) remained light gray.
+        let stroke_px = updated_img.get_pixel(80, 60).expect("center pixel");
+        assert!(
+            stroke_px[0] > 180 && stroke_px[1] < 100 && stroke_px[2] < 100,
+            "expected red stroke pixel at (80, 60), got {:?}",
+            stroke_px
+        );
+        assert_eq!(updated_img.get_pixel(4, 4), Some([240, 240, 240, 255]));
+
+        // Pin's baked image (used by Copy / Save / OCR context actions) matches `updated_img` byte-for-byte.
+        let baked_for_copy = state
+            .pin_manager
+            .lock()
+            .unwrap()
+            .get_mut(pin_id)
+            .unwrap()
+            .render_baked_rgba()
+            .expect("render baked for copy");
+        assert_eq!(baked_for_copy.pixels(), updated_img.pixels());
+
+        // 4. Toggling ToggleAnnotate twice enters then cleanly exits without altering pixels.
+        let second = begin_pin_annotation_in_state(&state, pin_id)
+            .expect("re-enter")
+            .expect("should re-enter");
+        assert_eq!(second.pin_id, pin_id);
+        let toggled_off = begin_pin_annotation_in_state(&state, pin_id).expect("toggle off");
+        assert!(toggled_off.is_none());
+        assert!(
+            !state
+                .pin_manager
+                .lock()
+                .unwrap()
+                .get(pin_id)
+                .unwrap()
+                .annotating
+        );
     }
 }

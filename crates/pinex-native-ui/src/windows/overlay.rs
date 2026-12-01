@@ -51,6 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::events::{CaptureCommitAction, NativeUiCallback, NativeUiEvent};
+use crate::pin_manager::PinId;
 use crate::state::{
     CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,
     hit_test_resize_handle_scaled,
@@ -262,12 +263,57 @@ impl OverlayHwnd {
         scroll_pick_mode: bool,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
+        Self::open_internal(
+            session,
+            window_snap,
+            element_snap,
+            theme,
+            locale,
+            scroll_pick_mode,
+            None,
+            callback,
+        )
+    }
+
+    /// Creates and shows the Win32 native annotation overlay locked onto an existing pin window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_pin_annotation(
+        session: CaptureSession,
+        pin_id: PinId,
+        pin_bounds: RectI32,
+        theme: UiTheme,
+        locale: UiLocale,
+        callback: Option<NativeUiCallback>,
+    ) -> Result<Self, String> {
+        Self::open_internal(
+            session,
+            false,
+            false,
+            theme,
+            locale,
+            false,
+            Some((pin_id, pin_bounds)),
+            callback,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_internal(
+        session: CaptureSession,
+        window_snap: bool,
+        element_snap: bool,
+        theme: UiTheme,
+        locale: UiLocale,
+        scroll_pick_mode: bool,
+        pin_edit: Option<(PinId, RectI32)>,
+        callback: Option<NativeUiCallback>,
+    ) -> Result<Self, String> {
         ensure_overlay_class_registered()?;
 
         let bounds = session.virtual_bounds();
         let (backdrop_bgra, dimmed_bgra, backdrop_w, backdrop_h) =
             build_virtual_backdrops_bgra(&session);
-        let visual_snap = if element_snap {
+        let visual_snap = if pin_edit.is_none() && element_snap {
             Some(VisualSnapIndex::from_session(&session))
         } else {
             None
@@ -279,16 +325,23 @@ impl OverlayHwnd {
         } else {
             PointI32::new(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
         };
-        let initial_ui_scale = session.ui_scale_for_point(initial_pt) as f32;
+        let scale_ref_pt = pin_edit.map_or(initial_pt, |(_, pb)| {
+            PointI32::new(pb.x + pb.width / 2, pb.y + pb.height / 2)
+        });
+        let initial_ui_scale = session.ui_scale_for_point(scale_ref_pt) as f32;
 
         let mut controller = CaptureController::new(bounds);
-        let candidates = session.snap_candidates().to_vec();
         controller.set_safe_work_areas(pinex_capture::windows::list_work_areas());
         controller.set_ui_scale(initial_ui_scale);
-        controller.begin_session(bounds, candidates, window_snap, element_snap, locale);
-        controller.set_scroll_pick_mode(scroll_pick_mode);
+        if let Some((pin_id, pin_bounds)) = pin_edit {
+            controller.begin_pin_annotation(pin_id, pin_bounds, locale);
+        } else {
+            let candidates = session.snap_candidates().to_vec();
+            controller.begin_session(bounds, candidates, window_snap, element_snap, locale);
+            controller.set_scroll_pick_mode(scroll_pick_mode);
+        }
 
-        let uia_worker = if window_snap && element_snap {
+        let uia_worker = if pin_edit.is_none() && window_snap && element_snap {
             Some(AsyncUiaWorker::spawn())
         } else {
             None
@@ -820,13 +873,18 @@ fn handle_overlay_outcome(
             }
         }
         ControllerOutcome::Cancelled => {
+            let cancel_event = if let Some(pin_id) = state.controller.pin_edit_id() {
+                NativeUiEvent::PinAnnotationCancelled { pin_id }
+            } else {
+                NativeUiEvent::CaptureCancelled
+            };
             let cb = state.callback.clone();
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
             release_overlay_resources(hwnd, state);
             if let Some(callback) = cb {
-                callback(NativeUiEvent::CaptureCancelled);
+                callback(cancel_event);
             }
         }
     }
@@ -975,6 +1033,15 @@ fn prepare_committed_event(
     action: CaptureCommitAction,
 ) -> Option<NativeUiEvent> {
     let region = state.controller.selection()?;
+    if let Some(pin_id) = state.controller.pin_edit_id() {
+        return Some(NativeUiEvent::PinAnnotationCommitted {
+            pin_id,
+            action,
+            doc: state.controller.doc().clone(),
+            selection: region,
+            style_scale: state.controller.ui_scale(),
+        });
+    }
     match action {
         CaptureCommitAction::ScrollCapture => {
             return Some(NativeUiEvent::ScrollCaptureRequested { region });
@@ -1151,8 +1218,9 @@ fn apply_cursor_for_point(state: &mut OverlayWindowState, pt: PointI32) {
             {
                 IDC_HAND
             } else if let Some(sel) = state.controller.selection() {
-                if let Some(handle) =
-                    hit_test_resize_handle_scaled(sel, pt, state.controller.ui_scale())
+                if state.controller.pin_edit_id().is_none()
+                    && let Some(handle) =
+                        hit_test_resize_handle_scaled(sel, pt, state.controller.ui_scale())
                 {
                     match handle {
                         ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
@@ -1162,7 +1230,13 @@ fn apply_cursor_for_point(state: &mut OverlayWindowState, pt: PointI32) {
                     }
                 } else if rect_contains(&sel, pt) {
                     match state.controller.active_tool() {
-                        AnnotationTool::Select => IDC_SIZEALL,
+                        AnnotationTool::Select => {
+                            if state.controller.pin_edit_id().is_some() {
+                                IDC_ARROW
+                            } else {
+                                IDC_SIZEALL
+                            }
+                        }
                         AnnotationTool::Text => IDC_IBEAM,
                         _ => IDC_CROSS,
                     }

@@ -417,6 +417,7 @@ pub fn create_pin_from_image(
     let cfg = state.get_config()?;
     let opacity = cfg.core.pin.default_opacity;
     let double_click_closes = cfg.core.pin.double_click_action == PinDoubleClickAction::Close;
+    let scroll_action = cfg.core.pin.scroll_action;
     let locale = state.resolve_ui_locale();
     let display_image = image.clone();
 
@@ -436,6 +437,7 @@ pub fn create_pin_from_image(
         opacity,
         locale,
         double_click_closes,
+        scroll_action,
     )?;
     let _ = state.memory_snapshot();
     tray::refresh_tray_status(app);
@@ -1289,6 +1291,9 @@ pub async fn save_config(
     let (prev, saved) = state.save_config(config)?;
     if saved.core.hotkeys != prev.core.hotkeys {
         register_all_hotkeys(&app, &state, &saved.core.hotkeys);
+    }
+    if saved.core.pin.scroll_action != prev.core.pin.scroll_action {
+        native_bridge::set_all_pin_windows_scroll_action(&app, saved.core.pin.scroll_action);
     }
     if saved.core.launch_at_login != prev.core.launch_at_login
         && let Err(err) = autostart::sync_launch_at_login(saved.core.launch_at_login)

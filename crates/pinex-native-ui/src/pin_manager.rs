@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use pinex_canvas::doc::AnnotationDoc;
-use pinex_canvas::render::render_annotated;
+use pinex_canvas::render::{render_annotated, render_annotated_with_scales};
+use pinex_core::config::PinScrollAction;
 use pinex_core::geometry::RectI32;
 use pinex_core::image_buf::{CompressedPinImage, RgbaBuffer};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,24 @@ pub const MIN_PIN_SCALE: f32 = 0.1;
 pub const MAX_PIN_SCALE: f32 = 10.0;
 pub const MIN_PIN_OPACITY: f32 = 0.15;
 pub const MAX_PIN_OPACITY: f32 = 1.0;
+
+/// Resolves the effective scroll wheel action for a pin window given the user's configured
+/// default `scroll_action` and whether the `Shift` modifier is held.
+///
+/// - When `default_action == PinScrollAction::Zoom`: plain scroll zooms, `Shift`+scroll adjusts opacity.
+/// - When `default_action == PinScrollAction::Opacity`: plain scroll adjusts opacity, `Shift`+scroll zooms.
+#[must_use]
+pub const fn resolve_pin_wheel_action(
+    default_action: PinScrollAction,
+    shift_down: bool,
+) -> PinScrollAction {
+    match (default_action, shift_down) {
+        (PinScrollAction::Zoom, false) | (PinScrollAction::Opacity, true) => PinScrollAction::Zoom,
+        (PinScrollAction::Opacity, false) | (PinScrollAction::Zoom, true) => {
+            PinScrollAction::Opacity
+        }
+    }
+}
 
 /// Errors emitted by `PinState` / `PinManager`.
 #[derive(Debug, Error)]
@@ -205,10 +224,34 @@ impl PinState {
         self.touch();
     }
 
-    /// Adjusts opacity by 5% steps via Shift+scroll wheel.
+    /// Adjusts opacity by 5% steps via scroll wheel.
     pub fn adjust_opacity_by_wheel(&mut self, delta: f32) {
         let step = if delta >= 0.0 { 0.05 } else { -0.05 };
         self.set_opacity(self.opacity + step);
+    }
+
+    /// Applies a scroll wheel event respecting `default_action` and `Shift` override.
+    ///
+    /// Returns the effective [`PinScrollAction`] that was executed.
+    pub fn apply_wheel(
+        &mut self,
+        default_action: PinScrollAction,
+        shift_down: bool,
+        delta: f32,
+    ) -> PinScrollAction {
+        let effective = resolve_pin_wheel_action(default_action, shift_down);
+        if delta.abs() <= f32::EPSILON {
+            return effective;
+        }
+        match effective {
+            PinScrollAction::Opacity => self.adjust_opacity_by_wheel(delta),
+            PinScrollAction::Zoom => {
+                if !self.collapsed {
+                    self.zoom_by_wheel(delta);
+                }
+            }
+        }
+        effective
     }
 
     /// Rotates 90 degrees clockwise and swaps logical bounds dimensions.
@@ -247,6 +290,57 @@ impl PinState {
     pub fn toggle_collapsed(&mut self) {
         self.collapsed = !self.collapsed;
         self.touch();
+    }
+
+    /// Enters interactive annotation mode for this pin, expanding it if collapsed and returning
+    /// its current display bounds together with the rendered RGBA pixels to annotate.
+    pub fn begin_annotation(&mut self) -> Result<(RectI32, RgbaBuffer), PinError> {
+        self.collapsed = false;
+        self.annotating = true;
+        let rendered = self.render_baked_rgba()?;
+        self.touch();
+        Ok((self.bounds, rendered))
+    }
+
+    /// Cancels interactive annotation mode without altering the pin's pixels.
+    pub fn cancel_annotation(&mut self) {
+        self.annotating = false;
+        self.touch();
+    }
+
+    /// Commits vector annotations drawn in overlay `selection` space onto the pin's canonical
+    /// RGBA pixels, clears `annotating`, and returns the updated baked image for immediate redraw.
+    pub fn commit_annotation_doc(
+        &mut self,
+        doc: &AnnotationDoc,
+        selection: RectI32,
+        ui_scale: f32,
+    ) -> Result<RgbaBuffer, PinError> {
+        self.annotating = false;
+        let current = self.render_baked_rgba()?;
+        if doc.is_empty() {
+            self.touch();
+            return Ok(current);
+        }
+
+        let sel_w = selection.width.max(1) as f32;
+        let sel_h = selection.height.max(1) as f32;
+        let coord_scale_x = (current.width() as f32) / sel_w;
+        let coord_scale_y = (current.height() as f32) / sel_h;
+        let coord_scale = ((coord_scale_x + coord_scale_y) * 0.5).max(0.05);
+        let style_scale = (ui_scale.clamp(1.0, 4.0) * coord_scale).max(0.05);
+
+        let updated = render_annotated_with_scales(&current, doc, coord_scale, style_scale)
+            .map_err(|e| PinError::Render(e.to_string()))?;
+        self.base_width = updated.width();
+        self.base_height = updated.height();
+        self.storage = PinImageStorage::Uncompressed(updated.clone());
+        self.annotations = AnnotationDoc::new();
+        self.rotation = PinRotation::Deg0;
+        self.flip_h = false;
+        self.flip_v = false;
+        self.touch();
+        Ok(updated)
     }
 
     /// Compresses the uncompressed RGBA buffer into a lossless `CompressedPinImage`
@@ -439,6 +533,15 @@ impl PinManager {
     pub fn summaries(&self) -> Vec<PinSummary> {
         self.pins.values().map(PinState::summary).collect()
     }
+
+    /// Clears `annotating` on every active pin except `keep_pin_id`.
+    pub fn clear_other_annotating(&mut self, keep_pin_id: Option<PinId>) {
+        for (&id, pin) in &mut self.pins {
+            if Some(id) != keep_pin_id {
+                pin.annotating = false;
+            }
+        }
+    }
 }
 
 /// Applies 90-degree rotation increments and horizontal/vertical flips to an `RgbaBuffer`.
@@ -564,5 +667,154 @@ mod tests {
         assert!(!mgr.toggle_all_click_through());
         assert!(!mgr.get(a).unwrap().click_through);
         assert_eq!(mgr.close_all(), 2);
+    }
+
+    #[test]
+    fn pin_scroll_wheel_resolves_zoom_and_opacity_with_shift_modifier() {
+        assert_eq!(
+            resolve_pin_wheel_action(PinScrollAction::Zoom, false),
+            PinScrollAction::Zoom
+        );
+        assert_eq!(
+            resolve_pin_wheel_action(PinScrollAction::Zoom, true),
+            PinScrollAction::Opacity
+        );
+        assert_eq!(
+            resolve_pin_wheel_action(PinScrollAction::Opacity, false),
+            PinScrollAction::Opacity
+        );
+        assert_eq!(
+            resolve_pin_wheel_action(PinScrollAction::Opacity, true),
+            PinScrollAction::Zoom
+        );
+
+        let mut pin = PinState::new(
+            1,
+            RectI32::new(0, 0, 200, 100),
+            solid_buf(200, 100, [10, 20, 30, 255]),
+            0.8,
+        );
+
+        // Opacity mode without Shift changes opacity and leaves scale untouched.
+        assert_eq!(
+            pin.apply_wheel(PinScrollAction::Opacity, false, -1.0),
+            PinScrollAction::Opacity
+        );
+        assert!((pin.opacity - 0.75).abs() < 1e-4);
+        assert!((pin.scale - 1.0).abs() < 1e-4);
+
+        // Opacity mode with Shift zooms and leaves opacity untouched.
+        assert_eq!(
+            pin.apply_wheel(PinScrollAction::Opacity, true, 1.0),
+            PinScrollAction::Zoom
+        );
+        assert!(pin.scale > 1.0);
+        assert!((pin.opacity - 0.75).abs() < 1e-4);
+
+        // Zoom mode without Shift zooms and leaves opacity untouched.
+        let prev_scale = pin.scale;
+        assert_eq!(
+            pin.apply_wheel(PinScrollAction::Zoom, false, 1.0),
+            PinScrollAction::Zoom
+        );
+        assert!(pin.scale > prev_scale);
+        assert!((pin.opacity - 0.75).abs() < 1e-4);
+
+        // Zoom mode with Shift adjusts opacity and leaves scale untouched.
+        let prev_scale = pin.scale;
+        assert_eq!(
+            pin.apply_wheel(PinScrollAction::Zoom, true, 1.0),
+            PinScrollAction::Opacity
+        );
+        assert!((pin.opacity - 0.80).abs() < 1e-4);
+        assert!((pin.scale - prev_scale).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pin_annotation_begin_draw_commit_updates_baked_pixels_and_cancel_preserves_original() {
+        use crate::events::CaptureCommitAction;
+        use crate::state::{
+            CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,
+        };
+        use crate::toolbar::UiLocale;
+        use pinex_core::geometry::PointI32;
+
+        let mut mgr = PinManager::new();
+        let bounds = RectI32::new(100, 100, 120, 80);
+        let original = solid_buf(120, 80, [255, 255, 255, 255]);
+        let pin_id = mgr.create_pin(bounds, original.clone(), 1.0);
+
+        // 1. Begin annotation marks pin active (protecting it from idle compression).
+        let (edit_bounds, rendered_before) = mgr
+            .get_mut(pin_id)
+            .unwrap()
+            .begin_annotation()
+            .expect("begin annotation");
+        assert_eq!(edit_bounds, bounds);
+        assert_eq!(rendered_before.pixels(), original.pixels());
+        assert!(mgr.get(pin_id).unwrap().annotating);
+        mgr.get_mut(pin_id)
+            .unwrap()
+            .set_last_active(Instant::now() - Duration::from_secs(300));
+        assert_eq!(mgr.compress_idle_pins(Duration::from_secs(10)), 0);
+
+        // 2. Drive CaptureController in pin edit mode: draw a Freehand stroke and commit with Copy.
+        let mut controller = CaptureController::new(RectI32::new(0, 0, 800, 600));
+        controller.begin_pin_annotation(pin_id, edit_bounds, UiLocale::En);
+        assert_eq!(*controller.phase(), CapturePhase::Annotating);
+        assert_eq!(controller.pin_edit_id(), Some(pin_id));
+
+        // Stroke horizontally across the center of the pin (y = 140 => local y = 40, x = 120..200).
+        let _ = controller.on_mouse_down(
+            PointI32::new(120, 140),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        let _ = controller.on_mouse_move(PointI32::new(160, 140));
+        let _ = controller.on_mouse_move(PointI32::new(200, 140));
+        let _ = controller.on_mouse_up(PointI32::new(200, 140), MouseButton::Left);
+        assert_eq!(controller.doc().ops().len(), 1);
+
+        let commit = controller.on_key_down(KeyCode::Enter, Modifiers::default());
+        assert_eq!(commit, ControllerOutcome::Committed(CaptureCommitAction::Copy));
+
+        // 3. Commit onto PinState and verify updated pixels differ along the stroke.
+        let committed = mgr
+            .get_mut(pin_id)
+            .unwrap()
+            .commit_annotation_doc(controller.doc(), edit_bounds, 1.0)
+            .expect("commit annotation doc");
+        assert!(!mgr.get(pin_id).unwrap().annotating);
+        assert_ne!(committed.pixels(), original.pixels());
+
+        // Center pixel along stroke (60, 40) should now be painted with the default red pen.
+        let stroke_px = committed.get_pixel(60, 40).expect("center pixel");
+        assert!(
+            stroke_px[0] > 180 && stroke_px[1] < 100 && stroke_px[2] < 100,
+            "expected red stroke pixel at (60, 40), got {:?}",
+            stroke_px
+        );
+        // Untouched corner pixel (2, 2) must remain pure white.
+        assert_eq!(committed.get_pixel(2, 2), Some([255, 255, 255, 255]));
+
+        // Subsequent Copy / render_baked_rgba returns the exact updated pixels.
+        let copied_later = mgr
+            .get_mut(pin_id)
+            .unwrap()
+            .render_baked_rgba()
+            .expect("render after commit");
+        assert_eq!(copied_later.pixels(), committed.pixels());
+
+        // 4. Entering annotation again and cancelling leaves committed pixels untouched.
+        let _ = mgr.get_mut(pin_id).unwrap().begin_annotation().unwrap();
+        assert!(mgr.get(pin_id).unwrap().annotating);
+        mgr.get_mut(pin_id).unwrap().cancel_annotation();
+        assert!(!mgr.get(pin_id).unwrap().annotating);
+        let after_cancel = mgr
+            .get_mut(pin_id)
+            .unwrap()
+            .render_baked_rgba()
+            .expect("render after cancel");
+        assert_eq!(after_cancel.pixels(), committed.pixels());
     }
 }

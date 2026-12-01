@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "../App";
-import { resetMockIpcState } from "../lib/ipc";
+import { getConfig, resetMockIpcState } from "../lib/ipc";
 import zhCN from "../locales/zh-CN.json";
 
 describe("App Settings & Memory Diagnostics smoke tests", () => {
@@ -277,5 +277,23 @@ describe("App Settings & Memory Diagnostics smoke tests", () => {
     );
     render(<App />);
     expect(await screen.findByText("Update v0.2.0")).toBeInTheDocument();
+  });
+
+  it("persists pin scroll_action opacity setting and updates Live Pin Preview readout", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, "", "/?theme=light&locale=en&platform=windows&tab=capture-pin");
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Capture & Pin" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Wheel: Zoom Scale/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("radio", { name: "Adjust Opacity" }));
+    await waitFor(async () => {
+      const saved = await getConfig("windows");
+      expect(saved.pin.scroll_action).toBe("opacity");
+    });
+    expect(screen.getByText(/Wheel: Adjust Opacity/i)).toBeInTheDocument();
   });
 });

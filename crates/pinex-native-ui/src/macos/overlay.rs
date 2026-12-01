@@ -43,6 +43,7 @@ use crate::macos::overlay_hud::{
 use crate::macos::{
     cg_rect_to_appkit_rect, primary_display_height, rgba_buffer_to_cg_image, visible_work_areas,
 };
+use crate::pin_manager::PinId;
 use crate::state::{
     CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,
     hit_test_resize_handle,
@@ -754,7 +755,7 @@ impl PinexOverlayCanvasView {
         let Some(sel) = state.controller.selection() else {
             return false;
         };
-        if hit_test_resize_handle(sel, pt).is_some() {
+        if state.controller.pin_edit_id().is_none() && hit_test_resize_handle(sel, pt).is_some() {
             return false;
         }
         pt.x >= sel.x && pt.y >= sel.y && pt.x < sel.right() && pt.y < sel.bottom()
@@ -788,7 +789,9 @@ impl PinexOverlayCanvasView {
                     return;
                 }
                 if let Some(sel) = state.controller.selection() {
-                    if hit_test_resize_handle(sel, pt).is_some() {
+                    if state.controller.pin_edit_id().is_none()
+                        && hit_test_resize_handle(sel, pt).is_some()
+                    {
                         NSCursor::crosshairCursor().set();
                         return;
                     }
@@ -796,7 +799,13 @@ impl PinexOverlayCanvasView {
                         pt.x >= sel.x && pt.y >= sel.y && pt.x < sel.right() && pt.y < sel.bottom();
                     if inside {
                         match state.controller.active_tool() {
-                            AnnotationTool::Select => NSCursor::openHandCursor().set(),
+                            AnnotationTool::Select => {
+                                if state.controller.pin_edit_id().is_some() {
+                                    NSCursor::arrowCursor().set();
+                                } else {
+                                    NSCursor::openHandCursor().set();
+                                }
+                            }
                             AnnotationTool::Text => NSCursor::IBeamCursor().set(),
                             _ => NSCursor::crosshairCursor().set(),
                         }
@@ -1004,13 +1013,21 @@ impl PinexOverlayCanvasView {
                 }
             }
             ControllerOutcome::Cancelled => {
-                let cb = self.ivars().state.borrow().callback.clone();
+                let (cancel_event, cb) = {
+                    let st = self.ivars().state.borrow();
+                    let ev = if let Some(pin_id) = st.controller.pin_edit_id() {
+                        NativeUiEvent::PinAnnotationCancelled { pin_id }
+                    } else {
+                        NativeUiEvent::CaptureCancelled
+                    };
+                    (ev, st.callback.clone())
+                };
                 self.release_buffers();
                 if let Some(win) = self.window() {
                     win.orderOut(None);
                 }
                 if let Some(callback) = cb {
-                    callback(NativeUiEvent::CaptureCancelled);
+                    callback(cancel_event);
                 }
             }
         }
@@ -1019,6 +1036,15 @@ impl PinexOverlayCanvasView {
     fn prepare_committed_event(&self, action: CaptureCommitAction) -> Option<NativeUiEvent> {
         let state = self.ivars().state.borrow();
         let region = state.controller.selection()?;
+        if let Some(pin_id) = state.controller.pin_edit_id() {
+            return Some(NativeUiEvent::PinAnnotationCommitted {
+                pin_id,
+                action,
+                doc: state.controller.doc().clone(),
+                selection: region,
+                style_scale: state.controller.ui_scale(),
+            });
+        }
         match action {
             CaptureCommitAction::ScrollCapture => {
                 return Some(NativeUiEvent::ScrollCaptureRequested { region });
@@ -1120,6 +1146,55 @@ impl PinexOverlayPanel {
         scroll_pick_mode: bool,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
+        Self::open_internal(
+            mtm,
+            session,
+            window_snap,
+            element_snap,
+            theme,
+            locale,
+            scroll_pick_mode,
+            None,
+            callback,
+        )
+    }
+
+    /// Creates and presents the macOS native annotation overlay locked onto an existing pin window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_pin_annotation(
+        mtm: MainThreadMarker,
+        session: CaptureSession,
+        pin_id: PinId,
+        pin_bounds: RectI32,
+        theme: UiTheme,
+        locale: UiLocale,
+        callback: Option<NativeUiCallback>,
+    ) -> Result<Self, String> {
+        Self::open_internal(
+            mtm,
+            session,
+            false,
+            false,
+            theme,
+            locale,
+            false,
+            Some((pin_id, pin_bounds)),
+            callback,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_internal(
+        mtm: MainThreadMarker,
+        session: CaptureSession,
+        window_snap: bool,
+        element_snap: bool,
+        theme: UiTheme,
+        locale: UiLocale,
+        scroll_pick_mode: bool,
+        pin_edit: Option<(PinId, RectI32)>,
+        callback: Option<NativeUiCallback>,
+    ) -> Result<Self, String> {
         autoreleasepool(|_| {
             let bounds = session.virtual_bounds();
             if bounds.width <= 0 || bounds.height <= 0 {
@@ -1191,7 +1266,7 @@ impl PinexOverlayPanel {
                 backdrop_layers.push(layer);
             }
 
-            let visual_snap = if element_snap {
+            let visual_snap = if pin_edit.is_none() && element_snap {
                 Some(VisualSnapIndex::from_session(&session))
             } else {
                 None
@@ -1205,10 +1280,14 @@ impl PinexOverlayPanel {
                 .take(2)
                 .collect();
             controller.set_safe_work_areas(visible_work_areas(mtm));
-            controller.begin_session(bounds, candidates, window_snap, element_snap, locale);
-            controller.set_scroll_pick_mode(scroll_pick_mode);
+            if let Some((pin_id, pin_bounds)) = pin_edit {
+                controller.begin_pin_annotation(pin_id, pin_bounds, locale);
+            } else {
+                controller.begin_session(bounds, candidates, window_snap, element_snap, locale);
+                controller.set_scroll_pick_mode(scroll_pick_mode);
+            }
 
-            let ax_worker = if window_snap && element_snap {
+            let ax_worker = if pin_edit.is_none() && window_snap && element_snap {
                 Some(AsyncAxWorker::spawn(prewarm_pids))
             } else {
                 None
@@ -1277,6 +1356,7 @@ impl PinexOverlayPanel {
 
             panel.setContentView(Some(&root_view));
             canvas_view.sync_backing_scales(panel_scale);
+            canvas_view.sync_toolbar_frames();
             canvas_view.sync_snap_animation();
             let _ = panel.makeFirstResponder(Some(&canvas_view));
             panel.makeKeyAndOrderFront(None);

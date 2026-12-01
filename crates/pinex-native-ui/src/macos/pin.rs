@@ -20,13 +20,17 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{MainThreadMarker, NSInteger, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, kCAFilterLinear, kCAGravityResize};
+use pinex_core::config::PinScrollAction;
 use pinex_core::geometry::RectI32;
 use pinex_core::image_buf::RgbaBuffer;
 use tracing::debug;
 
 use crate::events::{NativeUiCallback, NativeUiEvent, PinContextAction};
 use crate::macos::{cg_rect_to_appkit_rect, primary_display_height, rgba_buffer_to_cg_image};
-use crate::pin_manager::{MAX_PIN_OPACITY, MAX_PIN_SCALE, MIN_PIN_OPACITY, MIN_PIN_SCALE, PinId};
+use crate::pin_manager::{
+    MAX_PIN_OPACITY, MAX_PIN_SCALE, MIN_PIN_OPACITY, MIN_PIN_SCALE, PinId,
+    resolve_pin_wheel_action,
+};
 use crate::toolbar::{UiLocale, hud_labels};
 
 const TAG_COPY: NSInteger = 1;
@@ -64,6 +68,7 @@ struct PinViewState {
     opacity: f32,
     click_through: bool,
     double_click_closes: bool,
+    scroll_action: PinScrollAction,
     locale: UiLocale,
     callback: Option<NativeUiCallback>,
 }
@@ -139,7 +144,11 @@ define_class!(
                     return;
                 }
                 let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
-                if shift {
+                let effective_action = {
+                    let default_action = self.ivars().state.borrow().scroll_action;
+                    resolve_pin_wheel_action(default_action, shift)
+                };
+                if effective_action == PinScrollAction::Opacity {
                     let (pin_id, next_opacity, cb) = {
                         let mut st = self.ivars().state.borrow_mut();
                         let step = if delta > 0.0 { 0.05 } else { -0.05 };
@@ -311,6 +320,7 @@ impl PinexPinPanel {
         opacity: f32,
         locale: UiLocale,
         double_click_closes: bool,
+        scroll_action: PinScrollAction,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
         autoreleasepool(|_| {
@@ -381,6 +391,7 @@ impl PinexPinPanel {
                 opacity: clamped_opacity,
                 click_through: false,
                 double_click_closes,
+                scroll_action,
                 locale,
                 callback,
             };
@@ -408,6 +419,11 @@ impl PinexPinPanel {
 
     pub fn window_number(&self) -> u32 {
         self.panel.windowNumber().max(0) as u32
+    }
+
+    /// Updates the configured default mouse-wheel action (`Zoom` vs `Opacity`).
+    pub fn set_scroll_action(&self, scroll_action: PinScrollAction) {
+        self.content_view.ivars().state.borrow_mut().scroll_action = scroll_action;
     }
 
     /// Sets panel alpha clamped to `[0.15, 1.0]`.

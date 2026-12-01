@@ -11,6 +11,7 @@ use pinex_core::geometry::{
 };
 
 use crate::events::CaptureCommitAction;
+use crate::pin_manager::PinId;
 use crate::toolbar::{StyleOption, ToolbarAction, ToolbarLayout, UiLocale};
 
 const HANDLE_HIT_RADIUS: i32 = 8;
@@ -100,6 +101,7 @@ pub struct CaptureController {
     window_snap_enabled: bool,
     element_snap_enabled: bool,
     scroll_pick_mode: bool,
+    pin_edit_id: Option<PinId>,
     active_tool: AnnotationTool,
     tool_style: ToolStyle,
     doc: AnnotationDoc,
@@ -135,6 +137,7 @@ impl CaptureController {
             window_snap_enabled: true,
             element_snap_enabled: false,
             scroll_pick_mode: false,
+            pin_edit_id: None,
             active_tool: AnnotationTool::Select,
             tool_style: ToolStyle {
                 color: ColorRgba::RED,
@@ -179,6 +182,7 @@ impl CaptureController {
         self.window_snap_enabled = window_snap_enabled;
         self.element_snap_enabled = element_snap_enabled;
         self.scroll_pick_mode = false;
+        self.pin_edit_id = None;
         self.locale = locale;
         self.selection = None;
         self.hover_snap = None;
@@ -489,11 +493,43 @@ impl CaptureController {
     /// Starts directly in `Annotating` with a preselected region (e.g. "Capture Last Region").
     pub fn begin_with_region(&mut self, region: RectI32, locale: UiLocale) {
         let clamped = clamp_rect(region, self.virtual_bounds);
+        self.pin_edit_id = None;
         self.locale = locale;
         self.selection = Some(clamped);
         self.doc = AnnotationDoc::new();
         self.active_tool = AnnotationTool::Select;
         self.phase = CapturePhase::Annotating;
+    }
+
+    /// Starts directly in `Annotating` locked to an active floating pin window (`pin_id`) with
+    /// the Freehand pen tool armed so the user can immediately draw strokes and commit them back
+    /// onto the pinned image.
+    pub fn begin_pin_annotation(&mut self, pin_id: PinId, pin_bounds: RectI32, locale: UiLocale) {
+        let clamped = clamp_rect(pin_bounds, self.virtual_bounds);
+        self.pin_edit_id = Some(pin_id);
+        self.scroll_pick_mode = false;
+        self.window_snap_enabled = false;
+        self.element_snap_enabled = false;
+        self.snap_candidates.clear();
+        self.dynamic_elements.clear();
+        self.hover_snap = None;
+        self.locked_snap = None;
+        self.locale = locale;
+        self.selection = Some(clamped);
+        self.doc = AnnotationDoc::new();
+        self.active_tool = AnnotationTool::Freehand;
+        self.drag_origin = None;
+        self.drag_moved_beyond_deadzone = false;
+        self.active_handle = None;
+        self.moving_selection = false;
+        self.drawing_points.clear();
+        self.text_editing = None;
+        self.phase = CapturePhase::Annotating;
+    }
+
+    /// Returns the target `PinId` when this overlay session is annotating an existing pin.
+    pub fn pin_edit_id(&self) -> Option<PinId> {
+        self.pin_edit_id
     }
 
     pub fn phase(&self) -> &CapturePhase {
@@ -687,6 +723,10 @@ impl CaptureController {
 
         if button == MouseButton::Right {
             return match self.phase {
+                CapturePhase::Annotating if self.pin_edit_id.is_some() => {
+                    self.phase = CapturePhase::Cancelled;
+                    ControllerOutcome::Cancelled
+                }
                 CapturePhase::Annotating => {
                     // Right-click resets selection to HoverSnap (familiar PixPin/Snipaste UX).
                     self.selection = None;
@@ -735,8 +775,10 @@ impl CaptureController {
                     return ControllerOutcome::None;
                 };
 
-                // 2. 8-handle selection resize hit-test.
-                if let Some(handle) = hit_test_resize_handle_scaled(sel, clamped_pt, self.ui_scale)
+                // 2. 8-handle selection resize hit-test (disabled while editing a fixed pin).
+                if self.pin_edit_id.is_none()
+                    && let Some(handle) =
+                        hit_test_resize_handle_scaled(sel, clamped_pt, self.ui_scale)
                 {
                     self.active_handle = Some(handle);
                     self.handle_last_pt = clamped_pt;
@@ -746,6 +788,9 @@ impl CaptureController {
                 // 3. Inside selection: move selection or start drawing active tool.
                 if point_in_rect(clamped_pt, sel) {
                     if self.active_tool == AnnotationTool::Select {
+                        if self.pin_edit_id.is_some() {
+                            return ControllerOutcome::None;
+                        }
                         self.moving_selection = true;
                         self.move_anchor_offset =
                             PointI32::new(clamped_pt.x - sel.x, clamped_pt.y - sel.y);
@@ -896,7 +941,11 @@ impl CaptureController {
                 }
             }
             KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight => {
-                self.nudge_selection(key, modifiers)
+                if self.pin_edit_id.is_some() {
+                    ControllerOutcome::None
+                } else {
+                    self.nudge_selection(key, modifiers)
+                }
             }
             KeyCode::Char(raw_ch) => {
                 let ch = raw_ch.to_ascii_lowercase();
@@ -1004,8 +1053,20 @@ impl CaptureController {
                 }
             }
             ToolbarAction::Ocr => self.commit_action(CaptureCommitAction::Ocr),
-            ToolbarAction::ScrollCapture => self.commit_action(CaptureCommitAction::ScrollCapture),
-            ToolbarAction::Record => self.commit_action(CaptureCommitAction::Record),
+            ToolbarAction::ScrollCapture => {
+                if self.pin_edit_id.is_some() {
+                    ControllerOutcome::None
+                } else {
+                    self.commit_action(CaptureCommitAction::ScrollCapture)
+                }
+            }
+            ToolbarAction::Record => {
+                if self.pin_edit_id.is_some() {
+                    ControllerOutcome::None
+                } else {
+                    self.commit_action(CaptureCommitAction::Record)
+                }
+            }
             ToolbarAction::Pin => self.commit_action(CaptureCommitAction::Pin),
             ToolbarAction::Save => self.commit_action(CaptureCommitAction::Save),
             ToolbarAction::Copy => self.commit_action(CaptureCommitAction::Copy),

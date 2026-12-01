@@ -183,8 +183,12 @@ pub(crate) fn draw_overlay_surface(state: &OverlayRuntimeState, view_bounds: NSR
             draw_dimension_badge(state, sel, sx, sy, view_bounds);
         }
 
-        // 8 refined circular resize handles in Annotating phase.
-        if *state.controller.phase() == CapturePhase::Annotating && sw >= 16.0 && sh >= 16.0 {
+        // 8 refined circular resize handles in Annotating phase (hidden during fixed pin editing).
+        if *state.controller.phase() == CapturePhase::Annotating
+            && state.controller.pin_edit_id().is_none()
+            && sw >= 16.0
+            && sh >= 16.0
+        {
             for (_, center) in resize_handle_centers(sel) {
                 let hx = f64::from(center.x - vb.x) - 3.75;
                 let hy = f64::from(center.y - vb.y) - 3.75;

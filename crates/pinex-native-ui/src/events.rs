@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use pinex_canvas::doc::AnnotationDoc;
 use pinex_core::geometry::{PointI32, RectI32};
 use pinex_core::image_buf::RgbaBuffer;
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,16 @@ pub enum NativeUiEvent {
     PinActionRequested {
         pin_id: PinId,
         action: PinContextAction,
+    },
+    PinAnnotationCommitted {
+        pin_id: PinId,
+        action: CaptureCommitAction,
+        doc: AnnotationDoc,
+        selection: RectI32,
+        style_scale: f32,
+    },
+    PinAnnotationCancelled {
+        pin_id: PinId,
     },
     OcrRequested {
         region: RectI32,

@@ -11,6 +11,7 @@ use std::mem::size_of;
 use std::ptr;
 use std::sync::OnceLock;
 
+use pinex_core::config::PinScrollAction;
 use pinex_core::geometry::{PointI32, RectI32};
 use pinex_core::image_buf::RgbaBuffer;
 use tracing::debug;
@@ -46,7 +47,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::events::{NativeUiCallback, NativeUiEvent, PinContextAction};
-use crate::pin_manager::{MAX_PIN_OPACITY, MAX_PIN_SCALE, MIN_PIN_OPACITY, MIN_PIN_SCALE, PinId};
+use crate::pin_manager::{
+    MAX_PIN_OPACITY, MAX_PIN_SCALE, MIN_PIN_OPACITY, MIN_PIN_SCALE, PinId,
+    resolve_pin_wheel_action,
+};
 use crate::toolbar::{UiLocale, hud_labels};
 
 const PIN_CLASS_NAME: PCWSTR = w!("PinexToolsPinHwnd");
@@ -81,8 +85,44 @@ struct PinWindowState {
     collapsed: bool,
     menu_open: bool,
     double_click_closes: bool,
+    scroll_action: PinScrollAction,
     locale: UiLocale,
     callback: Option<NativeUiCallback>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PinWheelOutcome {
+    Opacity(f32),
+    Zoom { scale: f32 },
+}
+
+fn apply_wheel_to_pin_state(
+    state: &mut PinWindowState,
+    wheel_delta: f32,
+    shift_down: bool,
+) -> Option<PinWheelOutcome> {
+    if wheel_delta.abs() <= f32::EPSILON {
+        return None;
+    }
+    match resolve_pin_wheel_action(state.scroll_action, shift_down) {
+        PinScrollAction::Opacity => {
+            state.opacity = (state.opacity + wheel_delta * 0.05)
+                .clamp(MIN_PIN_OPACITY, MAX_PIN_OPACITY);
+            Some(PinWheelOutcome::Opacity(state.opacity))
+        }
+        PinScrollAction::Zoom => {
+            if state.collapsed {
+                return None;
+            }
+            let factor = if wheel_delta > 0.0 {
+                1.08_f32.powf(wheel_delta.abs().min(4.0))
+            } else {
+                (1.0 / 1.08_f32).powf(wheel_delta.abs().min(4.0))
+            };
+            state.scale = (state.scale * factor).clamp(MIN_PIN_SCALE, MAX_PIN_SCALE);
+            Some(PinWheelOutcome::Zoom { scale: state.scale })
+        }
+    }
 }
 
 /// Native Win32 floating pinned image HWND (zero WebView).
@@ -94,6 +134,7 @@ pub struct PinHwnd {
 
 impl PinHwnd {
     /// Creates a floating layered Win32 pin window displaying `image` at `bounds`.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         pin_id: PinId,
         bounds: RectI32,
@@ -101,6 +142,7 @@ impl PinHwnd {
         opacity: f32,
         locale: UiLocale,
         double_click_closes: bool,
+        scroll_action: PinScrollAction,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
         ensure_pin_class_registered()?;
@@ -128,6 +170,7 @@ impl PinHwnd {
             collapsed: false,
             menu_open: false,
             double_click_closes,
+            scroll_action,
             locale,
             callback,
         });
@@ -191,6 +234,15 @@ impl PinHwnd {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// Updates the configured default mouse-wheel action (`Zoom` vs `Opacity`).
+    pub fn set_scroll_action(&mut self, scroll_action: PinScrollAction) {
+        if !self.state_ptr.is_null() {
+            unsafe {
+                (*self.state_ptr).scroll_action = scroll_action;
+            }
+        }
     }
 
     /// Updates window opacity via `SetLayeredWindowAttributes`.
@@ -549,48 +601,46 @@ unsafe extern "system" fn pin_wnd_proc(
         WM_MOUSEWHEEL => {
             let wheel_delta = ((wparam.0 >> 16) as u16 as i16) as f32 / 120.0;
             let shift_down = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
-            if shift_down {
-                state.opacity = (state.opacity + wheel_delta * 0.05)
-                    .clamp(MIN_PIN_OPACITY, MAX_PIN_OPACITY);
-                let alpha = (state.opacity * 255.0).round() as u8;
-                unsafe {
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                }
-                if let Some(cb) = &state.callback {
-                    cb(NativeUiEvent::PinActionRequested {
-                        pin_id: state.pin_id,
-                        action: PinContextAction::SetOpacity(state.opacity),
-                    });
-                }
-            } else if !state.collapsed && wheel_delta.abs() > f32::EPSILON {
-                let factor = if wheel_delta > 0.0 {
-                    1.08_f32.powf(wheel_delta.abs().min(4.0))
-                } else {
-                    (1.0 / 1.08_f32).powf(wheel_delta.abs().min(4.0))
-                };
-                state.scale = (state.scale * factor).clamp(MIN_PIN_SCALE, MAX_PIN_SCALE);
-                let mut wr = RECT::default();
-                if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
-                    let cx = (wr.left + wr.right) / 2;
-                    let cy = (wr.top + wr.bottom) / 2;
-                    let next_w = ((state.base_win_w as f32) * state.scale).round().max(32.0) as i32;
-                    let next_h = ((state.base_win_h as f32) * state.scale).round().max(32.0) as i32;
-                    let next_x = cx - next_w / 2;
-                    let next_y = cy - next_h / 2;
+            match apply_wheel_to_pin_state(state, wheel_delta, shift_down) {
+                Some(PinWheelOutcome::Opacity(next_opacity)) => {
+                    let alpha = (next_opacity * 255.0).round() as u8;
                     unsafe {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            next_x,
-                            next_y,
-                            next_w,
-                            next_h,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
                     }
-                    emit_pin_bounds_changed(hwnd, state);
+                    if let Some(cb) = &state.callback {
+                        cb(NativeUiEvent::PinActionRequested {
+                            pin_id: state.pin_id,
+                            action: PinContextAction::SetOpacity(next_opacity),
+                        });
+                    }
                 }
+                Some(PinWheelOutcome::Zoom { .. }) => {
+                    let mut wr = RECT::default();
+                    if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
+                        let cx = (wr.left + wr.right) / 2;
+                        let cy = (wr.top + wr.bottom) / 2;
+                        let next_w =
+                            ((state.base_win_w as f32) * state.scale).round().max(32.0) as i32;
+                        let next_h =
+                            ((state.base_win_h as f32) * state.scale).round().max(32.0) as i32;
+                        let next_x = cx - next_w / 2;
+                        let next_y = cy - next_h / 2;
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                next_x,
+                                next_y,
+                                next_w,
+                                next_h,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                        emit_pin_bounds_changed(hwnd, state);
+                    }
+                }
+                None => {}
             }
             LRESULT(0)
         }
@@ -628,6 +678,8 @@ unsafe extern "system" fn pin_wnd_proc(
                 Some(PinContextAction::Close)
             } else if ctrl_down && vk == b'C' as u16 {
                 Some(PinContextAction::Copy)
+            } else if ctrl_down && vk == b'S' as u16 {
+                Some(PinContextAction::Save)
             } else {
                 None
             };
@@ -756,5 +808,64 @@ fn show_pin_context_menu(hwnd: HWND, state: &mut PinWindowState) {
             pin_id: state.pin_id,
             action,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_window_state(scroll_action: PinScrollAction) -> PinWindowState {
+        PinWindowState {
+            pin_id: 1,
+            bgra: Vec::new(),
+            width: 200,
+            height: 100,
+            base_win_w: 200,
+            base_win_h: 100,
+            scale: 1.0,
+            dpi_scale: 1.0,
+            opacity: 0.8,
+            click_through: false,
+            collapsed: false,
+            menu_open: false,
+            double_click_closes: true,
+            scroll_action,
+            locale: UiLocale::En,
+            callback: None,
+        }
+    }
+
+    #[test]
+    fn win_pin_wheel_respects_zoom_and_opacity_modes_with_shift_swap() {
+        // Default Zoom mode: plain wheel zooms, Shift+wheel adjusts opacity.
+        let mut zoom_state = sample_window_state(PinScrollAction::Zoom);
+        let res = apply_wheel_to_pin_state(&mut zoom_state, 1.0, false);
+        assert!(matches!(res, Some(PinWheelOutcome::Zoom { scale }) if scale > 1.0));
+        assert!((zoom_state.opacity - 0.8).abs() < 1e-4);
+
+        let scale_before_shift = zoom_state.scale;
+        let res = apply_wheel_to_pin_state(&mut zoom_state, -2.0, true);
+        assert!(matches!(res, Some(PinWheelOutcome::Opacity(op)) if (op - 0.7).abs() < 1e-4));
+        assert!((zoom_state.scale - scale_before_shift).abs() < 1e-4);
+
+        // Default Opacity mode: plain wheel adjusts opacity, Shift+wheel zooms.
+        let mut opacity_state = sample_window_state(PinScrollAction::Opacity);
+        let res = apply_wheel_to_pin_state(&mut opacity_state, -2.0, false);
+        assert!(matches!(res, Some(PinWheelOutcome::Opacity(op)) if (op - 0.7).abs() < 1e-4));
+        assert!((opacity_state.scale - 1.0).abs() < 1e-4);
+
+        let opacity_before_shift = opacity_state.opacity;
+        let res = apply_wheel_to_pin_state(&mut opacity_state, 1.0, true);
+        assert!(matches!(res, Some(PinWheelOutcome::Zoom { scale }) if scale > 1.0));
+        assert!((opacity_state.opacity - opacity_before_shift).abs() < 1e-4);
+
+        // Collapsed pins still adjust opacity when effective action is Opacity, but skip Zoom.
+        opacity_state.collapsed = true;
+        assert!(apply_wheel_to_pin_state(&mut opacity_state, 1.0, true).is_none());
+        assert!(matches!(
+            apply_wheel_to_pin_state(&mut opacity_state, 1.0, false),
+            Some(PinWheelOutcome::Opacity(_))
+        ));
     }
 }

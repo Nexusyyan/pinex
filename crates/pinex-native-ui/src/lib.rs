@@ -16,7 +16,9 @@ pub use events::{
     OcrPanelCallback, OcrPanelStatus, PinContextAction, ScrollHudAction, ScrollHudCallback,
     ScrollHudSnapshot,
 };
-pub use pin_manager::{PinError, PinId, PinManager, PinRotation, PinState, PinSummary};
+pub use pin_manager::{
+    PinError, PinId, PinManager, PinRotation, PinState, PinSummary, resolve_pin_wheel_action,
+};
 pub use state::{
     CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,
     TextEditState, hit_test_resize_handle, hit_test_resize_handle_scaled, resize_handle_centers,

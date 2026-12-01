@@ -718,6 +718,9 @@ fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
                 if saved.core.hotkeys != prev.core.hotkeys {
                     commands::register_all_hotkeys(app, &state, &saved.core.hotkeys);
                 }
+                if saved.core.pin.scroll_action != prev.core.pin.scroll_action {
+                    native_bridge::set_all_pin_windows_scroll_action(app, saved.core.pin.scroll_action);
+                }
                 if saved.core.launch_at_login != prev.core.launch_at_login
                     && let Err(err) = autostart::sync_launch_at_login(saved.core.launch_at_login)
                 {
