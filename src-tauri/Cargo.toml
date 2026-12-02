@@ -19,6 +19,7 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "~2.7", features = [] }
 
 [dependencies]
+futures-util = "0.3"
 pinex-canvas = { path = "../crates/pinex-canvas" }
 pinex-capture = { path = "../crates/pinex-capture" }
 pinex-core = { path = "../crates/pinex-core" }
@@ -26,14 +27,18 @@ pinex-native-ui = { path = "../crates/pinex-native-ui" }
 pinex-ocr = { path = "../crates/pinex-ocr" }
 pinex-record = { path = "../crates/pinex-record" }
 pinex-scroll = { path = "../crates/pinex-scroll" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tauri = { version = "~2.12", features = ["macos-private-api", "protocol-asset", "tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

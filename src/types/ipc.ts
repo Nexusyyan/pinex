@@ -7,6 +7,7 @@ export type MagnifierFormat = "hex" | "rgb" | "hsl";
 export type PinScrollAction = "zoom" | "opacity";
 export type PinDoubleClickAction = "close" | "collapse";
 export type OutputFormat = "png" | "jpeg" | "webp";
+export type OcrEnginePref = "auto" | "native" | "ppocr_v5";
 export type ScrollMode = "auto" | "manual";
 export type RecordFormat = "mp4" | "gif";
 export type RecordFps = 15 | 30 | 60;
@@ -75,6 +76,21 @@ export interface OcrConfig {
   preferred_languages: string[];
   worker_idle_ttl_secs: number;
   detect_qr: boolean;
+  engine: OcrEnginePref;
+}
+
+export type OcrModelPhase = "not_installed" | "downloading" | "installed" | "error";
+
+export interface OcrModelStatusDto {
+  supported: boolean;
+  phase: OcrModelPhase;
+  installed: boolean;
+  installed_bytes: number;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  current_file: string | null;
+  error: string | null;
+  model_dir: string;
 }
 
 export interface ScrollConfig {
@@ -226,4 +242,5 @@ export interface QueryPreviewOverrides {
   view?: "settings" | "tray";
   guide?: "permissions";
   update?: "available" | "downloading" | "up_to_date";
+  ocrModel?: OcrModelPhase;
 }

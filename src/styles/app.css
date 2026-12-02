@@ -2630,6 +2630,24 @@ html[data-view="tray"] #root {
   user-select: none;
 }
 
+/* Windows 11 DWM already renders the native 8px rounded frame, hairline border, and drop shadow.
+   Fill the window edge-to-edge on Windows to eliminate double-layered borders. */
+html[data-view="tray"][data-platform="windows"],
+html[data-view="tray"][data-platform="windows"] body,
+html[data-view="tray"][data-platform="windows"] #root {
+  background: var(--ui-bg-elevated);
+}
+
+html[data-view="tray"][data-platform="windows"] .tray-popover-root {
+  padding: 0;
+}
+
+html[data-view="tray"][data-platform="windows"] .tray-popover-card {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
 .tray-header {
   display: flex;
   align-items: center;

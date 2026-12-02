@@ -488,4 +488,38 @@ describe("App Settings & Memory Diagnostics smoke tests", () => {
       expect(originalRow).toHaveAttribute("data-original-state", "original_missing");
     });
   });
+
+  it("manages Windows OCR engine selection and on-demand PP-OCRv5 offline pack lifecycle", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(
+      {},
+      "",
+      "/?theme=light&locale=en&platform=windows&tab=ocr-scroll",
+    );
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "OCR & Scroll" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("WinRT / PP-OCRv5")).toBeInTheDocument();
+    expect(screen.getByText("Not Installed")).toBeInTheDocument();
+
+    // Selecting PP-OCRv5 before downloading displays the graceful WinRT fallback hint.
+    await user.click(screen.getByRole("radio", { name: "PP-OCRv5 (Enhanced)" }));
+    expect(
+      await screen.findByText(/fall back to Windows built-in WinRT until downloaded/i),
+    ).toBeInTheDocument();
+    expect((await getConfig("windows")).ocr.engine).toBe("ppocr_v5");
+
+    // Downloading installs the offline pack, hides the fallback hint, and reveals Remove.
+    await user.click(screen.getByRole("button", { name: /Download \(~36 MB\)/i }));
+    expect(await screen.findByText(/Installed \(38\.9 MB\)/i)).toBeInTheDocument();
+    expect(
+      screen.queryByText(/fall back to Windows built-in WinRT until downloaded/i),
+    ).not.toBeInTheDocument();
+
+    // Removing returns the pack cleanly to Not Installed.
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    expect(await screen.findByText("Not Installed")).toBeInTheDocument();
+  });
 });

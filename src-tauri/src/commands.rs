@@ -33,6 +33,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 use crate::autostart;
 use crate::native_bridge;
+use crate::ocr_models::OcrModelStatusDto;
 use crate::save_dialog::{NativeSaveAsDialog, SaveAsResult};
 use crate::state::{
     HistoryActionResult, HostAppConfig, HostState, HotkeyAction, PlatformInfoDto, TrayStatusDto,
@@ -719,9 +720,28 @@ pub fn capture_last_region(app: &AppHandle) -> Result<(), String> {
 
     let cfg = state.get_config()?;
     if cfg.core.capture.copy_on_finish {
-        state.copy_image(&cropped, "last-region")?;
+        let res = state.copy_image(&cropped, "last-region");
+        native_bridge::notify_copy_image_result(app, &state, region, &cropped, &res);
+        res?;
     } else {
-        let _ = state.save_image(&cropped, "last-region")?;
+        let res = state.save_image(&cropped, "last-region");
+        match &res {
+            Ok(path) => native_bridge::notify_save_path_result(
+                app,
+                &state,
+                region,
+                false,
+                Ok(path.as_path()),
+            ),
+            Err(err) => native_bridge::notify_save_path_result(
+                app,
+                &state,
+                region,
+                false,
+                Err(err.as_str()),
+            ),
+        }
+        let _ = res?;
     }
     tray::refresh_tray_status(app);
     Ok(())
@@ -1400,9 +1420,11 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
         }
         ScrollHudAction::FinishCopy => match scroll_loop.finish_to_buffer() {
             Ok(img) => {
-                if let Err(err) = state.copy_image(&img, "scroll") {
+                let res = state.copy_image(&img, "scroll");
+                if let Err(ref err) = res {
                     tracing::warn!(error = %err, "failed to copy stitched scroll image");
                 }
+                native_bridge::notify_copy_image_result(&app, &state, target_region, &img, &res);
             }
             Err(err) => {
                 tracing::warn!(error = %err, "failed to finalize stitched scroll buffer");
@@ -1412,6 +1434,13 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
             Ok(output_path) => match scroll_loop.finish_to_png(&output_path) {
                 Ok(_) => {
                     tracing::info!(path = %output_path.display(), "scroll capture saved");
+                    native_bridge::notify_save_path_result(
+                        &app,
+                        &state,
+                        target_region,
+                        false,
+                        Ok(output_path.as_path()),
+                    );
                     let copy_also = state
                         .get_config()
                         .map(|c| c.core.capture.copy_on_finish)
@@ -1427,6 +1456,13 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "failed to write stitched scroll PNG");
+                    native_bridge::notify_save_path_result(
+                        &app,
+                        &state,
+                        target_region,
+                        false,
+                        Err(&err.to_string()),
+                    );
                 }
             },
             Err(err) => {
@@ -1800,6 +1836,26 @@ pub async fn install_update(
 #[tauri::command]
 pub async fn open_releases_page() -> Result<(), String> {
     updater::open_releases_page()
+}
+
+#[tauri::command]
+pub fn get_ocr_model_status(state: State<'_, Arc<HostState>>) -> OcrModelStatusDto {
+    state.ocr_models.snapshot()
+}
+
+#[tauri::command]
+pub async fn download_ocr_models(
+    state: State<'_, Arc<HostState>>,
+) -> Result<OcrModelStatusDto, String> {
+    state.ocr_models.start_download_background()
+}
+
+#[tauri::command]
+pub async fn remove_ocr_models(
+    state: State<'_, Arc<HostState>>,
+) -> Result<OcrModelStatusDto, String> {
+    state.shutdown_ocr_worker();
+    state.ocr_models.remove_models()
 }
 
 #[tauri::command]

@@ -508,6 +508,16 @@ export function resolveQueryOverrides(search: string): QueryPreviewOverrides {
     overrides.update = update;
   }
 
+  const ocrModel = params.get("ocrModel");
+  if (
+    ocrModel === "not_installed" ||
+    ocrModel === "downloading" ||
+    ocrModel === "installed" ||
+    ocrModel === "error"
+  ) {
+    overrides.ocrModel = ocrModel;
+  }
+
   return overrides;
 }
 

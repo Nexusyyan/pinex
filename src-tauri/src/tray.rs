@@ -32,16 +32,23 @@ pub const TRAY_POPUP_WIDTH: f64 = 340.0;
 /// Logical height of the custom tray popover when permissions are ready.
 pub const TRAY_POPUP_HEIGHT: f64 = 432.0;
 
+/// Logical height on Windows where the card fills the native DWM window edge-to-edge without outer padding.
+pub const TRAY_POPUP_HEIGHT_WINDOWS: f64 = 418.0;
+
 /// Logical height of the custom tray popover when the macOS permission banner is displayed.
 pub const TRAY_POPUP_HEIGHT_ALERT: f64 = 510.0;
 
 /// Resolves the ideal logical popover height for the current permission state.
 #[must_use]
 pub fn tray_popup_height(perms: PermissionStatus) -> f64 {
-    if cfg!(target_os = "macos") && !perms.screen_recording {
-        TRAY_POPUP_HEIGHT_ALERT
+    if cfg!(target_os = "macos") {
+        if !perms.screen_recording {
+            TRAY_POPUP_HEIGHT_ALERT
+        } else {
+            TRAY_POPUP_HEIGHT
+        }
     } else {
-        TRAY_POPUP_HEIGHT
+        TRAY_POPUP_HEIGHT_WINDOWS
     }
 }
 

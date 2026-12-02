@@ -13,9 +13,9 @@ use pinex_core::clipboard::{
     read_clipboard_image, write_clipboard_image_rgba, write_clipboard_text,
 };
 use pinex_core::config::{
-    AppConfig, DataDirResolution, ImageFormat, LanguageSetting, RecordFormat as CoreRecordFormat,
-    ThemeSetting, atomic_write_bytes_with_swap, config_path_in, format_filename,
-    replace_file_atomic,
+    AppConfig, DataDirResolution, ImageFormat, LanguageSetting, OcrEnginePreference,
+    RecordFormat as CoreRecordFormat, ThemeSetting, atomic_write_bytes_with_swap, config_path_in,
+    format_filename, replace_file_atomic,
 };
 use pinex_core::geometry::RectI32;
 use pinex_core::history::{
@@ -24,7 +24,9 @@ use pinex_core::history::{
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_core::memory::{MemorySnapshot, MemoryTracker};
 use pinex_native_ui::{PinManager, PinSummary, UiLocale, UiTheme};
-use pinex_ocr::{OcrRequest, OcrResponse, OcrSupervisor};
+use pinex_ocr::{
+    MAX_FRAME_BYTES, OcrEngineMode, OcrImageFormat, OcrRequest, OcrResponse, OcrSupervisor,
+};
 use pinex_record::{
     RecordConfig as WorkerRecordConfig, RecordFormat as WorkerRecordFormat, RecordRegion,
     RecordSupervisor, RecordWorkerSummary,
@@ -189,6 +191,7 @@ pub struct HostState {
     pub settings_supervisor: crate::settings_worker::SettingsSupervisor,
     pub tray_supervisor: crate::settings_worker::TraySupervisor,
     pub updater: crate::updater::UpdaterManager,
+    pub ocr_models: Arc<crate::ocr_models::OcrModelManager>,
     ocr_supervisor: Mutex<OcrSupervisor>,
     record_supervisor: RecordSupervisor,
     capture_backend: Box<dyn CaptureBackend>,
@@ -207,6 +210,7 @@ impl HostState {
     ) -> Self {
         let history = HistoryStore::new(&resolution.path, config.core.history.clone());
         let ocr_ttl = config.core.ocr.worker_idle_ttl_secs;
+        let ocr_models = Arc::new(crate::ocr_models::OcrModelManager::new(&resolution.path));
         Self {
             data_dir: resolution.path,
             portable_mode: resolution.portable_mode,
@@ -221,6 +225,7 @@ impl HostState {
                 env!("CARGO_PKG_VERSION"),
                 resolution.portable_mode,
             ),
+            ocr_models,
             ocr_supervisor: Mutex::new(OcrSupervisor::new(ocr_ttl)),
             record_supervisor: RecordSupervisor::new(),
             capture_backend,
@@ -650,16 +655,45 @@ impl HostState {
         self.save_image_as_with_dialog(image, label, &NativeSaveAsDialog)
     }
 
+    /// Stops any live ephemeral `--worker ocr` child process (e.g. before removing model DLLs).
+    pub fn shutdown_ocr_worker(&self) {
+        if let Ok(sup) = self.ocr_supervisor.lock() {
+            sup.shutdown();
+        }
+        self.memory_tracker.set_ocr_worker_running(false);
+    }
+
     /// Runs ephemeral OCR + QR recognition via `OcrSupervisor` without touching OS UI/clipboard.
     pub fn run_ocr_raw(&self, image: &RgbaBuffer) -> Result<OcrResponse, String> {
         let cfg = self.get_config()?;
-        let png_bytes = image.encode_png().map_err(|err| err.to_string())?;
-        let req = OcrRequest {
-            width: image.width(),
-            height: image.height(),
-            png_bytes,
-            languages: cfg.core.ocr.preferred_languages,
-            detect_qr: cfg.core.ocr.detect_qr,
+        let engine = match cfg.core.ocr.engine {
+            OcrEnginePreference::Auto => OcrEngineMode::Auto,
+            OcrEnginePreference::Native => OcrEngineMode::Native,
+            OcrEnginePreference::PpOcrV5 => OcrEngineMode::PpOcrV5,
+        };
+        let model_dir = Some(self.ocr_models.model_dir().to_string_lossy().into_owned());
+        let req = if image.pixels().len() <= MAX_FRAME_BYTES {
+            OcrRequest::from_rgba(
+                image.width(),
+                image.height(),
+                image.pixels().to_vec(),
+                cfg.core.ocr.preferred_languages,
+                cfg.core.ocr.detect_qr,
+                engine,
+                model_dir,
+            )
+        } else {
+            let png_bytes = image.encode_png().map_err(|err| err.to_string())?;
+            OcrRequest {
+                width: image.width(),
+                height: image.height(),
+                png_bytes,
+                image_format: OcrImageFormat::Png,
+                languages: cfg.core.ocr.preferred_languages,
+                detect_qr: cfg.core.ocr.detect_qr,
+                engine,
+                model_dir,
+            }
         };
 
         let response = {

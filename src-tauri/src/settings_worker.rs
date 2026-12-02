@@ -27,6 +27,7 @@ use tauri::{
 use crate::autostart::is_autostart_isolated;
 use crate::commands::{self, SETTINGS_WINDOW_LABEL};
 use crate::native_bridge;
+use crate::ocr_models::OcrModelStatusDto;
 use crate::save_dialog::SaveAsResult;
 use crate::state::{
     HistoryActionResult, HostAppConfig, HostState, PlatformInfoDto, TrayStatusDto,
@@ -852,6 +853,20 @@ fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
         "install_update" => updater::start_install_update(app, &state)
             .and_then(|dto| serde_json::to_value(dto).map_err(|e| e.to_string())),
         "open_releases_page" => updater::open_releases_page().map(|()| Value::Null),
+        "get_ocr_model_status" => {
+            serde_json::to_value(state.ocr_models.snapshot()).map_err(|e| e.to_string())
+        }
+        "download_ocr_models" => state
+            .ocr_models
+            .start_download_background()
+            .and_then(|dto| serde_json::to_value(dto).map_err(|e| e.to_string())),
+        "remove_ocr_models" => {
+            state.shutdown_ocr_worker();
+            state
+                .ocr_models
+                .remove_models()
+                .and_then(|dto| serde_json::to_value(dto).map_err(|e| e.to_string()))
+        }
         "trigger_capture" => {
             tray::hide_tray_popup(app);
             commands::start_capture_overlay(app).map(|()| Value::Null)
@@ -1382,6 +1397,9 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
             check_for_updates,
             install_update,
             open_releases_page,
+            get_ocr_model_status,
+            download_ocr_models,
+            remove_ocr_models,
             trigger_capture,
             trigger_pin_clipboard,
             trigger_scroll_capture,
@@ -1518,7 +1536,7 @@ pub fn run_tray_worker(args: TrayWorkerArgs) -> i32 {
                 }})();"
             );
 
-            let window = WebviewWindowBuilder::new(
+            let mut tray_builder = WebviewWindowBuilder::new(
                 app,
                 TRAY_POPUP_LABEL,
                 WebviewUrl::App("index.html?view=tray".into()),
@@ -1527,15 +1545,36 @@ pub fn run_tray_worker(args: TrayWorkerArgs) -> i32 {
             .inner_size(TRAY_POPUP_WIDTH, f64::from(args.height))
             .resizable(false)
             .decorations(false)
-            .transparent(true)
             .shadow(true)
             .always_on_top(true)
             .skip_taskbar(true)
             .visible(false)
             .incognito(true)
-            .initialization_script(&init_script)
-            .build()
-            .map_err(|err| format!("failed to build ephemeral tray popover window: {err}"))?;
+            .initialization_script(&init_script);
+
+            #[cfg(target_os = "macos")]
+            {
+                tray_builder = tray_builder.transparent(true);
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                let dark_bg = match initial_cfg.core.theme {
+                    ThemeSetting::Dark => true,
+                    ThemeSetting::Light => false,
+                    ThemeSetting::System => tray::is_os_apps_dark_mode(),
+                };
+                let bg = if dark_bg {
+                    tauri::window::Color(0x2B, 0x2B, 0x2B, 0xFF)
+                } else {
+                    tauri::window::Color(0xF9, 0xF9, 0xF9, 0xFF)
+                };
+                tray_builder = tray_builder.background_color(bg);
+            }
+
+            let window = tray_builder
+                .build()
+                .map_err(|err| format!("failed to build ephemeral tray popover window: {err}"))?;
 
             let _ = window.set_position(PhysicalPosition::new(args.x, args.y));
             let _ = window.show();
@@ -1597,6 +1636,9 @@ pub fn run_tray_worker(args: TrayWorkerArgs) -> i32 {
             check_for_updates,
             install_update,
             open_releases_page,
+            get_ocr_model_status,
+            download_ocr_models,
+            remove_ocr_models,
             trigger_capture,
             trigger_pin_clipboard,
             trigger_scroll_capture,
@@ -1872,6 +1914,36 @@ async fn open_releases_page(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<(), S
     .await
     .map_err(|e| format!("rpc join error: {e}"))??;
     Ok(())
+}
+
+#[tauri::command]
+async fn get_ocr_model_status(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<OcrModelStatusDto, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("get_ocr_model_status", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn download_ocr_models(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<OcrModelStatusDto, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("download_ocr_models", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn remove_ocr_models(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<OcrModelStatusDto, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("remove_ocr_models", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
 }
 
 #[tauri::command]

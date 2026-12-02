@@ -10,9 +10,9 @@ use pinex_core::config::PinScrollAction;
 use pinex_core::geometry::{DisplayInfo, RectI32};
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_native_ui::{
-    CaptureCommitAction, NativeUiCallback, NativeUiEvent, OcrPanelAction, OcrPanelCallback,
-    OcrPanelStatus, PinContextAction, PinId, ScrollHudCallback, ScrollHudSnapshot, UiLocale,
-    UiTheme,
+    CaptureCommitAction, FeedbackToastKind, FeedbackToastPayload, NativeUiCallback, NativeUiEvent,
+    OcrPanelAction, OcrPanelCallback, OcrPanelStatus, PinContextAction, PinId, ScrollHudCallback,
+    ScrollHudSnapshot, UiLocale, UiTheme, hud_labels,
 };
 use tauri::{AppHandle, Manager};
 
@@ -33,6 +33,8 @@ thread_local! {
         const { RefCell::new(None) };
     static MAC_OCR_PANEL: RefCell<Option<pinex_native_ui::macos::PinexOcrPanel>> =
         const { RefCell::new(None) };
+    static MAC_FEEDBACK_TOAST: RefCell<Option<pinex_native_ui::macos::PinexFeedbackToast>> =
+        const { RefCell::new(None) };
 }
 
 #[cfg(target_os = "windows")]
@@ -44,6 +46,8 @@ thread_local! {
     static WIN_SCROLL_HUD: RefCell<Option<pinex_native_ui::windows::ScrollHudHwnd>> =
         const { RefCell::new(None) };
     static WIN_OCR_PANEL: RefCell<Option<pinex_native_ui::windows::OcrResultHwnd>> =
+        const { RefCell::new(None) };
+    static WIN_FEEDBACK_TOAST: RefCell<Option<pinex_native_ui::windows::FeedbackToastHwnd>> =
         const { RefCell::new(None) };
 }
 
@@ -549,6 +553,185 @@ pub fn close_ocr_panel(app: &AppHandle) {
     }
 }
 
+/// Displays a transient native zero-WebView feedback toast near `payload.anchor_region`.
+pub fn show_feedback_toast(app: &AppHandle, state: &HostState, payload: FeedbackToastPayload) {
+    let theme = state.resolve_ui_theme();
+    let screen_bounds = resolve_screen_bounds_for_region(state, payload.anchor_region);
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                return;
+            };
+            MAC_FEEDBACK_TOAST.with(|slot| {
+                if let Some(existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+                match pinex_native_ui::macos::PinexFeedbackToast::show(
+                    mtm,
+                    payload,
+                    screen_bounds,
+                    theme,
+                ) {
+                    Ok(toast) => {
+                        *slot.borrow_mut() = Some(toast);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "failed to show macOS feedback toast");
+                    }
+                }
+            });
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            WIN_FEEDBACK_TOAST.with(|slot| {
+                if let Some(mut existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+                match pinex_native_ui::windows::FeedbackToastHwnd::show(
+                    payload,
+                    screen_bounds,
+                    theme,
+                ) {
+                    Ok(toast) => {
+                        *slot.borrow_mut() = Some(toast);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "failed to show Windows feedback toast");
+                    }
+                }
+            });
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, theme, screen_bounds, payload);
+    }
+}
+
+fn resolve_screen_bounds_for_region(state: &HostState, region: RectI32) -> RectI32 {
+    state
+        .capture_backend()
+        .list_displays()
+        .ok()
+        .and_then(|displays| {
+            let cx = region.x + region.width / 2;
+            let cy = region.y + region.height / 2;
+            displays
+                .iter()
+                .find(|d| {
+                    cx >= d.bounds.x
+                        && cy >= d.bounds.y
+                        && cx < d.bounds.right()
+                        && cy < d.bounds.bottom()
+                })
+                .or_else(|| displays.first())
+                .map(|d| d.bounds)
+        })
+        .unwrap_or_else(|| RectI32::new(0, 0, 1440, 900))
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+pub fn notify_copy_image_result(
+    app: &AppHandle,
+    state: &HostState,
+    region: RectI32,
+    image: &RgbaBuffer,
+    result: &Result<(), String>,
+) {
+    let labels = hud_labels(state.resolve_ui_locale());
+    let payload = match result {
+        Ok(()) => FeedbackToastPayload {
+            title: labels.toast_copied.clone(),
+            detail: Some(format!("{} \u{00D7} {}", image.width(), image.height())),
+            kind: FeedbackToastKind::Success,
+            anchor_region: region,
+        },
+        Err(err) => FeedbackToastPayload {
+            title: labels.toast_copy_failed.clone(),
+            detail: Some(err.clone()),
+            kind: FeedbackToastKind::Error,
+            anchor_region: region,
+        },
+    };
+    show_feedback_toast(app, state, payload);
+}
+
+pub fn notify_save_path_result(
+    app: &AppHandle,
+    state: &HostState,
+    region: RectI32,
+    is_save_as: bool,
+    result: Result<&std::path::Path, &str>,
+) {
+    let labels = hud_labels(state.resolve_ui_locale());
+    let payload = match result {
+        Ok(path) => {
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string);
+            FeedbackToastPayload {
+                title: if is_save_as {
+                    labels.toast_saved_as.clone()
+                } else {
+                    labels.toast_saved.clone()
+                },
+                detail: file_name,
+                kind: FeedbackToastKind::Success,
+                anchor_region: region,
+            }
+        }
+        Err(err) => FeedbackToastPayload {
+            title: labels.toast_save_failed.clone(),
+            detail: Some(err.to_string()),
+            kind: FeedbackToastKind::Error,
+            anchor_region: region,
+        },
+    };
+    show_feedback_toast(app, state, payload);
+}
+
+fn notify_copy_hex_result(
+    app: &AppHandle,
+    state: &HostState,
+    anchor_region: RectI32,
+    hex: &str,
+    result: &Result<(), String>,
+) {
+    let labels = hud_labels(state.resolve_ui_locale());
+    let payload = match result {
+        Ok(()) => FeedbackToastPayload {
+            title: labels.toast_color_copied.clone(),
+            detail: Some(hex.to_string()),
+            kind: parse_hex_rgb(hex).map_or(FeedbackToastKind::Success, FeedbackToastKind::ColorSwatch),
+            anchor_region,
+        },
+        Err(err) => FeedbackToastPayload {
+            title: labels.toast_copy_failed.clone(),
+            detail: Some(err.clone()),
+            kind: FeedbackToastKind::Error,
+            anchor_region,
+        },
+    };
+    show_feedback_toast(app, state, payload);
+}
+
 /// Closes any currently open native capture overlay on the OS main thread.
 pub fn close_capture_overlay(app: &AppHandle) {
     #[cfg(target_os = "macos")]
@@ -896,20 +1079,29 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
             close_capture_overlay(app);
             match action {
                 CaptureCommitAction::Copy => {
-                    if let Err(err) = state.copy_image(&image, "capture") {
+                    let res = state.copy_image(&image, "capture");
+                    if let Err(ref err) = res {
                         tracing::warn!(error = %err, "failed to copy captured image");
                     }
+                    notify_copy_image_result(app, &state, region, &image, &res);
                 }
                 CaptureCommitAction::Save => {
                     let copy_also = state
                         .get_config()
                         .map(|c| c.core.capture.copy_on_finish)
                         .unwrap_or(true);
-                    if let Err(err) = state.save_image(&image, "capture") {
-                        tracing::warn!(error = %err, "failed to save captured image");
-                    }
-                    if copy_also {
-                        let _ = state.copy_image_without_history(&image);
+                    let res = state.save_image(&image, "capture");
+                    match &res {
+                        Ok(path) => {
+                            if copy_also {
+                                let _ = state.copy_image_without_history(&image);
+                            }
+                            notify_save_path_result(app, &state, region, false, Ok(path.as_path()));
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to save captured image");
+                            notify_save_path_result(app, &state, region, false, Err(err.as_str()));
+                        }
                     }
                 }
                 CaptureCommitAction::SaveAs => {
@@ -923,14 +1115,28 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
                         .name("pinex-save-as".to_string())
                         .spawn(move || {
                             match shared.save_image_as(&image, "capture") {
-                                Ok(Some(_)) => {
+                                Ok(Some(saved)) => {
                                     if copy_also {
                                         let _ = shared.copy_image_without_history(&image);
                                     }
+                                    notify_save_path_result(
+                                        &app_handle,
+                                        &shared,
+                                        region,
+                                        true,
+                                        Ok(std::path::Path::new(&saved.path)),
+                                    );
                                 }
                                 Ok(None) => {}
                                 Err(err) => {
                                     tracing::warn!(error = %err, "failed to save capture via Save As");
+                                    notify_save_path_result(
+                                        &app_handle,
+                                        &shared,
+                                        region,
+                                        true,
+                                        Err(err.as_str()),
+                                    );
                                 }
                             }
                             tray::refresh_tray_status(&app_handle);
@@ -951,14 +1157,22 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
                     commands::toggle_recording_action(app, Some(region));
                 }
                 CaptureCommitAction::CopyHexColor(hex) => {
-                    let _ = state.copy_text(&hex);
+                    let res = state.copy_text(&hex);
+                    notify_copy_hex_result(app, &state, region, &hex, &res);
                 }
             }
             tray::refresh_tray_status(app);
         }
-        NativeUiEvent::CaptureHexColorCopied { hex, .. } => {
-            let _ = state.copy_text(&hex);
+        NativeUiEvent::CaptureHexColorCopied { hex, point } => {
+            let res = state.copy_text(&hex);
             close_capture_overlay(app);
+            notify_copy_hex_result(
+                app,
+                &state,
+                RectI32::new(point.x.saturating_sub(24), point.y.saturating_sub(24), 48, 48),
+                &hex,
+                &res,
+            );
             tray::refresh_tray_status(app);
         }
         NativeUiEvent::CaptureCancelled => {
@@ -1005,28 +1219,49 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
                     update_pin_window_image(app, pin_id, bounds, updated_image.clone());
                     match action {
                         CaptureCommitAction::Copy => {
-                            if let Err(err) = state.copy_image(&updated_image, "pin-annotate") {
+                            let res = state.copy_image(&updated_image, "pin-annotate");
+                            if let Err(ref err) = res {
                                 tracing::warn!(
                                     pin_id,
                                     error = %err,
                                     "failed to copy annotated pin image"
                                 );
                             }
+                            notify_copy_image_result(app, &state, bounds, &updated_image, &res);
                         }
                         CaptureCommitAction::Save => {
                             let copy_also = state
                                 .get_config()
                                 .map(|c| c.core.capture.copy_on_finish)
                                 .unwrap_or(true);
-                            if let Err(err) = state.save_image(&updated_image, "pin-annotate") {
-                                tracing::warn!(
-                                    pin_id,
-                                    error = %err,
-                                    "failed to save annotated pin image"
-                                );
-                            }
-                            if copy_also {
-                                let _ = state.copy_image_without_history(&updated_image);
+                            let res = state.save_image(&updated_image, "pin-annotate");
+                            match &res {
+                                Ok(path) => {
+                                    if copy_also {
+                                        let _ = state.copy_image_without_history(&updated_image);
+                                    }
+                                    notify_save_path_result(
+                                        app,
+                                        &state,
+                                        bounds,
+                                        false,
+                                        Ok(path.as_path()),
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        pin_id,
+                                        error = %err,
+                                        "failed to save annotated pin image"
+                                    );
+                                    notify_save_path_result(
+                                        app,
+                                        &state,
+                                        bounds,
+                                        false,
+                                        Err(err.as_str()),
+                                    );
+                                }
                             }
                         }
                         CaptureCommitAction::SaveAs => {
@@ -1040,11 +1275,18 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
                                 .name("pinex-pin-annotate-save-as".to_string())
                                 .spawn(move || {
                                     match shared.save_image_as(&updated_image, "pin-annotate") {
-                                        Ok(Some(_)) => {
+                                        Ok(Some(saved)) => {
                                             if copy_also {
                                                 let _ = shared
                                                     .copy_image_without_history(&updated_image);
                                             }
+                                            notify_save_path_result(
+                                                &app_handle,
+                                                &shared,
+                                                bounds,
+                                                true,
+                                                Ok(std::path::Path::new(&saved.path)),
+                                            );
                                         }
                                         Ok(None) => {}
                                         Err(err) => {
@@ -1052,6 +1294,13 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
                                                 pin_id,
                                                 error = %err,
                                                 "failed to save annotated pin image via Save As"
+                                            );
+                                            notify_save_path_result(
+                                                &app_handle,
+                                                &shared,
+                                                bounds,
+                                                true,
+                                                Err(err.as_str()),
                                             );
                                         }
                                     }
@@ -1062,7 +1311,8 @@ pub fn handle_native_ui_event(app: &AppHandle, event: NativeUiEvent) {
                             spawn_ocr_job(app.clone(), Arc::clone(&state), bounds, updated_image);
                         }
                         CaptureCommitAction::CopyHexColor(hex) => {
-                            let _ = state.copy_text(&hex);
+                            let res = state.copy_text(&hex);
+                            notify_copy_hex_result(app, &state, bounds, &hex, &res);
                         }
                         CaptureCommitAction::Pin
                         | CaptureCommitAction::ScrollCapture
@@ -1164,11 +1414,18 @@ fn spawn_ocr_job(app: AppHandle, state: Arc<HostState>, region: RectI32, image: 
                         (false, false) => format!("{text_body}\n\n[QR]\n{qr_body}"),
                         (true, true) => String::new(),
                     };
+                    let engine_label = match resp.engine_used.as_str() {
+                        "ppocr-v5" => "PP-OCRv5".to_string(),
+                        "winrt" => "WinRT".to_string(),
+                        "apple-vision" => "Vision".to_string(),
+                        other => other.to_string(),
+                    };
                     if combined.trim().is_empty() {
                         update_ocr_panel(
                             &app,
                             OcrPanelStatus::Empty {
                                 elapsed_ms: resp.elapsed_ms,
+                                engine_label,
                             },
                             None,
                         );
@@ -1180,6 +1437,7 @@ fn spawn_ocr_job(app: AppHandle, state: Arc<HostState>, region: RectI32, image: 
                                 line_count: resp.blocks.len(),
                                 qr_count: resp.qr_codes.len(),
                                 elapsed_ms: resp.elapsed_ms,
+                                engine_label,
                                 copied: true,
                             },
                             Some(combined),
@@ -1203,39 +1461,69 @@ fn handle_pin_context_action(
 ) {
     match action {
         PinContextAction::Copy => {
-            let baked = state
-                .pin_manager
-                .lock()
-                .ok()
-                .and_then(|mut pins| pins.get_mut(pin_id)?.render_baked_rgba().ok());
-            if let Some(img) = baked {
-                let _ = state.copy_image(&img, "pin");
+            let baked = state.pin_manager.lock().ok().and_then(|mut pins| {
+                let pin = pins.get_mut(pin_id)?;
+                let bounds = pin.bounds;
+                let img = pin.render_baked_rgba().ok()?;
+                Some((bounds, img))
+            });
+            if let Some((bounds, img)) = baked {
+                let res = state.copy_image(&img, "pin");
+                notify_copy_image_result(app, state, bounds, &img, &res);
             }
         }
         PinContextAction::Save => {
-            let baked = state
-                .pin_manager
-                .lock()
-                .ok()
-                .and_then(|mut pins| pins.get_mut(pin_id)?.render_baked_rgba().ok());
-            if let Some(img) = baked {
-                let _ = state.save_image(&img, "pin");
+            let baked = state.pin_manager.lock().ok().and_then(|mut pins| {
+                let pin = pins.get_mut(pin_id)?;
+                let bounds = pin.bounds;
+                let img = pin.render_baked_rgba().ok()?;
+                Some((bounds, img))
+            });
+            if let Some((bounds, img)) = baked {
+                match state.save_image(&img, "pin") {
+                    Ok(path) => {
+                        notify_save_path_result(app, state, bounds, false, Ok(path.as_path()));
+                    }
+                    Err(err) => {
+                        notify_save_path_result(app, state, bounds, false, Err(err.as_str()));
+                    }
+                }
             }
         }
         PinContextAction::SaveAs => {
-            let baked = state
-                .pin_manager
-                .lock()
-                .ok()
-                .and_then(|mut pins| pins.get_mut(pin_id)?.render_baked_rgba().ok());
-            if let Some(img) = baked {
+            let baked = state.pin_manager.lock().ok().and_then(|mut pins| {
+                let pin = pins.get_mut(pin_id)?;
+                let bounds = pin.bounds;
+                let img = pin.render_baked_rgba().ok()?;
+                Some((bounds, img))
+            });
+            if let Some((bounds, img)) = baked {
                 let app_handle = app.clone();
                 let shared = Arc::clone(state);
                 let _ = thread::Builder::new()
                     .name("pinex-pin-save-as".to_string())
                     .spawn(move || {
-                        if let Err(err) = shared.save_image_as(&img, "pin") {
-                            tracing::warn!(pin_id, error = %err, "failed to save pin via Save As");
+                        match shared.save_image_as(&img, "pin") {
+                            Ok(Some(saved)) => {
+                                notify_save_path_result(
+                                    &app_handle,
+                                    &shared,
+                                    bounds,
+                                    true,
+                                    Ok(std::path::Path::new(&saved.path)),
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::warn!(pin_id, error = %err, "failed to save pin via Save As");
+                                notify_save_path_result(
+                                    &app_handle,
+                                    &shared,
+                                    bounds,
+                                    true,
+                                    Err(err.as_str()),
+                                );
+                            }
                         }
                         tray::refresh_tray_status(&app_handle);
                     });

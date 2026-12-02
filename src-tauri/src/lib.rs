@@ -5,6 +5,7 @@ pub mod autostart;
 pub mod cli;
 pub mod commands;
 pub mod native_bridge;
+pub mod ocr_models;
 pub mod save_dialog;
 pub mod settings_worker;
 pub mod state;
@@ -147,6 +148,9 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             commands::check_for_updates,
             commands::install_update,
             commands::open_releases_page,
+            commands::get_ocr_model_status,
+            commands::download_ocr_models,
+            commands::remove_ocr_models,
             commands::trigger_capture,
             commands::trigger_pin_clipboard,
             commands::trigger_scroll_capture,

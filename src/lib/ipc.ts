@@ -9,6 +9,7 @@ import type {
   HotkeyActionKey,
   HotkeyConflictError,
   MemorySnapshot,
+  OcrModelStatusDto,
   PermissionKind,
   PermissionStatus,
   PinSummary,
@@ -215,6 +216,7 @@ export function createDefaultConfig(platform: PlatformOs = "macos"): AppConfig {
       preferred_languages: ["zh-Hans", "en-US"],
       worker_idle_ttl_secs: 15,
       detect_qr: true,
+      engine: "auto",
     },
     scroll: {
       mode: "manual",
@@ -295,6 +297,8 @@ interface MockState {
   recordWorkerRunning: boolean;
   updateStatus: UpdateStatusDto;
   updateDirty: boolean;
+  ocrModelStatus: OcrModelStatusDto;
+  ocrModelDirty: boolean;
   occupiedHotkeys: Set<string>;
   lastCopiedHistoryId: string | null;
   lastRevealedHistoryId: string | null;
@@ -364,6 +368,53 @@ function resolveMockPermissions(): PermissionStatus {
   };
 }
 
+function resolveInitialMockOcrModel(os: PlatformOs): OcrModelStatusDto {
+  const supported = os === "windows";
+  const modelDir = supported
+    ? "C:\\Users\\demo\\AppData\\Roaming\\pinex\\models\\ocr\\ppocr-v5"
+    : "~/Library/Application Support/io.github.nexusyyan.pinex/models/ocr/ppocr-v5";
+  const base: OcrModelStatusDto = {
+    supported,
+    phase: "not_installed",
+    installed: false,
+    installed_bytes: 0,
+    downloaded_bytes: 0,
+    total_bytes: null,
+    current_file: null,
+    error: null,
+    model_dir: modelDir,
+  };
+  if (typeof window !== "undefined") {
+    const override = resolveQueryOverrides(window.location.search).ocrModel;
+    if (override === "installed") {
+      return {
+        ...base,
+        phase: "installed",
+        installed: true,
+        installed_bytes: 40_740_000,
+        downloaded_bytes: 40_740_000,
+      };
+    }
+    if (override === "downloading") {
+      return {
+        ...base,
+        phase: "downloading",
+        downloaded_bytes: 21_500_000,
+        total_bytes: 36_339_348,
+        current_file: "ch_PP-OCRv5_rec_mobile.onnx",
+      };
+    }
+    if (override === "error") {
+      return {
+        ...base,
+        phase: "error",
+        error: "SHA-256 verification failed: connection reset by peer",
+      };
+    }
+  }
+  return base;
+}
+
 function createInitialMockState(): MockState {
   const os = resolveMockPlatform();
   return {
@@ -415,6 +466,8 @@ function createInitialMockState(): MockState {
     recordWorkerRunning: false,
     updateStatus: resolveInitialMockUpdate(),
     updateDirty: false,
+    ocrModelStatus: resolveInitialMockOcrModel(os),
+    ocrModelDirty: false,
     occupiedHotkeys: new Set<string>(),
     lastCopiedHistoryId: null,
     lastRevealedHistoryId: null,
@@ -947,6 +1000,59 @@ export async function openReleasesPage(): Promise<void> {
   } else if (typeof window !== "undefined") {
     window.open("https://github.com/Nexusyyan/pinex/releases", "_blank", "noopener,noreferrer");
   }
+}
+
+export async function getOcrModelStatus(): Promise<OcrModelStatusDto> {
+  if (isTauriRuntime()) {
+    return await invoke<OcrModelStatusDto>("get_ocr_model_status");
+  }
+  const os = resolveMockPlatform();
+  if (!mockState.ocrModelDirty) {
+    mockState.ocrModelStatus = resolveInitialMockOcrModel(os);
+  }
+  return structuredClone(mockState.ocrModelStatus);
+}
+
+export async function downloadOcrModels(): Promise<OcrModelStatusDto> {
+  if (isTauriRuntime()) {
+    return await invoke<OcrModelStatusDto>("download_ocr_models");
+  }
+  const os = resolveMockPlatform();
+  if (os !== "windows") {
+    throw new Error("Enhanced PP-OCRv5 pack is only required on Windows");
+  }
+  mockState.ocrModelDirty = true;
+  mockState.ocrModelStatus = {
+    ...mockState.ocrModelStatus,
+    supported: true,
+    phase: "installed",
+    installed: true,
+    installed_bytes: 40_740_000,
+    downloaded_bytes: 40_740_000,
+    total_bytes: 36_339_348,
+    current_file: null,
+    error: null,
+  };
+  return structuredClone(mockState.ocrModelStatus);
+}
+
+export async function removeOcrModels(): Promise<OcrModelStatusDto> {
+  if (isTauriRuntime()) {
+    return await invoke<OcrModelStatusDto>("remove_ocr_models");
+  }
+  const os = resolveMockPlatform();
+  mockState.ocrModelDirty = true;
+  mockState.ocrModelStatus = {
+    ...resolveInitialMockOcrModel(os),
+    phase: "not_installed",
+    installed: false,
+    installed_bytes: 0,
+    downloaded_bytes: 0,
+    total_bytes: null,
+    current_file: null,
+    error: null,
+  };
+  return structuredClone(mockState.ocrModelStatus);
 }
 
 export async function triggerScrollCapture(): Promise<void> {

@@ -14,9 +14,11 @@ import {
   closeAllPins,
   closeSettingsWindow,
   copyHistoryOriginal,
+  downloadOcrModels,
   getConfig,
   getHistoryItems,
   getMemoryStats,
+  getOcrModelStatus,
   getPlatformInfo,
   getUpdateStatus,
   installUpdate,
@@ -28,6 +30,7 @@ import {
   quitApp,
   relaunchApp,
   releaseIdlePinCaches,
+  removeOcrModels,
   requestPermission,
   revealAppInFinder,
   revealHistoryItem,
@@ -42,6 +45,7 @@ import type {
   HotkeyActionKey,
   HotkeyConflictError,
   MemorySnapshot,
+  OcrModelStatusDto,
   PermissionKind,
   PermissionStatus,
   PinSummary,
@@ -120,6 +124,7 @@ function SettingsApp({
   const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
   const [permissions, setPermissions] = useState<PermissionStatus | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto | null>(null);
+  const [ocrModelStatus, setOcrModelStatus] = useState<OcrModelStatusDto | null>(null);
   const [memory, setMemory] = useState<MemorySnapshot | null>(null);
   const [pins, setPins] = useState<PinSummary[]>([]);
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
@@ -200,13 +205,14 @@ function SettingsApp({
     try {
       const info = await getPlatformInfo();
       const osHint = queryOverrides.platform ?? info.os;
-      const [cfg, perms, mem, activePins, history, upd] = await Promise.all([
+      const [cfg, perms, mem, activePins, history, upd, ocrModel] = await Promise.all([
         getConfig(osHint),
         checkPermissions(),
         getMemoryStats(),
         listActivePins(),
         getHistoryItems(),
         getUpdateStatus(),
+        getOcrModelStatus(),
       ]);
       setPlatformInfo(info);
       setConfig(cfg);
@@ -215,6 +221,7 @@ function SettingsApp({
       setPins(activePins);
       setHistoryItems(history);
       setUpdateStatus(upd);
+      setOcrModelStatus(ocrModel);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setLoadError(msg);
@@ -444,6 +451,54 @@ function SettingsApp({
   const handleOpenReleases = useCallback(() => {
     void openReleasesPage();
   }, []);
+
+  const prevOcrModelPhaseRef = useRef<string | null>(null);
+
+  const handleDownloadOcrModels = useCallback(() => {
+    void downloadOcrModels()
+      .then((next) => {
+        setOcrModelStatus(next);
+        if (next.phase === "installed") {
+          showToast(t("ocrScroll.modelInstalledToast"));
+        }
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(msg);
+      });
+  }, [showToast, t]);
+
+  const handleRemoveOcrModels = useCallback(() => {
+    void removeOcrModels()
+      .then((next) => {
+        setOcrModelStatus(next);
+        showToast(t("ocrScroll.modelRemovedToast"));
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(msg);
+      });
+  }, [showToast, t]);
+
+  useEffect(() => {
+    const phase = ocrModelStatus?.phase;
+    const prevPhase = prevOcrModelPhaseRef.current;
+    prevOcrModelPhaseRef.current = phase ?? null;
+
+    if (prevPhase === "downloading" && phase === "installed") {
+      showToast(t("ocrScroll.modelInstalledToast"));
+    }
+
+    if (phase !== "downloading") {
+      return;
+    }
+    const id = window.setInterval(() => {
+      void getOcrModelStatus()
+        .then((next) => setOcrModelStatus(next))
+        .catch(() => {});
+    }, 350);
+    return () => window.clearInterval(id);
+  }, [ocrModelStatus?.phase, showToast, t]);
 
   useEffect(() => {
     const phase = updateStatus?.phase;
@@ -761,8 +816,11 @@ function SettingsApp({
               <OcrScrollView
                 config={config}
                 platform={effectivePlatform}
+                ocrModelStatus={ocrModelStatus}
                 t={t}
                 onUpdateConfig={handleUpdateConfig}
+                onDownloadOcrModels={handleDownloadOcrModels}
+                onRemoveOcrModels={handleRemoveOcrModels}
               />
             ) : null}
 
