@@ -143,15 +143,16 @@ impl MacosVisionEngine {
 
         // Fall back to pure-Rust rqrr if Vision did not decode a small synthetic QR code.
         if request.detect_qr && qr_codes.is_empty()
-            && let Ok(fallback) = crate::qr::decode_qr_from_png(&request.png_bytes)
+            && let Ok(rgba) = request.decode_rgba()
         {
-            qr_codes = fallback;
+            qr_codes = crate::qr::decode_qr_from_rgba(&rgba);
         }
 
         Ok(OcrResponse {
             blocks,
             qr_codes,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            engine_used: "apple-vision".to_string(),
         })
     }
 }
@@ -163,25 +164,33 @@ impl Default for MacosVisionEngine {
 }
 
 /// Pads small tight crops with a quiet border matching the corner pixel color so Apple Vision
-/// never clips glyphs touching the crop edge (large screenshots pass through zero-copy).
+/// never clips glyphs touching the crop edge (large PNG screenshots pass through zero-copy).
 fn prepare_vision_input_png(request: &OcrRequest) -> Cow<'_, [u8]> {
-    if request.width >= 200 && request.height >= 96 {
+    if matches!(request.image_format, crate::protocol::OcrImageFormat::Png)
+        && request.width >= 200
+        && request.height >= 96
+    {
         return Cow::Borrowed(&request.png_bytes);
     }
-    let Ok(dyn_img) = image::load_from_memory(&request.png_bytes) else {
+    let Ok(src) = request.decode_rgba() else {
         return Cow::Borrowed(&request.png_bytes);
     };
-    let src = dyn_img.to_rgba8();
     let (w, h) = src.dimensions();
     if w == 0 || h == 0 {
         return Cow::Borrowed(&request.png_bytes);
     }
-    let bg = *src.get_pixel(0, 0);
-    let pad = 28u32;
-    let mut padded = RgbaImage::from_pixel(w + pad * 2, h + pad * 2, bg);
-    image::imageops::overlay(&mut padded, &src, i64::from(pad), i64::from(pad));
+    let needs_pad = w < 200 || h < 96;
+    let out_img = if needs_pad {
+        let bg = *src.get_pixel(0, 0);
+        let pad = 28u32;
+        let mut padded = RgbaImage::from_pixel(w + pad * 2, h + pad * 2, bg);
+        image::imageops::overlay(&mut padded, &src, i64::from(pad), i64::from(pad));
+        padded
+    } else {
+        src
+    };
     let mut out = Vec::new();
-    if padded
+    if out_img
         .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
         .is_ok()
     {

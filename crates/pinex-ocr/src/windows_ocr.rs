@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use image::imageops::FilterType;
+use image::{Rgba, RgbaImage};
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
@@ -12,6 +13,96 @@ use windows::core::HSTRING;
 
 use crate::protocol::{OcrRequest, OcrResponse, OcrTextBlock};
 use crate::{OcrError, compute_clamped_ocr_dimensions, format_ocr_words_cjk_aware};
+
+/// Metadata describing WinRT preprocessing transforms so detected boxes map back accurately.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WinrtPrepTransform {
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub scaled_w: u32,
+    pub scaled_h: u32,
+    pub pad: u32,
+}
+
+/// Prepares an `RgbaImage` for Windows WinRT `OcrEngine`:
+/// - Upscales small UI/terminal text crops (2x CatmullRom) so tiny glyphs enter WinRT's accurate range.
+/// - Clamps oversized captures to `max_dim` (`OcrEngine::MaxImageDimension`).
+/// - Adds a quiet border matching corner background pixels so WinRT never drops edge glyphs.
+pub(crate) fn prepare_winrt_rgba(
+    src: &RgbaImage,
+    max_dim: u32,
+) -> (RgbaImage, WinrtPrepTransform) {
+    let (orig_w, orig_h) = src.dimensions();
+    if orig_w == 0 || orig_h == 0 {
+        return (
+            src.clone(),
+            WinrtPrepTransform {
+                orig_w,
+                orig_h,
+                scaled_w: orig_w,
+                scaled_h: orig_h,
+                pad: 0,
+            },
+        );
+    }
+
+    let safe_max = max_dim.max(256);
+    let pad: u32 = if orig_w < 320 || orig_h < 180 { 20 } else { 12 };
+    let usable_max = safe_max.saturating_sub(pad * 2).max(64);
+
+    // Upscale tiny text snippets by 2x (clamped to usable_max) so WinRT does not drop small fonts.
+    let needs_upscale = (orig_h < 140 || orig_w.min(orig_h) < 100)
+        && orig_w.saturating_mul(2) <= usable_max
+        && orig_h.saturating_mul(2) <= usable_max;
+
+    let resized = if needs_upscale {
+        image::imageops::resize(src, orig_w * 2, orig_h * 2, FilterType::CatmullRom)
+    } else if let Some((next_w, next_h)) =
+        compute_clamped_ocr_dimensions(orig_w, orig_h, usable_max)
+    {
+        image::imageops::resize(src, next_w, next_h, FilterType::Triangle)
+    } else {
+        src.clone()
+    };
+
+    let (scaled_w, scaled_h) = resized.dimensions();
+    let bg = sample_border_bg_pixel(&resized);
+    let mut padded = RgbaImage::from_pixel(scaled_w + pad * 2, scaled_h + pad * 2, bg);
+    image::imageops::overlay(&mut padded, &resized, i64::from(pad), i64::from(pad));
+
+    (
+        padded,
+        WinrtPrepTransform {
+            orig_w,
+            orig_h,
+            scaled_w,
+            scaled_h,
+            pad,
+        },
+    )
+}
+
+fn sample_border_bg_pixel(img: &RgbaImage) -> Rgba<u8> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Rgba([255, 255, 255, 255]);
+    }
+    let corners = [
+        *img.get_pixel(0, 0),
+        *img.get_pixel(w - 1, 0),
+        *img.get_pixel(0, h - 1),
+        *img.get_pixel(w - 1, h - 1),
+    ];
+    let mut r = 0u32;
+    let mut g = 0u32;
+    let mut b = 0u32;
+    for px in corners {
+        r += u32::from(px[0]);
+        g += u32::from(px[1]);
+        b += u32::from(px[2]);
+    }
+    Rgba([(r / 4) as u8, (g / 4) as u8, (b / 4) as u8, 255])
+}
 
 struct ComMtaGuard {
     initialized: bool,
@@ -54,37 +145,57 @@ impl WindowsOcrEngine {
     }
 
     pub fn recognize(&mut self, request: &OcrRequest) -> Result<OcrResponse, OcrError> {
-        if request.png_bytes.is_empty() {
-            return Err(OcrError::Backend("empty image payload".to_string()));
-        }
-
         let started = Instant::now();
-        let engine = self.get_or_create_engine(&request.languages)?;
+        let rgba = request.decode_rgba()?;
+        let (blocks, qr_codes) = std::thread::scope(|scope| {
+            let qr_handle = if request.detect_qr {
+                Some(scope.spawn(|| crate::qr::decode_qr_from_rgba(&rgba)))
+            } else {
+                None
+            };
+            let ocr_res = self.recognize_rgba(&rgba, &request.languages);
+            let qr = qr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            ocr_res.map(|b| (b, qr))
+        })?;
 
-        let mut dyn_img = image::load_from_memory(&request.png_bytes)
-            .map_err(|err| OcrError::Backend(format!("failed to decode PNG for WinRT OCR: {err}")))?;
+        Ok(OcrResponse {
+            blocks,
+            qr_codes,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            engine_used: "winrt".to_string(),
+        })
+    }
 
-        // Respect WinRT OcrEngine::MaxImageDimension() so 4K/ultrawide captures never fail.
-        if let Ok(max_dim) = OcrEngine::MaxImageDimension()
-            && let Some((next_w, next_h)) =
-                compute_clamped_ocr_dimensions(dyn_img.width(), dyn_img.height(), max_dim)
-        {
-            dyn_img = dyn_img.resize_exact(next_w, next_h, FilterType::Triangle);
-        }
-
-        let rgba = dyn_img.to_rgba8();
-        let (width, height) = rgba.dimensions();
-        if width == 0 || height == 0 {
+    /// Runs WinRT OCR directly on an already-decoded `RgbaImage` with small-text upscaling and padding.
+    pub fn recognize_rgba(
+        &mut self,
+        rgba: &RgbaImage,
+        languages: &[String],
+    ) -> Result<Vec<OcrTextBlock>, OcrError> {
+        if rgba.width() == 0 || rgba.height() == 0 {
             return Err(OcrError::Backend("image has zero dimensions".to_string()));
         }
 
+        let engine = self.get_or_create_engine(languages)?;
+        let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600);
+        let (prepared, prep) = prepare_winrt_rgba(rgba, max_dim);
+        let (width, height) = prepared.dimensions();
+
         // Convert RGBA8 to BGRA8 required by WinRT SoftwareBitmap.
-        let mut bgra = Vec::with_capacity(rgba.as_raw().len());
-        for px in rgba.as_raw().as_chunks::<4>().0 {
-            bgra.push(px[2]);
-            bgra.push(px[1]);
-            bgra.push(px[0]);
-            bgra.push(px[3]);
+        let src_raw = prepared.as_raw();
+        let mut bgra = vec![0u8; src_raw.len()];
+        for (dst, px) in bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_raw.as_chunks::<4>().0.iter())
+        {
+            dst[0] = px[2];
+            dst[1] = px[1];
+            dst[2] = px[0];
+            dst[3] = px[3];
         }
 
         let writer = DataWriter::new()
@@ -114,8 +225,9 @@ impl WindowsOcrEngine {
             .Lines()
             .map_err(|err| OcrError::Backend(format!("OcrResult::Lines failed: {err}")))?;
 
-        let w_f = width as f32;
-        let h_f = height as f32;
+        let pad_f = prep.pad as f32;
+        let sw_f = prep.scaled_w.max(1) as f32;
+        let sh_f = prep.scaled_h.max(1) as f32;
         let mut blocks = Vec::new();
 
         for line in lines {
@@ -155,11 +267,11 @@ impl WindowsOcrEngine {
             }
 
             let norm_bbox = if min_x.is_finite() && min_y.is_finite() {
-                let x = (min_x / w_f).clamp(0.0, 1.0);
-                let y = (min_y / h_f).clamp(0.0, 1.0);
-                let bw = ((max_x - min_x) / w_f).clamp(0.0, 1.0 - x);
-                let bh = ((max_y - min_y) / h_f).clamp(0.0, 1.0 - y);
-                [x, y, bw, bh]
+                let x = ((min_x - pad_f) / sw_f).clamp(0.0, 1.0);
+                let y = ((min_y - pad_f) / sh_f).clamp(0.0, 1.0);
+                let x2 = ((max_x - pad_f) / sw_f).clamp(x, 1.0);
+                let y2 = ((max_y - pad_f) / sh_f).clamp(y, 1.0);
+                [x, y, (x2 - x).clamp(0.0, 1.0 - x), (y2 - y).clamp(0.0, 1.0 - y)]
             } else {
                 [0.0, 0.0, 1.0, 1.0]
             };
@@ -171,17 +283,7 @@ impl WindowsOcrEngine {
             });
         }
 
-        let qr_codes = if request.detect_qr {
-            crate::qr::decode_qr_from_png(&request.png_bytes)?
-        } else {
-            Vec::new()
-        };
-
-        Ok(OcrResponse {
-            blocks,
-            qr_codes,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        })
+        Ok(blocks)
     }
 
     fn get_or_create_engine(&mut self, languages: &[String]) -> Result<&OcrEngine, OcrError> {
@@ -250,5 +352,30 @@ impl WindowsOcrEngine {
 impl Default for WindowsOcrEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_winrt_rgba_upscales_small_crops_and_pads_cleanly() {
+        let small = RgbaImage::from_pixel(180, 44, Rgba([248, 248, 248, 255]));
+        let (out, tf) = prepare_winrt_rgba(&small, 2600);
+        assert_eq!(tf.scaled_w, 360);
+        assert_eq!(tf.scaled_h, 88);
+        assert_eq!(tf.pad, 20);
+        assert_eq!(out.width(), 400);
+        assert_eq!(out.height(), 128);
+    }
+
+    #[test]
+    fn prepare_winrt_rgba_clamps_4k_within_max_dim() {
+        let large = RgbaImage::from_pixel(3840, 2160, Rgba([24, 24, 28, 255]));
+        let (out, tf) = prepare_winrt_rgba(&large, 2600);
+        assert!(out.width() <= 2600);
+        assert!(out.height() <= 2600);
+        assert_eq!(out.width(), tf.scaled_w + tf.pad * 2);
     }
 }

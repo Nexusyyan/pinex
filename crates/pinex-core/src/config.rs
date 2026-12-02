@@ -306,10 +306,25 @@ impl Default for HistoryConfig {
     }
 }
 
+/// Preferred OCR recognition backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrEnginePreference {
+    /// Automatically uses the local PP-OCRv5 ONNX pack when installed, otherwise OS native OCR.
+    #[default]
+    Auto,
+    /// Always uses the built-in OS OCR engine (WinRT on Windows, Apple Vision on macOS).
+    Native,
+    /// Prefers the local PP-OCRv5 Mobile ONNX pack (falls back to OS native if not installed).
+    #[serde(rename = "ppocr_v5", alias = "pp_ocr_v5")]
+    PpOcrV5,
+}
+
 /// Ephemeral OCR and QR recognition worker configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OcrConfig {
+    pub engine: OcrEnginePreference,
     pub preferred_languages: Vec<String>,
     pub worker_idle_ttl_secs: u64,
     pub detect_qr: bool,
@@ -318,6 +333,7 @@ pub struct OcrConfig {
 impl Default for OcrConfig {
     fn default() -> Self {
         Self {
+            engine: OcrEnginePreference::Auto,
             preferred_languages: vec!["zh-Hans".to_string(), "en-US".to_string()],
             worker_idle_ttl_secs: 15,
             detect_qr: true,
@@ -834,5 +850,24 @@ mod tests {
         );
         assert_eq!(fmt, ImageFormat::Png);
         assert_eq!(path, PathBuf::from("plain_name.png"));
+    }
+
+    #[test]
+    fn ocr_engine_preference_wire_contract_matches_frontend() {
+        assert_eq!(
+            serde_json::to_string(&OcrEnginePreference::Auto).expect("serialize auto"),
+            "\"auto\""
+        );
+        assert_eq!(
+            serde_json::to_string(&OcrEnginePreference::Native).expect("serialize native"),
+            "\"native\""
+        );
+        assert_eq!(
+            serde_json::to_string(&OcrEnginePreference::PpOcrV5).expect("serialize ppocr_v5"),
+            "\"ppocr_v5\""
+        );
+        let parsed: OcrEnginePreference =
+            serde_json::from_str("\"ppocr_v5\"").expect("deserialize ppocr_v5");
+        assert_eq!(parsed, OcrEnginePreference::PpOcrV5);
     }
 }

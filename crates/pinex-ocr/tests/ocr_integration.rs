@@ -139,13 +139,9 @@ fn recognizes_synthetic_text_and_qr_code() {
     let payload = "https://github.com/Nexusyyan/pinex";
     let (width, height, png_bytes) = render_text_and_qr_png("HELLO PINEX 2026", payload);
 
-    let req = OcrRequest {
-        width,
-        height,
-        png_bytes,
-        languages: vec!["en-US".to_string()],
-        detect_qr: true,
-    };
+    let mut req = OcrRequest::new(width, height, png_bytes);
+    req.languages = vec!["en-US".to_string()];
+    req.detect_qr = true;
 
     let resp = recognize_png(&req).expect("OCR + QR recognition succeeds");
 
@@ -187,13 +183,9 @@ fn supervisor_spawns_isolated_worker_and_exits_after_idle_ttl() {
 
     let payload = "PINEX-IDLE-TTL-QR";
     let (width, height, png_bytes) = render_text_and_qr_png("HELLO 2026", payload);
-    let req = OcrRequest {
-        width,
-        height,
-        png_bytes,
-        languages: vec!["en-US".to_string()],
-        detect_qr: true,
-    };
+    let mut req = OcrRequest::new(width, height, png_bytes);
+    req.languages = vec!["en-US".to_string()];
+    req.detect_qr = true;
 
     let resp = supervisor.recognize(&req).expect("first worker request");
     assert!(resp.qr_codes.iter().any(|q| q.payload == payload));

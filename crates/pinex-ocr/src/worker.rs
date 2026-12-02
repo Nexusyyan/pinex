@@ -158,6 +158,7 @@ mod tests {
                     }],
                     qr_codes: Vec::new(),
                     elapsed_ms: count,
+                    engine_used: "mock".to_string(),
                 })
             },
         )

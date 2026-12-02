@@ -1,3 +1,4 @@
+pub mod ppocr_v5;
 pub mod protocol;
 pub mod qr;
 pub mod supervisor;
@@ -11,8 +12,14 @@ pub mod windows_ocr;
 
 use thiserror::Error;
 
+pub use ppocr_v5::{
+    ORT_DLL_NAME, ORT_PROVIDERS_DLL_NAME, PPOCR_V5_DET_FILENAME, PPOCR_V5_DET_SHA256,
+    PPOCR_V5_DICT_FILENAME, PPOCR_V5_REC_FILENAME, PPOCR_V5_REC_SHA256, PPOCR_V5_REL_DIR,
+    is_ppocr_v5_installed, ppocr_v5_installed_bytes, ppocr_v5_model_dir,
+};
 pub use protocol::{
-    MAX_FRAME_BYTES, OcrRequest, OcrResponse, OcrTextBlock, QrDetection, WorkerReply,
+    MAX_FRAME_BYTES, OcrEngineMode, OcrImageFormat, OcrRequest, OcrResponse, OcrTextBlock,
+    QrDetection, WorkerReply,
 };
 pub use supervisor::OcrSupervisor;
 pub use worker::{
@@ -42,7 +49,9 @@ pub struct OcrEngineSession {
     #[cfg(target_os = "macos")]
     inner: macos_vision::MacosVisionEngine,
     #[cfg(target_os = "windows")]
-    inner: windows_ocr::WindowsOcrEngine,
+    winrt: windows_ocr::WindowsOcrEngine,
+    #[cfg(target_os = "windows")]
+    ppocr: ppocr_v5::PpOcrV5Engine,
 }
 
 impl OcrEngineSession {
@@ -52,7 +61,9 @@ impl OcrEngineSession {
             #[cfg(target_os = "macos")]
             inner: macos_vision::MacosVisionEngine::new(),
             #[cfg(target_os = "windows")]
-            inner: windows_ocr::WindowsOcrEngine::new(),
+            winrt: windows_ocr::WindowsOcrEngine::new(),
+            #[cfg(target_os = "windows")]
+            ppocr: ppocr_v5::PpOcrV5Engine::new(),
         }
     }
 
@@ -64,13 +75,61 @@ impl OcrEngineSession {
         }
         #[cfg(target_os = "windows")]
         {
-            self.inner.recognize(request)
+            let started = std::time::Instant::now();
+            let rgba = request.decode_rgba()?;
+            let model_dir_opt = request
+                .model_dir
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .filter(|dir| ppocr_v5::is_ppocr_v5_installed(dir));
+            let want_ppocr = matches!(request.engine, OcrEngineMode::Auto | OcrEngineMode::PpOcrV5);
+
+            let (blocks, engine_used, qr_codes) = std::thread::scope(|scope| {
+                let qr_handle = if request.detect_qr {
+                    Some(scope.spawn(|| qr::decode_qr_from_rgba(&rgba)))
+                } else {
+                    None
+                };
+
+                let ocr_out: Result<(Vec<OcrTextBlock>, &'static str), OcrError> =
+                    if want_ppocr && let Some(ref dir) = model_dir_opt {
+                        match self.ppocr.recognize_rgba(&rgba, dir) {
+                            Ok(blocks) => Ok((blocks, "ppocr-v5")),
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "PP-OCRv5 failed, falling back to Windows WinRT OCR"
+                                );
+                                self.winrt
+                                    .recognize_rgba(&rgba, &request.languages)
+                                    .map(|b| (b, "winrt"))
+                            }
+                        }
+                    } else {
+                        self.winrt
+                            .recognize_rgba(&rgba, &request.languages)
+                            .map(|b| (b, "winrt"))
+                    };
+
+                let qr = qr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                ocr_out.map(|(b, eng)| (b, eng, qr))
+            })?;
+
+            Ok(OcrResponse {
+                blocks,
+                qr_codes,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                engine_used: engine_used.to_string(),
+            })
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let started = std::time::Instant::now();
+            let rgba = request.decode_rgba()?;
             let qr_codes = if request.detect_qr {
-                qr::decode_qr_from_png(&request.png_bytes)?
+                qr::decode_qr_from_rgba(&rgba)
             } else {
                 Vec::new()
             };
@@ -78,6 +137,7 @@ impl OcrEngineSession {
                 blocks: Vec::new(),
                 qr_codes,
                 elapsed_ms: started.elapsed().as_millis() as u64,
+                engine_used: "none".to_string(),
             })
         }
     }
