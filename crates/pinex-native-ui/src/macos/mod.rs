@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "macos")]
 
+pub mod feedback_toast;
 pub mod ocr_panel;
 pub mod overlay;
 mod overlay_hud;
@@ -20,6 +21,7 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 use pinex_core::geometry::RectI32;
 use pinex_core::image_buf::RgbaBuffer;
 
+pub use feedback_toast::PinexFeedbackToast;
 pub use ocr_panel::PinexOcrPanel;
 pub use overlay::PinexOverlayPanel;
 pub use pin::PinexPinPanel;

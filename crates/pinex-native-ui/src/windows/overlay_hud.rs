@@ -1033,8 +1033,8 @@ fn draw_selection_border_fast(
         return;
     }
     let full = RectI32::new(0, 0, w as i32, h as i32);
-    let outer_t = scale_i32(1, dpi_scale);
-    let inner_t = scale_i32(2, dpi_scale);
+    let outer_t = ((dpi_scale * 0.75).round() as i32).clamp(1, 2);
+    let inner_t = ((dpi_scale * 1.5).round() as i32).clamp(2, 4);
     let total_t = outer_t + inner_t;
 
     // 4 thin border strips (never marking the interior of a large selection dirty).
@@ -1054,16 +1054,16 @@ fn draw_selection_border_fast(
         RectI32::new(sel.right() - inner_t, sel.y, total_t, sel.height),
     ];
 
-    // Outer subtle dark contrast hairline (alpha 96).
-    let dark_strips = [
+    // Subtle luminous outer contrast hairline so the border never looks dark or heavy on dimmed scrims.
+    let halo_strips = [
         RectI32::new(sel.x - outer_t, sel.y - outer_t, sel.width + outer_t * 2, outer_t),
         RectI32::new(sel.x - outer_t, sel.bottom(), sel.width + outer_t * 2, outer_t),
         RectI32::new(sel.x - outer_t, sel.y, outer_t, sel.height),
         RectI32::new(sel.right(), sel.y, outer_t, sel.height),
     ];
-    for r in dark_strips {
+    for r in halo_strips {
         if let Some(c) = intersect_rect(r, full) {
-            blend_solid_rect_bgra(dib, w, c, [0, 0, 0], 96);
+            blend_solid_rect_bgra(dib, w, c, [255, 255, 255], 88);
         }
     }
 

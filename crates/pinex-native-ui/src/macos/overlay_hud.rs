@@ -160,13 +160,13 @@ pub(crate) fn draw_overlay_surface(state: &OverlayRuntimeState, view_bounds: NSR
             NSGraphicsContext::restoreGraphicsState_class();
         }
 
-        // Clean, crisp 2.0pt luminous accent border with a whisper-subtle outer shadow halo
-        // (clear on both light and dark surfaces, leaving the snapped region 100% un-tinted).
+        // Clean, crisp 1.5pt luminous accent border with a whisper-subtle outer light halo
+        // (clear on both light and dark surfaces without adding a heavy dark outline).
         if sw > 0.0 && sh > 0.0 {
-            NSColor::colorWithRed_green_blue_alpha(0.0, 0.0, 0.0, 0.34).setStroke();
+            NSColor::colorWithRed_green_blue_alpha(1.0, 1.0, 1.0, 0.30).setStroke();
             let outer = NSBezierPath::bezierPathWithRect(NSRect::new(
-                NSPoint::new(sx - 1.0, sy - 1.0),
-                NSSize::new(sw + 2.0, sh + 2.0),
+                NSPoint::new(sx - 0.75, sy - 0.75),
+                NSSize::new(sw + 1.5, sh + 1.5),
             ));
             outer.setLineWidth(1.0);
             outer.stroke();
@@ -176,7 +176,7 @@ pub(crate) fn draw_overlay_surface(state: &OverlayRuntimeState, view_bounds: NSR
                 NSPoint::new(sx + 0.5, sy + 0.5),
                 NSSize::new((sw - 1.0).max(1.0), (sh - 1.0).max(1.0)),
             ));
-            border.setLineWidth(2.0);
+            border.setLineWidth(1.5);
             border.stroke();
 
             // Dimension badge (W x H in true captured pixels).

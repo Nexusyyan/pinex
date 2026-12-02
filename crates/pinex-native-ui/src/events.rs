@@ -155,11 +155,30 @@ pub enum OcrPanelStatus {
         qr_count: usize,
         elapsed_ms: u64,
         copied: bool,
+        engine_label: String,
     },
     Empty {
         elapsed_ms: u64,
+        engine_label: String,
     },
     Error(String),
+}
+
+/// Visual tone rendered by the transient native feedback toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedbackToastKind {
+    Success,
+    ColorSwatch([u8; 3]),
+    Error,
+}
+
+/// Payload displayed by the native zero-WebView transient feedback toast after Copy/Save/Color actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackToastPayload {
+    pub title: String,
+    pub detail: Option<String>,
+    pub kind: FeedbackToastKind,
+    pub anchor_region: RectI32,
 }
 
 /// Thread-safe callback sink used by `src-tauri` to handle OCR panel actions.

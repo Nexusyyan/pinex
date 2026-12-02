@@ -12,9 +12,9 @@ pub mod macos;
 pub mod windows;
 
 pub use events::{
-    CaptureCommitAction, NativeUiCallback, NativeUiCommand, NativeUiEvent, OcrPanelAction,
-    OcrPanelCallback, OcrPanelStatus, PinContextAction, ScrollHudAction, ScrollHudCallback,
-    ScrollHudSnapshot,
+    CaptureCommitAction, FeedbackToastKind, FeedbackToastPayload, NativeUiCallback,
+    NativeUiCommand, NativeUiEvent, OcrPanelAction, OcrPanelCallback, OcrPanelStatus,
+    PinContextAction, ScrollHudAction, ScrollHudCallback, ScrollHudSnapshot,
 };
 pub use pin_manager::{
     PinError, PinId, PinManager, PinRotation, PinState, PinSummary, resolve_pin_wheel_action,

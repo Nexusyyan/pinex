@@ -83,6 +83,12 @@ pub struct HudLabels {
     pub pin_close_all: String,
     pub hint_copy_color: String,
     pub hint_click_through: String,
+    pub toast_copied: String,
+    pub toast_saved: String,
+    pub toast_saved_as: String,
+    pub toast_color_copied: String,
+    pub toast_copy_failed: String,
+    pub toast_save_failed: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,7 +151,7 @@ impl HudPalette {
                 ink: ColorRgba::rgba(0x1A, 0x1A, 0x1A, 0xFF),
                 muted: ColorRgba::rgba(0x5C, 0x5C, 0x5C, 0xFF),
                 scrim: ColorRgba::rgba(0x00, 0x00, 0x00, 0x73),
-                selection_border: ColorRgba::rgba(0x00, 0x67, 0xC0, 0xFF),
+                selection_border: ColorRgba::rgba(0x2B, 0x9B, 0xFF, 0xFF),
                 danger: ColorRgba::rgba(0xC4, 0x2B, 0x1C, 0xFF),
                 control_radius: 4,
                 container_radius: 8,

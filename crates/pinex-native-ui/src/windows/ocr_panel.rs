@@ -1139,16 +1139,22 @@ fn format_meta_caption(status: &OcrPanelStatus, locale: UiLocale) -> String {
                 line_count,
                 qr_count,
                 elapsed_ms,
+                engine_label,
                 ..
             },
             UiLocale::ZhCn,
         ) => {
-            if *qr_count > 0 && *line_count == 0 {
-                format!("{qr_count} QR \u{00B7} {elapsed_ms}ms")
-            } else if *qr_count > 0 {
-                format!("{line_count} \u{884c} + {qr_count} QR \u{00B7} {elapsed_ms}ms")
+            let prefix = if engine_label.is_empty() {
+                String::new()
             } else {
-                format!("{line_count} \u{884c} \u{00B7} {elapsed_ms}ms")
+                format!("{engine_label} \u{00B7} ")
+            };
+            if *qr_count > 0 && *line_count == 0 {
+                format!("{prefix}{qr_count} QR \u{00B7} {elapsed_ms}ms")
+            } else if *qr_count > 0 {
+                format!("{prefix}{line_count} \u{884c} + {qr_count} QR \u{00B7} {elapsed_ms}ms")
+            } else {
+                format!("{prefix}{line_count} \u{884c} \u{00B7} {elapsed_ms}ms")
             }
         }
         (
@@ -1156,18 +1162,36 @@ fn format_meta_caption(status: &OcrPanelStatus, locale: UiLocale) -> String {
                 line_count,
                 qr_count,
                 elapsed_ms,
+                engine_label,
                 ..
             },
             UiLocale::En,
         ) => {
-            if *qr_count > 0 && *line_count == 0 {
-                format!("{qr_count} QR \u{00B7} {elapsed_ms}ms")
+            let prefix = if engine_label.is_empty() {
+                String::new()
             } else {
-                format!("{line_count} lines \u{00B7} {elapsed_ms}ms")
+                format!("{engine_label} \u{00B7} ")
+            };
+            if *qr_count > 0 && *line_count == 0 {
+                format!("{prefix}{qr_count} QR \u{00B7} {elapsed_ms}ms")
+            } else {
+                format!("{prefix}{line_count} lines \u{00B7} {elapsed_ms}ms")
             }
         }
-        (OcrPanelStatus::Empty { .. }, UiLocale::ZhCn) => "\u{672a}\u{68c0}\u{6d4b}\u{5230}\u{6587}\u{5b57}".to_string(),
-        (OcrPanelStatus::Empty { .. }, UiLocale::En) => "No text".to_string(),
+        (OcrPanelStatus::Empty { engine_label, .. }, UiLocale::ZhCn) => {
+            if engine_label.is_empty() {
+                "\u{672a}\u{68c0}\u{6d4b}\u{5230}\u{6587}\u{5b57}".to_string()
+            } else {
+                format!("{engine_label} \u{00B7} \u{672a}\u{68c0}\u{6d4b}\u{5230}\u{6587}\u{5b57}")
+            }
+        }
+        (OcrPanelStatus::Empty { engine_label, .. }, UiLocale::En) => {
+            if engine_label.is_empty() {
+                "No text".to_string()
+            } else {
+                format!("{engine_label} \u{00B7} No text")
+            }
+        }
         (OcrPanelStatus::Error(_), UiLocale::ZhCn) => "\u{8bc6}\u{522b}\u{5931}\u{8d25}".to_string(),
         (OcrPanelStatus::Error(_), UiLocale::En) => "Failed".to_string(),
     }

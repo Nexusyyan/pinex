@@ -34,7 +34,13 @@
     "pin_close": "Close Pin",
     "pin_close_all": "Close All Pins",
     "hint_copy_color": "Press C to copy color",
-    "hint_click_through": "Click-Through Active"
+    "hint_click_through": "Click-Through Active",
+    "toast_copied": "Copied to clipboard",
+    "toast_saved": "Saved screenshot",
+    "toast_saved_as": "Saved as",
+    "toast_color_copied": "Color copied",
+    "toast_copy_failed": "Copy failed",
+    "toast_save_failed": "Save failed"
   },
   "zh-CN": {
     "tool_rect": "矩形",
@@ -71,6 +77,12 @@
     "pin_close": "关闭贴图",
     "pin_close_all": "关闭全部贴图",
     "hint_copy_color": "按 C 复制色值",
-    "hint_click_through": "已开启鼠标穿透"
+    "hint_click_through": "已开启鼠标穿透",
+    "toast_copied": "已复制到剪贴板",
+    "toast_saved": "截图已保存",
+    "toast_saved_as": "已另存为",
+    "toast_color_copied": "已复制色值",
+    "toast_copy_failed": "复制失败",
+    "toast_save_failed": "保存失败"
   }
 }

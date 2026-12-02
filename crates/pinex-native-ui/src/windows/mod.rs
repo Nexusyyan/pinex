@@ -2,12 +2,14 @@
 
 #![cfg(target_os = "windows")]
 
+pub mod feedback_toast;
 pub mod ocr_panel;
 pub mod overlay;
 mod overlay_hud;
 pub mod pin;
 pub mod scroll_hud;
 
+pub use feedback_toast::FeedbackToastHwnd;
 pub use ocr_panel::OcrResultHwnd;
 pub use overlay::OverlayHwnd;
 pub use pin::PinHwnd;
