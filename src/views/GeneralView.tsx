@@ -111,7 +111,9 @@ export function GeneralView({
   const isInstallingUpdate = updatePhase === "installing";
   const isUpdateBusy = isCheckingUpdate || isDownloadingUpdate || isInstallingUpdate;
   const latestVersion = updateStatus?.latest_version ?? "";
-  const canInstallInApp = updateStatus?.can_install_in_app ?? !platformInfo?.portable_mode;
+  const canInstallInApp =
+    updateStatus?.can_install_in_app ??
+    (platform === "windows" ? true : !platformInfo?.portable_mode);
   const downloadPercent =
     updateStatus?.total_bytes && updateStatus.total_bytes > 0
       ? Math.min(
@@ -310,6 +312,8 @@ export function GeneralView({
               <p className="update-notes-body">{updateStatus.release_notes}</p>
               {!canInstallInApp ? (
                 <p className="update-notes-hint">{t("general.updatesPortableHint")}</p>
+              ) : platformInfo?.portable_mode ? (
+                <p className="update-notes-hint">{t("general.updatesPortableInPlaceHint")}</p>
               ) : null}
             </div>
           ) : null}

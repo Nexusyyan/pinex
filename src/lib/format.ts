@@ -518,6 +518,11 @@ export function resolveQueryOverrides(search: string): QueryPreviewOverrides {
     overrides.ocrModel = ocrModel;
   }
 
+  const portable = params.get("portable");
+  if (portable === "1" || portable === "true") {
+    overrides.portable = true;
+  }
+
   return overrides;
 }
 

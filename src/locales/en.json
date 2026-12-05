@@ -86,7 +86,7 @@
   "general.permWinDesc": "Desktop Duplication / Windows.Graphics.Capture and DWM window bounds work without separate TCC prompts.",
   "general.updatesGroup": "Software Updates",
   "general.updatesVersionLabel": "Installed Version",
-  "general.updatesDesc": "Verify signed releases from GitHub Releases and update in-app on macOS & Windows.",
+  "general.updatesDesc": "Verify signed releases from GitHub Releases and update in-app on macOS & Windows (including Portable Mode).",
   "general.updatesAutoLabel": "Check automatically on startup",
   "general.updatesAutoDesc": "Quietly check GitHub Releases once after launch without opening a background WebView.",
   "general.updatesCheckBtn": "Check for Updates",
@@ -104,6 +104,7 @@
   "general.updatesStatusError": "Check failed",
   "general.updatesNotesTitle": "What's new in v{version}",
   "general.updatesPortableHint": "Portable Mode detected: open GitHub Releases to download the latest portable archive.",
+  "general.updatesPortableInPlaceHint": "Portable Mode in-place update: verifies SHA-256 and replaces only pinex.exe while preserving portable.json and pinex-data.",
   "general.updatesUpToDateToast": "Pinex is already up to date",
   "general.updatesAvailableToast": "Pinex v{version} is available",
 

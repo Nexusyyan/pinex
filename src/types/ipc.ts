@@ -243,4 +243,5 @@ export interface QueryPreviewOverrides {
   guide?: "permissions";
   update?: "available" | "downloading" | "up_to_date";
   ocrModel?: OcrModelPhase;
+  portable?: boolean;
 }

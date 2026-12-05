@@ -1,24 +1,84 @@
-//! Cross-platform (macOS + Windows) Tauri v2 in-app auto-updater manager.
+//! Cross-platform (macOS + Windows) in-app auto-updater manager.
 //!
 //! Executes strictly inside the lightweight tray host process so ephemeral `--worker settings`
 //! and `--worker tray` WebViews query and trigger updates over stdio JSON-RPC with zero
 //! persistent WebView or TLS overhead when idle.
+//!
+//! Install strategy by platform and layout:
+//! - macOS `.app` and Windows NSIS standard installs use signed `tauri-plugin-updater` bundles.
+//! - Windows Portable Mode (`portable.json` next to `pinex.exe`) downloads the matching
+//!   `pinex-vX.Y.Z-x86_64-windows-portable.zip` + `SHA256SUMS.txt` over a proxy-resilient
+//!   HTTPS transport, verifies SHA-256 + safe ZIP extraction + PE64 header, and hands off
+//!   atomic replacement + rollback + relaunch to a detached `--worker apply-update` helper
+//!   while preserving `portable.json` and `./pinex-data/` untouched.
 
+use std::cmp::Ordering as CmpOrdering;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::StreamExt;
+use pinex_core::config::atomic_write_bytes;
+use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::AppHandle;
 use tauri_plugin_updater::{Update, UpdaterExt};
+use uuid::Uuid;
 
 use crate::autostart;
 use crate::native_bridge;
 use crate::state::HostState;
 use crate::tray;
 
-/// Canonical GitHub Releases URL for manual downloads and Portable Mode updates.
+/// Canonical GitHub Releases URL for manual downloads and fallback guidance.
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Nexusyyan/pinex/releases";
+
+/// Canonical GitHub Release asset download prefix for Portable Mode updates.
+pub const RELEASES_DOWNLOAD_BASE_URL: &str = "https://github.com/Nexusyyan/pinex/releases/download";
+
+/// Filename of the post-update apply outcome JSON written under `data_dir`.
+pub const UPDATE_APPLY_RESULT_FILENAME: &str = "last-update-result.json";
+
+/// Maximum accepted `SHA256SUMS.txt` manifest size (256 KiB).
+const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
+
+/// Maximum accepted portable ZIP download size (128 MiB).
+const MAX_PORTABLE_ZIP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum accepted extracted `pinex.exe` size (128 MiB).
+const MAX_EXTRACTED_EXE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum archive entry count accepted inside a portable ZIP (anti zip-bomb).
+const MAX_PORTABLE_ZIP_ENTRIES: usize = 64;
+
+/// Minimum plausible size for a production Windows `pinex.exe` binary (512 KiB).
+const MIN_PRODUCTION_PE_BYTES: u64 = 512 * 1024;
+
+/// Windows PE COFF machine code for x86_64 (`IMAGE_FILE_MACHINE_AMD64`).
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(80);
+const PARENT_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const SWAP_MAX_ATTEMPTS: usize = 30;
+const SWAP_RETRY_DELAY: Duration = Duration::from_millis(200);
+const STALE_TEMP_AGE: Duration = Duration::from_secs(120);
+
+const ALLOWED_GITHUB_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "uploads.github.com",
+];
 
 /// Lifecycle phase of the cross-platform auto-updater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -68,26 +128,94 @@ impl UpdateStatusDto {
     }
 }
 
+/// Parsed semantic version `(major, minor, patch, optional_prerelease)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Option<String>,
+}
+
+/// Persisted plan passed to `--worker apply-update --plan <path>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortableUpdatePlan {
+    pub parent_pid: u32,
+    pub target_exe: PathBuf,
+    pub staged_exe: PathBuf,
+    pub expected_exe_sha256: String,
+    pub staging_dir: PathBuf,
+    pub from_version: String,
+    pub to_version: String,
+    pub result_path: PathBuf,
+    pub min_pe_bytes: u64,
+    pub relaunch_target: bool,
+}
+
+/// Structured result written by `--worker apply-update` after attempting binary replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateApplyResult {
+    pub success: bool,
+    pub from_version: String,
+    pub to_version: String,
+    pub error: Option<String>,
+    pub applied_at_ms: u64,
+}
+
+/// Verified portable binary staged on disk, ready for detached helper swap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedPortableUpdate {
+    pub version: String,
+    pub tag: String,
+    pub staging_dir: PathBuf,
+    pub staged_exe: PathBuf,
+    pub exe_sha256: String,
+}
+
 /// Thread-safe host updater coordinator caching the verified pending release handle.
 pub struct UpdaterManager {
     status: Mutex<UpdateStatusDto>,
     pending: tokio::sync::Mutex<Option<Update>>,
+    portable_mode: bool,
     busy: AtomicBool,
 }
 
 impl UpdaterManager {
-    /// Initializes an idle updater manager.
-    ///
-    /// Portable Mode (`portable.json` next to the executable) keeps update checking active
-    /// while routing installation to the GitHub Releases page so installers never overwrite a
-    /// portable directory unexpectedly.
+    /// Initializes an idle updater manager for the running executable and storage mode.
     #[must_use]
     pub fn new(current_version: impl Into<String>, portable_mode: bool) -> Self {
+        let exe = std::env::current_exe().ok();
+        Self::new_for_exe(current_version, portable_mode, exe.as_deref())
+    }
+
+    /// Initializes an idle updater manager using an explicit executable path (testable).
+    ///
+    /// On Windows Portable Mode (`portable.json` next to `pinex.exe`), in-app updates remain
+    /// enabled whenever the executable lives outside a local Cargo `target/` build directory.
+    #[must_use]
+    pub fn new_for_exe(
+        current_version: impl Into<String>,
+        portable_mode: bool,
+        exe_path: Option<&Path>,
+    ) -> Self {
+        let can_install_in_app = if portable_mode {
+            cfg!(target_os = "windows")
+                && exe_path.is_some_and(can_self_install_portable_exe)
+        } else {
+            true
+        };
         Self {
-            status: Mutex::new(UpdateStatusDto::idle(current_version, !portable_mode)),
+            status: Mutex::new(UpdateStatusDto::idle(current_version, can_install_in_app)),
             pending: tokio::sync::Mutex::new(None),
+            portable_mode,
             busy: AtomicBool::new(false),
         }
+    }
+
+    /// Returns `true` when updates should execute via the Windows Portable in-place swap flow.
+    #[must_use]
+    pub fn should_use_portable_windows_installer(&self) -> bool {
+        cfg!(target_os = "windows") && self.portable_mode
     }
 
     /// Returns a cloned snapshot of the current update status.
@@ -119,6 +247,849 @@ impl UpdaterManager {
             Err(_) => UpdateStatusDto::idle(env!("CARGO_PKG_VERSION"), true),
         }
     }
+}
+
+/// Parses a `vX.Y.Z` or `X.Y.Z[-prerelease]` version string.
+#[must_use]
+pub fn parse_semver(raw: &str) -> Option<SemVer> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    let without_build = trimmed.split('+').next()?.trim();
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            let clean_pre = pre.trim();
+            if clean_pre.is_empty()
+                || !clean_pre
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return None;
+            }
+            (c.trim(), Some(clean_pre.to_string()))
+        }
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current` under SemVer ordering.
+#[must_use]
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let (Some(cur), Some(cand)) = (parse_semver(current), parse_semver(candidate)) else {
+        return false;
+    };
+    let core_ord = (cand.major, cand.minor, cand.patch).cmp(&(cur.major, cur.minor, cur.patch));
+    if core_ord != CmpOrdering::Equal {
+        return core_ord == CmpOrdering::Greater;
+    }
+    match (&cur.prerelease, &cand.prerelease) {
+        (Some(_), None) => true,
+        (None, Some(_)) | (None, None) => false,
+        (Some(cur_pre), Some(cand_pre)) => cand_pre > cur_pre,
+    }
+}
+
+/// Returns the normalized version core + prerelease (without leading `v`) when valid SemVer.
+#[must_use]
+pub fn normalize_semver_string(raw: &str) -> Option<String> {
+    let parsed = parse_semver(raw)?;
+    match parsed.prerelease {
+        Some(pre) => Some(format!(
+            "{}.{}.{}-{pre}",
+            parsed.major, parsed.minor, parsed.patch
+        )),
+        None => Some(format!("{}.{}.{}", parsed.major, parsed.minor, parsed.patch)),
+    }
+}
+
+/// Returns the expected Windows x64 Portable ZIP filename matching `.github/workflows/release.yml`.
+#[must_use]
+pub fn portable_windows_asset_name(version: &str) -> Option<String> {
+    let clean = normalize_semver_string(version)?;
+    Some(format!("pinex-v{clean}-x86_64-windows-portable.zip"))
+}
+
+/// Returns `true` when `exe_path` points inside a local Cargo `target/` directory.
+#[must_use]
+pub fn is_cargo_target_path(exe_path: &Path) -> bool {
+    let lower = exe_path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("/target/debug/")
+        || lower.contains("/target/release/")
+        || lower.contains("\\target\\debug\\")
+        || lower.contains("\\target\\release\\")
+}
+
+/// Returns `true` when `exe_path` is a safe standalone Windows executable eligible for in-place
+/// portable self-replacement.
+#[must_use]
+pub fn can_self_install_portable_exe(exe_path: &Path) -> bool {
+    !is_cargo_target_path(exe_path)
+        && exe_path.parent().is_some()
+        && exe_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+/// Validates that an update download URL uses HTTPS on an allowlisted GitHub host (or loopback
+/// HTTP strictly when `allow_loopback` is enabled in unit tests).
+pub fn validate_update_url(raw: &str, allow_loopback: bool) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|err| format!("invalid update URL: {err}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "update URL is missing a host".to_string())?
+        .to_ascii_lowercase();
+
+    if allow_loopback
+        && matches!(url.scheme(), "http" | "https")
+        && matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+    {
+        return Ok(url);
+    }
+
+    if url.scheme() != "https" {
+        return Err("update URL must use HTTPS".to_string());
+    }
+    let allowed = ALLOWED_GITHUB_HOSTS.contains(&host.as_str())
+        || host.ends_with(".githubusercontent.com");
+    if !allowed {
+        return Err(format!("update URL host '{host}' is not allowlisted"));
+    }
+    Ok(url)
+}
+
+/// Parses a `SHA256SUMS.txt` manifest and returns the lowercase 64-hex SHA-256 for `filename`.
+#[must_use]
+pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let digest = parts.next()?;
+        let rest = parts.next()?;
+        let candidate_name = rest.trim_start_matches('*').trim_start_matches("./");
+        if candidate_name == filename
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Computes the lowercase hex SHA-256 digest of a file on disk.
+pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path)
+        .map_err(|err| format!("failed to open '{}' for hashing: {err}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|err| format!("failed to read '{}' for hashing: {err}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+/// Validates that `exe_path` is a plausible x86_64 Windows PE executable (`MZ` + `PE\0\0` +
+/// `IMAGE_FILE_MACHINE_AMD64` and at least `min_bytes` long).
+pub fn verify_windows_pe_executable(exe_path: &Path, min_bytes: u64) -> Result<(), String> {
+    let meta = fs::metadata(exe_path)
+        .map_err(|err| format!("failed to stat '{}': {err}", exe_path.display()))?;
+    let file_len = meta.len();
+    if file_len < min_bytes {
+        return Err(format!(
+            "staged executable is unexpectedly small ({file_len} bytes < {min_bytes} bytes)"
+        ));
+    }
+
+    let mut file = File::open(exe_path)
+        .map_err(|err| format!("failed to open '{}': {err}", exe_path.display()))?;
+    let mut dos = [0u8; 0x40];
+    file.read_exact(&mut dos)
+        .map_err(|err| format!("failed to read DOS header: {err}"))?;
+    if &dos[0..2] != b"MZ" {
+        return Err("staged executable failed DOS MZ magic check".to_string());
+    }
+    let e_lfanew = u64::from(u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]));
+    if e_lfanew < 0x40 || e_lfanew.saturating_add(24) > file_len {
+        return Err(format!("invalid PE header offset e_lfanew={e_lfanew}"));
+    }
+
+    file.seek(SeekFrom::Start(e_lfanew))
+        .map_err(|err| format!("failed to seek to PE header: {err}"))?;
+    let mut pe = [0u8; 6];
+    file.read_exact(&mut pe)
+        .map_err(|err| format!("failed to read PE signature: {err}"))?;
+    if &pe[0..4] != b"PE\0\0" {
+        return Err("staged executable failed PE\\0\\0 signature check".to_string());
+    }
+    let machine = u16::from_le_bytes([pe[4], pe[5]]);
+    if machine != IMAGE_FILE_MACHINE_AMD64 {
+        return Err(format!(
+            "unexpected PE architecture 0x{machine:04x} (expected x86_64 0x{IMAGE_FILE_MACHINE_AMD64:04x})"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a ZIP entry path against zip-slip traversal, rooted paths, and Windows drive prefixes.
+fn validate_safe_zip_entry_name(raw_name: &str) -> Result<PathBuf, String> {
+    if raw_name.is_empty()
+        || raw_name.starts_with('/')
+        || raw_name.starts_with('\\')
+        || raw_name.contains(':')
+    {
+        return Err(format!("unsafe archive entry path '{raw_name}'"));
+    }
+    let normalized = raw_name.replace('\\', "/");
+    let path = Path::new(&normalized);
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("path traversal rejected in archive entry '{raw_name}'"));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(format!("empty archive entry path '{raw_name}'"));
+    }
+    Ok(clean)
+}
+
+/// Safely extracts ONLY root-level `pinex.exe` from a portable ZIP archive into `dest_exe`,
+/// rejecting path traversal or oversized archives and never touching `portable.json` or user data.
+///
+/// Returns the lowercase hex SHA-256 digest of the extracted executable.
+pub fn extract_portable_exe_from_zip(zip_path: &Path, dest_exe: &Path) -> Result<String, String> {
+    let file = File::open(zip_path)
+        .map_err(|err| format!("failed to open portable archive '{}': {err}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|err| format!("invalid portable ZIP archive: {err}"))?;
+
+    if archive.len() > MAX_PORTABLE_ZIP_ENTRIES {
+        return Err(format!(
+            "portable archive has too many entries ({} > {MAX_PORTABLE_ZIP_ENTRIES})",
+            archive.len()
+        ));
+    }
+
+    let mut exe_index: Option<usize> = None;
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|err| format!("failed to inspect archive entry {idx}: {err}"))?;
+        let raw_name = entry
+            .name()
+            .map_err(|err| format!("invalid archive entry name at {idx}: {err}"))?
+            .into_owned();
+        if entry.is_dir() {
+            let trimmed = raw_name.trim_end_matches(['/', '\\']);
+            if !trimmed.is_empty() {
+                let _ = validate_safe_zip_entry_name(trimmed)?;
+            }
+            continue;
+        }
+        let clean = validate_safe_zip_entry_name(&raw_name)?;
+        if entry.enclosed_name().is_none() {
+            return Err(format!("archive entry failed containment check: '{raw_name}'"));
+        }
+        if clean.components().count() == 1
+            && clean
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("pinex.exe"))
+        {
+            if entry.size() > MAX_EXTRACTED_EXE_BYTES {
+                return Err(format!(
+                    "pinex.exe inside archive exceeds size cap ({} > {MAX_EXTRACTED_EXE_BYTES})",
+                    entry.size()
+                ));
+            }
+            exe_index = Some(idx);
+        }
+    }
+
+    let target_idx = exe_index
+        .ok_or_else(|| "portable archive did not contain root-level pinex.exe".to_string())?;
+    let entry = archive
+        .by_index(target_idx)
+        .map_err(|err| format!("failed to open pinex.exe inside archive: {err}"))?;
+
+    if let Some(parent) = dest_exe.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create staging directory: {err}"))?;
+    }
+
+    let mut out = File::create(dest_exe)
+        .map_err(|err| format!("failed to create '{}': {err}", dest_exe.display()))?;
+    let mut reader = entry.take(MAX_EXTRACTED_EXE_BYTES + 1);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_written = 0u64;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| format!("failed to decompress pinex.exe: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        total_written = total_written.saturating_add(n as u64);
+        if total_written > MAX_EXTRACTED_EXE_BYTES {
+            drop(out);
+            let _ = fs::remove_file(dest_exe);
+            return Err("extracted pinex.exe exceeded maximum allowed size".to_string());
+        }
+        out.write_all(&buf[..n])
+            .map_err(|err| format!("failed to write staged pinex.exe: {err}"))?;
+        hasher.update(&buf[..n]);
+    }
+    out.sync_all()
+        .map_err(|err| format!("failed to flush staged pinex.exe: {err}"))?;
+
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+/// Probes whether `dir` is writable via an actual temp-file create/delete probe.
+pub fn verify_dir_writable(dir: &Path) -> Result<(), String> {
+    let probe = dir.join(format!(
+        ".pinex-write-probe-{}-{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(err) => Err(format!(
+            "install directory '{}' is not writable: {err}",
+            dir.display()
+        )),
+    }
+}
+
+/// Returns the sibling `.bak` path used during atomic executable replacement.
+#[must_use]
+pub fn portable_backup_exe_path(target_exe: &Path) -> PathBuf {
+    let mut os = target_exe.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+/// Returns the sibling `.new` path used on the same NTFS volume before atomic rename.
+#[must_use]
+pub fn portable_new_exe_path(target_exe: &Path) -> PathBuf {
+    let mut os = target_exe.as_os_str().to_os_string();
+    os.push(".new");
+    PathBuf::from(os)
+}
+
+/// Atomically swaps `staged_exe` into `target_exe` with backup + automatic rollback on failure.
+pub fn apply_portable_exe_swap(
+    target_exe: &Path,
+    staged_exe: &Path,
+    expected_exe_sha256: &str,
+    min_pe_bytes: u64,
+    max_rename_attempts: usize,
+    retry_delay: Duration,
+) -> Result<(), String> {
+    apply_portable_exe_swap_with(
+        target_exe,
+        staged_exe,
+        expected_exe_sha256,
+        min_pe_bytes,
+        max_rename_attempts,
+        retry_delay,
+        |src, dst| fs::rename(src, dst),
+    )
+}
+
+fn apply_portable_exe_swap_with<F>(
+    target_exe: &Path,
+    staged_exe: &Path,
+    expected_exe_sha256: &str,
+    min_pe_bytes: u64,
+    max_rename_attempts: usize,
+    retry_delay: Duration,
+    promote_new: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    verify_windows_pe_executable(staged_exe, min_pe_bytes)?;
+    let actual_sha = compute_file_sha256(staged_exe)?;
+    if !actual_sha.eq_ignore_ascii_case(expected_exe_sha256) {
+        return Err(format!(
+            "staged executable SHA-256 mismatch (expected {expected_exe_sha256}, got {actual_sha})"
+        ));
+    }
+
+    let local_new = portable_new_exe_path(target_exe);
+    let backup_exe = portable_backup_exe_path(target_exe);
+
+    let _ = fs::remove_file(&local_new);
+    fs::copy(staged_exe, &local_new).map_err(|err| {
+        format!(
+            "failed to stage new binary next to '{}': {err}",
+            target_exe.display()
+        )
+    })?;
+    let _ = fs::remove_file(&backup_exe);
+
+    // Retry briefly to absorb short Windows Defender / Explorer locks right after parent exit.
+    let attempts = max_rename_attempts.max(1);
+    let mut moved_old = false;
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        match fs::rename(target_exe, &backup_exe) {
+            Ok(()) => {
+                moved_old = true;
+                break;
+            }
+            Err(err) => {
+                last_err = err.to_string();
+                if attempt + 1 < attempts {
+                    thread::sleep(retry_delay);
+                }
+            }
+        }
+    }
+    if !moved_old {
+        let _ = fs::remove_file(&local_new);
+        return Err(format!(
+            "failed to move current executable to backup after {attempts} attempts: {last_err}"
+        ));
+    }
+
+    if let Err(err) = promote_new(&local_new, target_exe) {
+        let rollback_res = fs::rename(&backup_exe, target_exe);
+        let _ = fs::remove_file(&local_new);
+        return match rollback_res {
+            Ok(()) => Err(format!(
+                "failed to promote updated executable ({err}); rolled back to previous version"
+            )),
+            Err(rb_err) => Err(format!(
+                "failed to promote updated executable ({err}); rollback also failed ({rb_err})"
+            )),
+        };
+    }
+
+    // Best-effort cleanup of `.bak`; if still transiently locked, next startup sweeps it.
+    let _ = fs::remove_file(&backup_exe);
+    Ok(())
+}
+
+/// Removes leftover `.bak`/`.new` files next to the running binary and stale `pinex-update-*`
+/// temporary staging directories from previous completed updates.
+pub fn cleanup_stale_updater_files() {
+    if let Ok(exe) = std::env::current_exe()
+        && !is_cargo_target_path(&exe)
+    {
+        for stale in [portable_backup_exe_path(&exe), portable_new_exe_path(&exe)] {
+            if stale.exists() {
+                let _ = fs::remove_file(&stale);
+            }
+        }
+    }
+
+    let temp_dir = std::env::temp_dir();
+    let Ok(entries) = fs::read_dir(&temp_dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(STALE_TEMP_AGE)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("pinex-update-") {
+            continue;
+        }
+        let is_old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|mtime| mtime < cutoff)
+            .unwrap_or(false);
+        if is_old {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Parses `--plan <path>` / `--plan=<path>` from `--worker apply-update` CLI arguments.
+#[must_use]
+pub fn parse_apply_update_plan_arg(args: &[String]) -> Option<PathBuf> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--plan" {
+            if let Some(next) = args.get(i + 1)
+                && !next.trim().is_empty()
+            {
+                return Some(PathBuf::from(next));
+            }
+        } else if let Some(val) = arg.strip_prefix("--plan=")
+            && !val.trim().is_empty()
+        {
+            return Some(PathBuf::from(val));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Entrypoint for `--worker apply-update --plan <path>` intercepted BEFORE Tauri/GUI startup.
+pub fn run_apply_update_worker(args: &[String]) -> i32 {
+    let Some(plan_path) = parse_apply_update_plan_arg(args) else {
+        eprintln!("[pinex] apply-update worker missing --plan <path>");
+        return 2;
+    };
+    let raw = match fs::read_to_string(&plan_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!(
+                "[pinex] apply-update worker failed reading plan '{}': {err}",
+                plan_path.display()
+            );
+            return 2;
+        }
+    };
+    let plan: PortableUpdatePlan = match serde_json::from_str(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("[pinex] apply-update worker failed parsing plan: {err}");
+            return 2;
+        }
+    };
+
+    wait_for_parent_exit(plan.parent_pid, PARENT_EXIT_WAIT_TIMEOUT);
+
+    let swap_res = apply_portable_exe_swap(
+        &plan.target_exe,
+        &plan.staged_exe,
+        &plan.expected_exe_sha256,
+        plan.min_pe_bytes,
+        SWAP_MAX_ATTEMPTS,
+        SWAP_RETRY_DELAY,
+    );
+
+    let outcome = match &swap_res {
+        Ok(()) => UpdateApplyResult {
+            success: true,
+            from_version: plan.from_version.clone(),
+            to_version: plan.to_version.clone(),
+            error: None,
+            applied_at_ms: now_epoch_ms(),
+        },
+        Err(err) => UpdateApplyResult {
+            success: false,
+            from_version: plan.from_version.clone(),
+            to_version: plan.to_version.clone(),
+            error: Some(err.clone()),
+            applied_at_ms: now_epoch_ms(),
+        },
+    };
+    if let Ok(payload) = serde_json::to_vec_pretty(&outcome) {
+        let _ = atomic_write_bytes(&plan.result_path, &payload);
+    }
+
+    let _ = fs::remove_file(&plan.staged_exe);
+    let _ = fs::remove_file(&plan_path);
+
+    if plan.relaunch_target && plan.target_exe.is_file() {
+        let _ = spawn_detached_target_exe(&plan.target_exe);
+    }
+
+    if swap_res.is_ok() { 0 } else { 1 }
+}
+
+fn wait_for_parent_exit(parent_pid: u32, timeout: Duration) {
+    if parent_pid == 0 || parent_pid == std::process::id() {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        // SAFETY: Opening parent process handle strictly with SYNCHRONIZE to await exit.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid) };
+        if !handle.is_null() {
+            let wait_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: `handle` is a valid process handle closed immediately after waiting.
+            unsafe {
+                let _ = WaitForSingleObject(handle, wait_ms);
+                let _ = CloseHandle(handle);
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = timeout;
+    }
+}
+
+fn spawn_detached_target_exe(target_exe: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(target_exe);
+    if let Some(parent) = target_exe.parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|err| format!("failed to relaunch '{}': {err}", target_exe.display()))
+}
+
+fn spawn_detached_apply_helper(helper_exe: &Path, plan_path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(helper_exe);
+    cmd.arg("--worker")
+        .arg("apply-update")
+        .arg("--plan")
+        .arg(plan_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|err| format!("failed to launch portable update helper: {err}"))
+}
+
+fn build_http_client(
+    use_system_proxy: bool,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let redirect_policy = RedirectPolicy::custom(move |attempt| {
+        if attempt.previous().len() >= 8 {
+            return attempt.error("too many update redirects");
+        }
+        match validate_update_url(attempt.url().as_str(), allow_loopback) {
+            Ok(_) => attempt.follow(),
+            Err(err) => attempt.error(err),
+        }
+    });
+
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("Pinex/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .redirect(redirect_policy);
+    if !use_system_proxy {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|err| format!("failed to initialize update HTTP client: {err}"))
+}
+
+async fn send_with_proxy_fallback(
+    url: &reqwest::Url,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<reqwest::Response, String> {
+    let modes: &[bool] = if allow_loopback {
+        &[false]
+    } else {
+        &[true, false]
+    };
+
+    let mut last_err = String::new();
+    for &use_proxy in modes {
+        let client = build_http_client(use_proxy, timeout, allow_loopback)?;
+        match client.get(url.clone()).send().await {
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    return Ok(resp);
+                }
+                let status = resp.status();
+                last_err = format!("HTTP {status} from {}", url.host_str().unwrap_or("update host"));
+                // Only fall back from proxy -> direct on server/proxy errors, never on 404.
+                if status.as_u16() == 404 {
+                    break;
+                }
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+    }
+    Err(format!("update download request failed: {last_err}"))
+}
+
+/// Downloads, SHA-256 verifies, safely extracts, and PE-validates a Windows Portable Mode update
+/// into a temporary staging folder.
+pub async fn download_and_stage_portable_windows_update<F>(
+    version: &str,
+    download_base_url: &str,
+    allow_loopback: bool,
+    min_pe_bytes: u64,
+    mut on_progress: F,
+) -> Result<StagedPortableUpdate, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let clean_version = normalize_semver_string(version)
+        .ok_or_else(|| format!("invalid target update version '{version}'"))?;
+    let tag = format!("v{clean_version}");
+    let asset_name = portable_windows_asset_name(&clean_version)
+        .ok_or_else(|| format!("failed to resolve portable asset name for '{clean_version}'"))?;
+
+    let base = download_base_url.trim_end_matches('/');
+    let checksums_url = validate_update_url(&format!("{base}/{tag}/SHA256SUMS.txt"), allow_loopback)?;
+    let asset_url = validate_update_url(&format!("{base}/{tag}/{asset_name}"), allow_loopback)?;
+
+    // 1. Fetch and parse mandatory SHA256SUMS.txt from the same release tag.
+    let sums_resp =
+        send_with_proxy_fallback(&checksums_url, MANIFEST_REQUEST_TIMEOUT, allow_loopback).await?;
+    let sums_bytes = sums_resp
+        .bytes()
+        .await
+        .map_err(|err| format!("failed reading SHA256SUMS.txt: {err}"))?;
+    if sums_bytes.len() > MAX_CHECKSUMS_BYTES {
+        return Err("SHA256SUMS.txt exceeded maximum allowed size".to_string());
+    }
+    let sums_text = String::from_utf8(sums_bytes.to_vec())
+        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_string())?;
+    let expected_zip_sha = parse_sha256sums(&sums_text, &asset_name)
+        .ok_or_else(|| format!("SHA256SUMS.txt is missing digest for {asset_name}"))?;
+
+    // 2. Stream portable ZIP into temp staging dir while computing SHA-256 and reporting progress.
+    let staging_dir = std::env::temp_dir().join(format!("pinex-update-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|err| format!("failed creating update staging directory: {err}"))?;
+
+    let zip_path = staging_dir.join(&asset_name);
+    let staged_exe = staging_dir.join("pinex.exe");
+
+    let stage_result: Result<StagedPortableUpdate, String> = async {
+        let resp =
+            send_with_proxy_fallback(&asset_url, DOWNLOAD_REQUEST_TIMEOUT, allow_loopback).await?;
+        let total_bytes = resp.content_length();
+        if let Some(total) = total_bytes
+            && total > MAX_PORTABLE_ZIP_BYTES
+        {
+            return Err(format!(
+                "portable archive exceeds size limit ({total} > {MAX_PORTABLE_ZIP_BYTES})"
+            ));
+        }
+
+        let mut file = File::create(&zip_path)
+            .map_err(|err| format!("failed creating staged archive: {err}"))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded = 0u64;
+        let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
+        let mut stream = resp.bytes_stream();
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|err| format!("update stream interrupted: {err}"))?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_PORTABLE_ZIP_BYTES {
+                return Err("portable archive download exceeded maximum allowed size".to_string());
+            }
+            file.write_all(&chunk)
+                .map_err(|err| format!("failed writing portable archive: {err}"))?;
+            hasher.update(&chunk);
+
+            if last_emit.elapsed() >= PROGRESS_THROTTLE {
+                on_progress(downloaded, total_bytes);
+                last_emit = Instant::now();
+            }
+        }
+        file.sync_all()
+            .map_err(|err| format!("failed flushing portable archive: {err}"))?;
+        drop(file);
+        on_progress(downloaded, total_bytes.or(Some(downloaded)));
+
+        let actual_zip_sha = hex_lower(&hasher.finalize());
+        if actual_zip_sha != expected_zip_sha {
+            return Err(format!(
+                "portable archive SHA-256 mismatch (expected {expected_zip_sha}, got {actual_zip_sha})"
+            ));
+        }
+
+        // 3. Extract ONLY pinex.exe and verify PE64 header + architecture + minimum size.
+        let exe_sha256 = extract_portable_exe_from_zip(&zip_path, &staged_exe)?;
+        let _ = fs::remove_file(&zip_path);
+        verify_windows_pe_executable(&staged_exe, min_pe_bytes)?;
+
+        Ok(StagedPortableUpdate {
+            version: clean_version,
+            tag,
+            staging_dir: staging_dir.clone(),
+            staged_exe,
+            exe_sha256,
+        })
+    }
+    .await;
+
+    if stage_result.is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    stage_result
 }
 
 /// Starts a non-blocking update check against GitHub Releases (`latest.json`).
@@ -214,7 +1185,7 @@ pub fn start_install_update(
 pub fn open_releases_page() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let status = std::process::Command::new("/usr/bin/open")
+        let status = Command::new("/usr/bin/open")
             .arg(RELEASES_PAGE_URL)
             .status()
             .map_err(|err| format!("failed to open releases page: {err}"))?;
@@ -227,7 +1198,7 @@ pub fn open_releases_page() -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
+        Command::new("cmd")
             .args(["/C", "start", "", RELEASES_PAGE_URL])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
@@ -326,6 +1297,11 @@ async fn run_check_task(app: &AppHandle, state: &Arc<HostState>, silent: bool) {
 }
 
 async fn run_install_task(app: &AppHandle, state: &Arc<HostState>) {
+    if state.updater.should_use_portable_windows_installer() {
+        run_portable_windows_install_task(app, state).await;
+        return;
+    }
+
     let cached = {
         let mut slot = state.updater.pending.lock().await;
         slot.take()
@@ -408,12 +1384,173 @@ async fn run_install_task(app: &AppHandle, state: &Arc<HostState>) {
     }
 }
 
+async fn run_portable_windows_install_task(app: &AppHandle, state: &Arc<HostState>) {
+    let current_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            mark_update_error(state, format!("failed to resolve current executable: {err}"));
+            return;
+        }
+    };
+    if !can_self_install_portable_exe(&current_exe) {
+        mark_update_error(
+            state,
+            "portable self-update is disabled for local development builds".to_string(),
+        );
+        return;
+    }
+    let Some(target_dir) = current_exe.parent() else {
+        mark_update_error(state, "cannot resolve portable executable directory".to_string());
+        return;
+    };
+    if let Err(err) = verify_dir_writable(target_dir) {
+        mark_update_error(state, err);
+        return;
+    }
+
+    let cached_version = {
+        let mut slot = state.updater.pending.lock().await;
+        slot.take().map(|u| u.version)
+    }
+    .or_else(|| state.updater.snapshot().latest_version);
+
+    let target_version = match cached_version {
+        Some(v) => v,
+        None => {
+            let updater = match app.updater() {
+                Ok(u) => u,
+                Err(err) => {
+                    mark_update_error(state, err.to_string());
+                    return;
+                }
+            };
+            match updater.check().await {
+                Ok(Some(u)) => u.version,
+                Ok(None) => {
+                    state.updater.update_status(|st| {
+                        st.phase = UpdatePhase::UpToDate;
+                        st.latest_version = None;
+                        st.error = None;
+                        st.checked_at_ms = Some(now_epoch_ms());
+                    });
+                    return;
+                }
+                Err(err) => {
+                    mark_update_error(state, err.to_string());
+                    return;
+                }
+            }
+        }
+    };
+
+    let progress_host = Arc::clone(state);
+    let staged = match download_and_stage_portable_windows_update(
+        &target_version,
+        RELEASES_DOWNLOAD_BASE_URL,
+        false,
+        MIN_PRODUCTION_PE_BYTES,
+        move |downloaded, total| {
+            progress_host.updater.update_status(|st| {
+                st.phase = UpdatePhase::Downloading;
+                st.downloaded_bytes = downloaded;
+                if let Some(t) = total {
+                    st.total_bytes = Some(t);
+                }
+            });
+        },
+    )
+    .await
+    {
+        Ok(staged) => staged,
+        Err(err) => {
+            mark_update_error(state, err);
+            return;
+        }
+    };
+
+    state.updater.update_status(|st| {
+        st.phase = UpdatePhase::Installing;
+    });
+
+    let helper_exe = staged.staging_dir.join("pinex-updater.exe");
+    let plan_path = staged.staging_dir.join("plan.json");
+    if let Err(err) = fs::copy(&current_exe, &helper_exe) {
+        let _ = fs::remove_dir_all(&staged.staging_dir);
+        mark_update_error(state, format!("failed preparing update helper: {err}"));
+        return;
+    }
+
+    let plan = PortableUpdatePlan {
+        parent_pid: std::process::id(),
+        target_exe: current_exe,
+        staged_exe: staged.staged_exe,
+        expected_exe_sha256: staged.exe_sha256,
+        staging_dir: staged.staging_dir.clone(),
+        from_version: env!("CARGO_PKG_VERSION").to_string(),
+        to_version: staged.version.clone(),
+        result_path: state.data_dir.join(UPDATE_APPLY_RESULT_FILENAME),
+        min_pe_bytes: MIN_PRODUCTION_PE_BYTES,
+        relaunch_target: true,
+    };
+
+    let plan_json = match serde_json::to_vec_pretty(&plan) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staged.staging_dir);
+            mark_update_error(state, format!("failed serializing update plan: {err}"));
+            return;
+        }
+    };
+    if let Err(err) = fs::write(&plan_path, plan_json) {
+        let _ = fs::remove_dir_all(&staged.staging_dir);
+        mark_update_error(state, format!("failed writing update plan: {err}"));
+        return;
+    }
+
+    if let Err(err) = spawn_detached_apply_helper(&helper_exe, &plan_path) {
+        let _ = fs::remove_dir_all(&staged.staging_dir);
+        mark_update_error(state, err);
+        return;
+    }
+
+    tracing::info!(
+        version = %staged.version,
+        "portable update verified and detached swap helper launched; exiting Pinex"
+    );
+    state.mark_quitting();
+    native_bridge::close_scroll_hud(app);
+    native_bridge::close_ocr_panel(app);
+    native_bridge::close_capture_overlay(app);
+    native_bridge::close_all_pin_windows(app);
+    state.shutdown();
+    app.exit(0);
+}
+
+fn mark_update_error(state: &Arc<HostState>, raw_err: String) {
+    let msg = format_updater_error(&raw_err);
+    tracing::warn!(error = %raw_err, "portable update install failed");
+    state.updater.update_status(|st| {
+        st.phase = UpdatePhase::Error;
+        st.error = Some(msg);
+    });
+}
+
 struct BusyResetGuard<'a>(&'a AtomicBool);
 
 impl Drop for BusyResetGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn now_epoch_ms() -> u64 {
@@ -438,10 +1575,35 @@ fn format_updater_error(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use zip::write::SimpleFileOptions;
+
+    fn build_synthetic_pe64(total_len: usize, machine: u16) -> Vec<u8> {
+        let len = total_len.max(0x100);
+        let mut buf = vec![0u8; len];
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_offset: u32 = 0x80;
+        buf[0x3c..0x40].copy_from_slice(&pe_offset.to_le_bytes());
+        let off = pe_offset as usize;
+        buf[off..off + 4].copy_from_slice(b"PE\0\0");
+        buf[off + 4..off + 6].copy_from_slice(&machine.to_le_bytes());
+        buf
+    }
+
+    fn create_zip_with_entries(zip_path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(zip_path).expect("create zip");
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for (name, data) in entries {
+            writer.start_file(*name, opts).expect("start zip entry");
+            writer.write_all(data).expect("write zip data");
+        }
+        writer.finish().expect("finish zip");
+    }
 
     #[test]
     fn updater_manager_tracks_portable_mode_and_available_version() {
-        let standard = UpdaterManager::new("0.1.0", false);
+        let standard = UpdaterManager::new_for_exe("0.1.0", false, None);
         let snap = standard.snapshot();
         assert_eq!(snap.phase, UpdatePhase::Idle);
         assert_eq!(snap.current_version, "0.1.0");
@@ -454,8 +1616,19 @@ mod tests {
         });
         assert_eq!(standard.available_version().as_deref(), Some("0.2.0"));
 
-        let portable = UpdaterManager::new("0.1.0", true);
-        assert!(!portable.snapshot().can_install_in_app);
+        let portable_installed =
+            UpdaterManager::new_for_exe("0.1.6", true, Some(Path::new("D:\\Pinex\\pinex.exe")));
+        assert_eq!(
+            portable_installed.snapshot().can_install_in_app,
+            cfg!(target_os = "windows")
+        );
+
+        let portable_dev_target = UpdaterManager::new_for_exe(
+            "0.1.6",
+            true,
+            Some(Path::new("C:\\dev\\pinex\\target\\release\\pinex.exe")),
+        );
+        assert!(!portable_dev_target.snapshot().can_install_in_app);
     }
 
     #[test]
@@ -475,5 +1648,298 @@ mod tests {
         let json = serde_json::to_string(&dto).expect("serialize dto");
         let parsed: UpdateStatusDto = serde_json::from_str(&json).expect("deserialize dto");
         assert_eq!(parsed, dto);
+    }
+
+    #[test]
+    fn semver_parsing_and_comparison_handles_prefixes_and_prereleases() {
+        assert!(is_newer_version("0.1.6", "v0.1.7"));
+        assert!(is_newer_version("0.1.7-rc.1", "0.1.7"));
+        assert!(!is_newer_version("0.1.7", "0.1.7-rc.1"));
+        assert!(!is_newer_version("0.1.7", "0.1.7"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert_eq!(
+            portable_windows_asset_name("v0.1.7").as_deref(),
+            Some("pinex-v0.1.7-x86_64-windows-portable.zip")
+        );
+        assert!(portable_windows_asset_name("../0.1.7").is_none());
+    }
+
+    #[test]
+    fn sha256sums_parser_handles_comments_prefixes_and_rejects_malformed() {
+        let hash_a = "a".repeat(64);
+        let hash_b = "ABCDEF01".repeat(8);
+        let manifest = format!(
+            "# Pinex checksums\n\
+             {hash_a}  *./pinex-v0.1.7-x86_64-windows-portable.zip\n\
+             {hash_b}  Pinex_0.1.7_x64-setup.exe\n\
+             deadbeef  broken.zip\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&manifest, "pinex-v0.1.7-x86_64-windows-portable.zip"),
+            Some(hash_a)
+        );
+        assert_eq!(
+            parse_sha256sums(&manifest, "Pinex_0.1.7_x64-setup.exe"),
+            Some(hash_b.to_ascii_lowercase())
+        );
+        assert_eq!(parse_sha256sums(&manifest, "broken.zip"), None);
+        assert_eq!(parse_sha256sums(&manifest, "missing.zip"), None);
+    }
+
+    #[test]
+    fn url_allowlist_enforces_https_and_github_hosts() {
+        assert!(
+            validate_update_url(
+                "https://github.com/Nexusyyan/pinex/releases/download/v0.1.7/SHA256SUMS.txt",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_update_url(
+                "https://release-assets.githubusercontent.com/github-production-release-asset/foo.zip",
+                false
+            )
+            .is_ok()
+        );
+        assert!(validate_update_url("http://github.com/Nexusyyan/pinex", false).is_err());
+        assert!(validate_update_url("https://evil.example.com/pinex.zip", false).is_err());
+        assert!(validate_update_url("http://127.0.0.1:8080/v0.1.7/SHA256SUMS.txt", false).is_err());
+        assert!(validate_update_url("http://127.0.0.1:8080/v0.1.7/SHA256SUMS.txt", true).is_ok());
+    }
+
+    #[test]
+    fn zip_extraction_preserves_only_pinex_exe_and_rejects_zip_slip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let good_zip = dir.path().join("good.zip");
+        let pe = build_synthetic_pe64(2048, IMAGE_FILE_MACHINE_AMD64);
+        create_zip_with_entries(
+            &good_zip,
+            &[
+                ("portable.json", br#"{"portable":true}"#),
+                ("README.md", b"readme"),
+                ("pinex.exe", &pe),
+            ],
+        );
+
+        let dest_exe = dir.path().join("staged").join("pinex.exe");
+        let sha = extract_portable_exe_from_zip(&good_zip, &dest_exe).expect("extract pinex.exe");
+        assert_eq!(sha.len(), 64);
+        assert!(dest_exe.is_file());
+        assert!(!dir.path().join("staged").join("portable.json").exists());
+        verify_windows_pe_executable(&dest_exe, 1024).expect("valid PE64");
+
+        let slip_zip = dir.path().join("slip.zip");
+        create_zip_with_entries(
+            &slip_zip,
+            &[("../evil.txt", b"escape"), ("pinex.exe", &pe)],
+        );
+        let slip_dest = dir.path().join("slip_out").join("pinex.exe");
+        assert!(extract_portable_exe_from_zip(&slip_zip, &slip_dest).is_err());
+    }
+
+    #[test]
+    fn pe_validation_rejects_bad_magic_wrong_arch_and_truncated_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let html = dir.path().join("error.exe");
+        fs::write(&html, b"<html>502 Bad Gateway</html>".repeat(64)).expect("write html");
+        assert!(verify_windows_pe_executable(&html, 512).is_err());
+
+        let arm_pe = dir.path().join("arm64.exe");
+        fs::write(&arm_pe, build_synthetic_pe64(2048, 0xAA64)).expect("write arm64 pe");
+        assert!(verify_windows_pe_executable(&arm_pe, 512).is_err());
+
+        let tiny_pe = dir.path().join("tiny.exe");
+        fs::write(&tiny_pe, build_synthetic_pe64(512, IMAGE_FILE_MACHINE_AMD64))
+            .expect("write tiny pe");
+        assert!(verify_windows_pe_executable(&tiny_pe, 1024).is_err());
+    }
+
+    #[test]
+    fn portable_exe_swap_succeeds_and_rolls_back_cleanly_on_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let portable_marker = dir.path().join("portable.json");
+        let data_dir = dir.path().join("pinex-data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::write(&portable_marker, r#"{"portable":true}"#).expect("portable.json");
+        fs::write(data_dir.join("config.json"), r#"{"ok":true}"#).expect("config.json");
+
+        let mut old_pe = build_synthetic_pe64(2048, IMAGE_FILE_MACHINE_AMD64);
+        old_pe[0x200..0x205].copy_from_slice(b"OLDV1");
+        let mut new_pe = build_synthetic_pe64(2048, IMAGE_FILE_MACHINE_AMD64);
+        new_pe[0x200..0x205].copy_from_slice(b"NEWV2");
+
+        let target_exe = dir.path().join("pinex.exe");
+        let staged_exe = dir.path().join("stage").join("pinex.exe");
+        fs::create_dir_all(staged_exe.parent().unwrap()).expect("stage dir");
+        fs::write(&target_exe, &old_pe).expect("write old exe");
+        fs::write(&staged_exe, &new_pe).expect("write new exe");
+        let new_sha = compute_file_sha256(&staged_exe).expect("hash new exe");
+
+        // 1. Simulated promote failure MUST roll back target_exe to exact OLDV1 bytes.
+        let fail_res = apply_portable_exe_swap_with(
+            &target_exe,
+            &staged_exe,
+            &new_sha,
+            1024,
+            2,
+            Duration::from_millis(5),
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "mock fail")),
+        );
+        assert!(fail_res.is_err());
+        assert_eq!(fs::read(&target_exe).expect("read rolled-back exe"), old_pe);
+        assert!(!portable_new_exe_path(&target_exe).exists());
+
+        // 2. Real swap MUST replace only pinex.exe while preserving portable.json & pinex-data/.
+        apply_portable_exe_swap(&target_exe, &staged_exe, &new_sha, 1024, 2, Duration::from_millis(5))
+            .expect("swap succeeds");
+        assert_eq!(fs::read(&target_exe).expect("read swapped exe"), new_pe);
+        assert_eq!(
+            fs::read_to_string(&portable_marker).expect("portable.json intact"),
+            r#"{"portable":true}"#
+        );
+        assert_eq!(
+            fs::read_to_string(data_dir.join("config.json")).expect("data dir intact"),
+            r#"{"ok":true}"#
+        );
+    }
+
+    #[test]
+    fn apply_update_worker_executes_plan_and_writes_outcome_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target_exe = dir.path().join("pinex.exe");
+        let staging_dir = dir.path().join("staging");
+        fs::create_dir_all(&staging_dir).expect("staging");
+        let staged_exe = staging_dir.join("pinex.exe");
+        let plan_path = staging_dir.join("plan.json");
+        let result_path = dir.path().join(UPDATE_APPLY_RESULT_FILENAME);
+
+        let old_pe = build_synthetic_pe64(2048, IMAGE_FILE_MACHINE_AMD64);
+        let mut new_pe = build_synthetic_pe64(2048, IMAGE_FILE_MACHINE_AMD64);
+        new_pe[0x300..0x306].copy_from_slice(b"V0.1.7");
+        fs::write(&target_exe, &old_pe).expect("write old");
+        fs::write(&staged_exe, &new_pe).expect("write new");
+        let new_sha = compute_file_sha256(&staged_exe).expect("hash");
+
+        let plan = PortableUpdatePlan {
+            parent_pid: 0,
+            target_exe: target_exe.clone(),
+            staged_exe: staged_exe.clone(),
+            expected_exe_sha256: new_sha,
+            staging_dir: staging_dir.clone(),
+            from_version: "0.1.6".to_string(),
+            to_version: "0.1.7".to_string(),
+            result_path: result_path.clone(),
+            min_pe_bytes: 1024,
+            relaunch_target: false,
+        };
+        fs::write(&plan_path, serde_json::to_vec(&plan).expect("json")).expect("write plan");
+
+        let args = vec![
+            "--worker".to_string(),
+            "apply-update".to_string(),
+            "--plan".to_string(),
+            plan_path.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run_apply_update_worker(&args), 0);
+        assert_eq!(fs::read(&target_exe).expect("updated target"), new_pe);
+
+        let outcome: UpdateApplyResult =
+            serde_json::from_str(&fs::read_to_string(&result_path).expect("read outcome"))
+                .expect("parse outcome");
+        assert!(outcome.success);
+        assert_eq!(outcome.from_version, "0.1.6");
+        assert_eq!(outcome.to_version, "0.1.7");
+        assert!(outcome.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn loopback_portable_download_verifies_sha256_extracts_and_rejects_tampering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zip_path = dir.path().join("pinex-v0.2.0-x86_64-windows-portable.zip");
+        let mut pe = build_synthetic_pe64(4096, IMAGE_FILE_MACHINE_AMD64);
+        pe[0x220..0x226].copy_from_slice(b"PINEX2");
+        create_zip_with_entries(
+            &zip_path,
+            &[
+                ("pinex.exe", &pe),
+                ("portable.json", br#"{"portable":true}"#),
+            ],
+        );
+        let zip_bytes = fs::read(&zip_path).expect("read zip bytes");
+        let zip_sha = compute_file_sha256(&zip_path).expect("zip sha");
+        let good_sums = format!("{zip_sha}  pinex-v0.2.0-x86_64-windows-portable.zip\n");
+        let bad_sums = format!("{}  pinex-v0.2.0-x86_64-windows-portable.zip\n", "0".repeat(64));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_zip = zip_bytes.clone();
+        let server_good_sums = good_sums.into_bytes();
+        let server_bad_sums = bad_sums.into_bytes();
+
+        let server_handle = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body): (&str, &[u8]) = match path {
+                    "/v0.2.0/SHA256SUMS.txt" => ("200 OK", &server_good_sums),
+                    "/v0.2.0/pinex-v0.2.0-x86_64-windows-portable.zip" => ("200 OK", &server_zip),
+                    "/bad/v0.2.0/SHA256SUMS.txt" => ("200 OK", &server_bad_sums),
+                    "/bad/v0.2.0/pinex-v0.2.0-x86_64-windows-portable.zip" => {
+                        ("200 OK", &server_zip)
+                    }
+                    _ => ("404 Not Found", b"not found"),
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        let mut progress_seen = 0u64;
+        let base_url = format!("http://{addr}");
+        let staged = download_and_stage_portable_windows_update(
+            "0.2.0",
+            &base_url,
+            true,
+            1024,
+            |downloaded, _total| {
+                progress_seen = downloaded;
+            },
+        )
+        .await
+        .expect("verified portable download succeeds");
+        assert_eq!(progress_seen, zip_bytes.len() as u64);
+        assert_eq!(fs::read(&staged.staged_exe).expect("staged exe"), pe);
+        let _ = fs::remove_dir_all(&staged.staging_dir);
+
+        let tampered_url = format!("http://{addr}/bad");
+        let err = download_and_stage_portable_windows_update(
+            "0.2.0",
+            &tampered_url,
+            true,
+            1024,
+            |_, _| {},
+        )
+        .await
+        .expect_err("tampered digest must fail");
+        assert!(err.contains("SHA-256 mismatch"), "unexpected err: {err}");
+
+        let _ = server_handle.join();
     }
 }

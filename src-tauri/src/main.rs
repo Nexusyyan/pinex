@@ -31,6 +31,10 @@ fn main() {
             let exit_code = pinex_lib::settings_worker::run_tray_worker(parsed);
             std::process::exit(exit_code);
         }
+        pinex_lib::cli::LaunchMode::ApplyUpdateWorker(worker_args) => {
+            let exit_code = pinex_lib::updater::run_apply_update_worker(&worker_args);
+            std::process::exit(exit_code);
+        }
         pinex_lib::cli::LaunchMode::Desktop(options) => {
             pinex_lib::run_with_options(options);
         }

@@ -282,6 +282,24 @@ describe("App Settings & Memory Diagnostics smoke tests", () => {
     window.history.replaceState(
       {},
       "",
+      "/?tab=general&theme=light&locale=zh-CN&platform=windows&portable=1&update=available",
+    );
+    const { unmount: unmountPortable } = render(<App />);
+    expect(await screen.findByText(zhCN["app.portableBadge"])).toBeInTheDocument();
+    expect(
+      screen.getByText(zhCN["general.updatesPortableInPlaceHint"]),
+    ).toBeInTheDocument();
+    const portableInstallBtn = screen.getByRole("button", {
+      name: zhCN["general.updatesInstallBtn"].replace("{version}", "0.2.0"),
+    });
+    await user.click(portableInstallBtn);
+    expect(await screen.findByRole("progressbar")).toBeInTheDocument();
+    unmountPortable();
+
+    resetMockIpcState();
+    window.history.replaceState(
+      {},
+      "",
       "/?view=tray&theme=dark&locale=en&platform=windows&update=available",
     );
     render(<App />);

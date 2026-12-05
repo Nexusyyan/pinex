@@ -59,14 +59,21 @@ function resolveMockPlatform(explicit?: PlatformOs): PlatformOs {
 
 function buildMockPlatformInfo(os: PlatformOs): PlatformInfo {
   const isMac = os === "macos";
+  const portable =
+    typeof window !== "undefined" &&
+    Boolean(resolveQueryOverrides(window.location.search).portable);
   return {
     os,
     arch: isMac ? "aarch64" : "x86_64",
     app_version: "0.1.6",
-    portable_mode: false,
-    data_dir: isMac
-      ? "~/Library/Application Support/io.github.nexusyyan.pinex"
-      : "C:\\Users\\demo\\AppData\\Roaming\\pinex",
+    portable_mode: portable,
+    data_dir: portable
+      ? isMac
+        ? "./pinex-data"
+        : "C:\\Pinex\\pinex-data"
+      : isMac
+        ? "~/Library/Application Support/io.github.nexusyyan.pinex"
+        : "C:\\Users\\demo\\AppData\\Roaming\\pinex",
   };
 }
 

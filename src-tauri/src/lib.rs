@@ -86,6 +86,7 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
 
             app.manage(Arc::clone(&host_state));
             tray::setup_tray(app.handle())?;
+            updater::cleanup_stale_updater_files();
             updater::schedule_startup_check(app.handle().clone(), Arc::clone(&host_state));
 
             // Low-power background sweep compressing idle pin buffers without waking when idle.

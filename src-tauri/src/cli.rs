@@ -46,6 +46,8 @@ pub enum LaunchMode {
     SettingsWorker(Vec<String>),
     /// Ephemeral Custom Tray Popover child process (`--worker tray --x N --y N`).
     TrayWorker(Vec<String>),
+    /// Detached portable self-update swap helper (`--worker apply-update --plan <path>`).
+    ApplyUpdateWorker(Vec<String>),
     /// Normal tray-only desktop host runtime.
     Desktop(DesktopLaunchOptions),
 }
@@ -77,6 +79,9 @@ pub fn parse_launch_mode(args: &[String]) -> LaunchMode {
                     "tray" => {
                         return LaunchMode::TrayWorker(args[i..].to_vec());
                     }
+                    "apply-update" => {
+                        return LaunchMode::ApplyUpdateWorker(args[i..].to_vec());
+                    }
                     _ => {}
                 }
             }
@@ -94,6 +99,9 @@ pub fn parse_launch_mode(args: &[String]) -> LaunchMode {
                 }
                 "tray" => {
                     return LaunchMode::TrayWorker(args[i..].to_vec());
+                }
+                "apply-update" => {
+                    return LaunchMode::ApplyUpdateWorker(args[i..].to_vec());
                 }
                 _ => {}
             }
@@ -244,6 +252,25 @@ mod tests {
         assert!(matches!(
             parse_launch_mode(&to_args(&["pinex", "--worker", "tray", "--x", "100", "--y", "40"])),
             LaunchMode::TrayWorker(_)
+        ));
+
+        assert!(matches!(
+            parse_launch_mode(&to_args(&[
+                "pinex",
+                "--worker",
+                "apply-update",
+                "--plan",
+                "C:\\temp\\plan.json"
+            ])),
+            LaunchMode::ApplyUpdateWorker(_)
+        ));
+        assert!(matches!(
+            parse_launch_mode(&to_args(&[
+                "pinex",
+                "--worker=apply-update",
+                "--plan=/tmp/plan.json"
+            ])),
+            LaunchMode::ApplyUpdateWorker(_)
         ));
     }
 }
