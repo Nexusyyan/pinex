@@ -9,16 +9,17 @@ use std::sync::Mutex;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pinex_capture::{PermissionKind, PermissionStatus};
-use pinex_core::config::{HotkeyConfig, PinDoubleClickAction};
+use pinex_core::config::{HotkeyConfig, PinDoubleClickAction, RecordFormat as CoreRecordFormat};
 use pinex_core::geometry::RectI32;
 use pinex_core::history::{HistoryEntry, HistoryPreview};
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_core::memory::MemorySnapshot;
-use pinex_native_ui::PinSummary;
+use pinex_native_ui::{
+    OverlayPickMode, PinSummary, RecordHudAction, RecordHudCallback, RecordHudSnapshot,
+};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use pinex_native_ui::{ScrollHudAction, ScrollHudSnapshot};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -668,15 +669,20 @@ pub fn relaunch_application(app: &AppHandle) -> Result<(), String> {
 
 /// Captures all displays and opens the native zero-WebView capture overlay.
 pub fn start_capture_overlay(app: &AppHandle) -> Result<(), String> {
-    open_overlay_with_mode(app, false)
+    open_overlay_with_pick_mode(app, OverlayPickMode::Capture)
 }
 
 /// Captures all displays and opens the capture overlay in scroll-region-picker mode.
 pub fn start_scroll_region_picker(app: &AppHandle) -> Result<(), String> {
-    open_overlay_with_mode(app, true)
+    open_overlay_with_pick_mode(app, OverlayPickMode::ScrollCapture)
 }
 
-fn open_overlay_with_mode(app: &AppHandle, scroll_pick_mode: bool) -> Result<(), String> {
+/// Captures all displays and opens the capture overlay in screen-recording region-picker mode.
+pub fn start_record_region_picker(app: &AppHandle) -> Result<(), String> {
+    open_overlay_with_pick_mode(app, OverlayPickMode::Record)
+}
+
+fn open_overlay_with_pick_mode(app: &AppHandle, pick_mode: OverlayPickMode) -> Result<(), String> {
     let state = app
         .try_state::<Arc<HostState>>()
         .ok_or_else(|| "host state unavailable".to_string())?;
@@ -689,14 +695,14 @@ fn open_overlay_with_mode(app: &AppHandle, scroll_pick_mode: bool) -> Result<(),
 
     let theme = state.resolve_ui_theme();
     let locale = state.resolve_ui_locale();
-    native_bridge::open_capture_overlay_with_mode(
+    native_bridge::open_capture_overlay_with_pick_mode(
         app,
         session,
         cfg.core.capture.window_snap,
         cfg.core.capture.element_snap,
         theme,
         locale,
-        scroll_pick_mode,
+        pick_mode,
     )
 }
 
@@ -1588,43 +1594,264 @@ fn sleep_interruptible(control: &ScrollSessionControl, state: &HostState, total_
     }
 }
 
-/// Starts or stops the isolated `--worker record` subprocess and updates the tray icon.
+struct InteractiveRecordGuard {
+    app: AppHandle,
+    state: Arc<HostState>,
+}
+
+impl Drop for InteractiveRecordGuard {
+    fn drop(&mut self) {
+        native_bridge::close_record_hud(&self.app);
+        self.state.end_record_session();
+        tray::refresh_tray_status(&self.app);
+    }
+}
+
+fn resolve_record_screen_bounds(state: &HostState, region: RectI32) -> RectI32 {
+    let cx = region.x + region.width / 2;
+    let cy = region.y + region.height / 2;
+    if let Ok(displays) = state.capture_backend().list_displays() {
+        if let Some(d) = displays.iter().find(|d| {
+            region.x >= d.bounds.x
+                && region.y >= d.bounds.y
+                && region.right() <= d.bounds.right()
+                && region.bottom() <= d.bounds.bottom()
+        }) {
+            return d.bounds;
+        }
+        if let Some(d) = displays.iter().find(|d| {
+            cx >= d.bounds.x
+                && cy >= d.bounds.y
+                && cx < d.bounds.right()
+                && cy < d.bounds.bottom()
+        }) {
+            return d.bounds;
+        }
+        if let Some(primary) = displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())
+        {
+            return primary.bounds;
+        }
+    }
+    RectI32::new(0, 0, 1440, 900)
+}
+
+/// Launches or stops screen recording:
+/// - While recording is active, immediately requests Stop & Save (funneling through the live HUD monitor).
+/// - When idle with `region == None` (tray button or global hotkey), opens the native region-picker
+///   overlay in Record mode so the user can pick a window, drag a region, or press `F` for full screen.
+/// - When idle with `region == Some(r)`, starts an interactive recording session with a native
+///   zero-WebView HUD (excluded from capture), live timer, Stop/Cancel buttons, and completion toast.
 pub fn toggle_recording_action(app: &AppHandle, region: Option<RectI32>) {
     let Some(state) = app.try_state::<Arc<HostState>>() else {
         return;
     };
-    if !state.is_recording() && ensure_screen_recording_or_guide(app, &state).is_err() {
+    if state.is_recording() {
+        state.request_record_action(RecordHudAction::Stop);
         return;
     }
+    if ensure_screen_recording_or_guide(app, &state).is_err() {
+        return;
+    }
+    let Some(target_region) = region else {
+        if let Err(err) = start_record_region_picker(app) {
+            tracing::warn!(error = %err, "failed to open screen recording region picker");
+            let fallback_anchor = resolve_record_screen_bounds(&state, RectI32::new(0, 0, 1, 1));
+            native_bridge::notify_record_failed(app, &state, fallback_anchor, &err);
+        }
+        return;
+    };
+
     let shared = Arc::clone(state.inner());
     let app_handle = app.clone();
     let _ = thread::Builder::new()
-        .name("pinex-record-toggle".to_string())
+        .name("pinex-record-session".to_string())
         .spawn(move || {
-            match shared.toggle_recording(region) {
-                Ok(Some(summary)) => {
-                    tracing::info!(
-                        output = %summary.output_path,
-                        encoded = summary.metrics.frames_encoded,
-                        dropped = summary.metrics.frames_dropped,
-                        "screen recording finalized"
-                    );
-                }
-                Ok(None) => {
-                    tracing::info!("ephemeral screen recording started");
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "recording toggle failed");
-                }
-            }
-            tray::refresh_tray_status(&app_handle);
+            run_interactive_record_session(app_handle, shared, target_region);
         });
+}
+
+fn run_interactive_record_session(app: AppHandle, state: Arc<HostState>, target_region: RectI32) {
+    if !state.try_begin_record_session() {
+        return;
+    }
+    let _guard = InteractiveRecordGuard {
+        app: app.clone(),
+        state: Arc::clone(&state),
+    };
+
+    if target_region.width < 16 || target_region.height < 16 {
+        tracing::warn!(?target_region, "ignoring record region smaller than 16x16");
+        native_bridge::notify_record_failed(
+            &app,
+            &state,
+            target_region,
+            "Selected recording area is too small",
+        );
+        return;
+    }
+
+    // Wait briefly so the preceding capture overlay finishes compositing out before Frame 0.
+    thread::sleep(Duration::from_millis(110));
+    if state.is_quitting() || state.take_pending_record_action().is_some() {
+        return;
+    }
+
+    let Ok(cfg) = state.get_config() else {
+        return;
+    };
+    let screen_bounds = resolve_record_screen_bounds(&state, target_region);
+    let format_label = match cfg.core.record.format {
+        CoreRecordFormat::Mp4 => "MP4".to_string(),
+        CoreRecordFormat::Gif => "GIF".to_string(),
+    };
+    let fps = cfg.core.record.fps.clamp(1, 60);
+    let width = ((target_region.width.max(2) as u32) & !1).max(2);
+    let height = ((target_region.height.max(2) as u32) & !1).max(2);
+    let mut snapshot = RecordHudSnapshot {
+        elapsed_secs: 0,
+        format_label,
+        fps,
+        width,
+        height,
+        finalizing: false,
+    };
+
+    let cb_state = Arc::clone(&state);
+    let hud_cb: RecordHudCallback = Arc::new(move |action: RecordHudAction| {
+        cb_state.request_record_action(action);
+    });
+
+    let theme = state.resolve_ui_theme();
+    let locale = state.resolve_ui_locale();
+    if let Err(err) = native_bridge::open_record_hud(
+        &app,
+        target_region,
+        screen_bounds,
+        snapshot.clone(),
+        theme,
+        locale,
+        hud_cb,
+    ) {
+        tracing::warn!(error = %err, "failed to open live screen recording HUD");
+    }
+
+    if let Err(err) = state.start_recording_worker(Some(target_region)) {
+        tracing::warn!(error = %err, "failed to start screen recording worker");
+        native_bridge::close_record_hud(&app);
+        native_bridge::notify_record_failed(&app, &state, target_region, &err);
+        return;
+    }
+
+    tracing::info!(?target_region, fps, "ephemeral screen recording started");
+    tray::refresh_tray_status(&app);
+
+    let started = Instant::now();
+    let mut last_secs = 0u64;
+    let mut worker_exited = false;
+    let requested_action = loop {
+        if state.is_quitting() {
+            break RecordHudAction::Stop;
+        }
+        if let Some(action) = state.take_pending_record_action() {
+            break action;
+        }
+        if !state.is_record_worker_running() {
+            worker_exited = true;
+            break RecordHudAction::Stop;
+        }
+        let elapsed_secs = started.elapsed().as_secs();
+        if elapsed_secs != last_secs {
+            last_secs = elapsed_secs;
+            snapshot.elapsed_secs = elapsed_secs;
+            native_bridge::update_record_hud(&app, snapshot.clone());
+        }
+        thread::sleep(Duration::from_millis(120));
+    };
+
+    if requested_action == RecordHudAction::Cancel && !worker_exited {
+        let cancel_res = state.cancel_recording_worker();
+        native_bridge::close_record_hud(&app);
+        match cancel_res {
+            Ok(_) => {
+                tracing::info!("screen recording cancelled and discarded");
+                native_bridge::notify_record_cancelled(&app, &state, target_region);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "screen recording cancel encountered error");
+                native_bridge::notify_record_cancelled(&app, &state, target_region);
+            }
+        }
+        return;
+    }
+
+    if !worker_exited {
+        snapshot.elapsed_secs = started.elapsed().as_secs();
+        snapshot.finalizing = true;
+        native_bridge::update_record_hud(&app, snapshot);
+    }
+
+    let outcome = if worker_exited {
+        state
+            .take_finished_recording_worker()
+            .unwrap_or_else(|| state.stop_recording_worker())
+    } else {
+        state.stop_recording_worker()
+    };
+
+    native_bridge::close_record_hud(&app);
+
+    match outcome {
+        Ok(summary) if summary.cancelled => {
+            tracing::info!("screen recording cancelled");
+            native_bridge::notify_record_cancelled(&app, &state, target_region);
+        }
+        Ok(summary) => {
+            let output_path = PathBuf::from(&summary.output_path);
+            tracing::info!(
+                output = %summary.output_path,
+                encoded = summary.metrics.frames_encoded,
+                dropped = summary.metrics.frames_dropped,
+                elapsed_ms = summary.elapsed_ms,
+                "screen recording finalized"
+            );
+            if output_path.exists() {
+                native_bridge::notify_record_saved(
+                    &app,
+                    &state,
+                    target_region,
+                    &output_path,
+                    summary.elapsed_ms,
+                );
+                if !autostart::is_autostart_isolated()
+                    && !state.is_quitting()
+                    && let Err(err) = reveal_path_in_file_manager(&output_path)
+                {
+                    tracing::warn!(error = %err, "failed to reveal saved recording in file manager");
+                }
+            } else {
+                native_bridge::notify_record_failed(
+                    &app,
+                    &state,
+                    target_region,
+                    "No video frames were captured",
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "screen recording failed");
+            native_bridge::notify_record_failed(&app, &state, target_region, &err);
+        }
+    }
 }
 
 /// Gracefully shuts down all workers/pins and terminates the application.
 pub fn quit_application(app: &AppHandle) {
     native_bridge::close_capture_overlay(app);
     native_bridge::close_scroll_hud(app);
+    native_bridge::close_record_hud(app);
     native_bridge::close_ocr_panel(app);
     native_bridge::close_all_pin_windows(app);
     if let Some(state) = app.try_state::<Arc<HostState>>() {

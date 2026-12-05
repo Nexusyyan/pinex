@@ -11,8 +11,9 @@ use pinex_core::geometry::{DisplayInfo, RectI32};
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_native_ui::{
     CaptureCommitAction, FeedbackToastKind, FeedbackToastPayload, NativeUiCallback, NativeUiEvent,
-    OcrPanelAction, OcrPanelCallback, OcrPanelStatus, PinContextAction, PinId, ScrollHudCallback,
-    ScrollHudSnapshot, UiLocale, UiTheme, hud_labels,
+    OcrPanelAction, OcrPanelCallback, OcrPanelStatus, OverlayPickMode, PinContextAction, PinId,
+    RecordHudCallback, RecordHudSnapshot, ScrollHudCallback, ScrollHudSnapshot, UiLocale, UiTheme,
+    hud_labels,
 };
 use tauri::{AppHandle, Manager};
 
@@ -31,6 +32,8 @@ thread_local! {
         RefCell::new(HashMap::new());
     static MAC_SCROLL_HUD: RefCell<Option<pinex_native_ui::macos::PinexScrollHud>> =
         const { RefCell::new(None) };
+    static MAC_RECORD_HUD: RefCell<Option<pinex_native_ui::macos::PinexRecordHud>> =
+        const { RefCell::new(None) };
     static MAC_OCR_PANEL: RefCell<Option<pinex_native_ui::macos::PinexOcrPanel>> =
         const { RefCell::new(None) };
     static MAC_FEEDBACK_TOAST: RefCell<Option<pinex_native_ui::macos::PinexFeedbackToast>> =
@@ -44,6 +47,8 @@ thread_local! {
     static WIN_PINS: RefCell<HashMap<PinId, pinex_native_ui::windows::PinHwnd>> =
         RefCell::new(HashMap::new());
     static WIN_SCROLL_HUD: RefCell<Option<pinex_native_ui::windows::ScrollHudHwnd>> =
+        const { RefCell::new(None) };
+    static WIN_RECORD_HUD: RefCell<Option<pinex_native_ui::windows::RecordHudHwnd>> =
         const { RefCell::new(None) };
     static WIN_OCR_PANEL: RefCell<Option<pinex_native_ui::windows::OcrResultHwnd>> =
         const { RefCell::new(None) };
@@ -92,6 +97,32 @@ pub fn open_capture_overlay_with_mode(
     locale: UiLocale,
     scroll_pick_mode: bool,
 ) -> Result<(), String> {
+    let pick_mode = if scroll_pick_mode {
+        OverlayPickMode::ScrollCapture
+    } else {
+        OverlayPickMode::Capture
+    };
+    open_capture_overlay_with_pick_mode(
+        app,
+        session,
+        window_snap,
+        element_snap,
+        theme,
+        locale,
+        pick_mode,
+    )
+}
+
+/// Opens the native zero-WebView capture overlay in an explicit [`OverlayPickMode`].
+pub fn open_capture_overlay_with_pick_mode(
+    app: &AppHandle,
+    session: CaptureSession,
+    window_snap: bool,
+    element_snap: bool,
+    theme: UiTheme,
+    locale: UiLocale,
+    pick_mode: OverlayPickMode,
+) -> Result<(), String> {
     let app_handle = app.clone();
     let callback = make_native_ui_callback(app.clone());
 
@@ -107,14 +138,14 @@ pub fn open_capture_overlay_with_mode(
                     if let Some(existing) = slot.borrow_mut().take() {
                         existing.close();
                     }
-                    match pinex_native_ui::macos::PinexOverlayPanel::open_with_mode(
+                    match pinex_native_ui::macos::PinexOverlayPanel::open_with_pick_mode(
                         mtm,
                         session,
                         window_snap,
                         element_snap,
                         theme,
                         locale,
-                        scroll_pick_mode,
+                        pick_mode,
                         Some(callback),
                     ) {
                         Ok(panel) => {
@@ -137,13 +168,13 @@ pub fn open_capture_overlay_with_mode(
                     if let Some(mut existing) = slot.borrow_mut().take() {
                         existing.close();
                     }
-                    match pinex_native_ui::windows::OverlayHwnd::open_with_mode(
+                    match pinex_native_ui::windows::OverlayHwnd::open_with_pick_mode(
                         session,
                         window_snap,
                         element_snap,
                         theme,
                         locale,
-                        scroll_pick_mode,
+                        pick_mode,
                         Some(callback),
                     ) {
                         Ok(hwnd) => {
@@ -167,7 +198,7 @@ pub fn open_capture_overlay_with_mode(
             element_snap,
             theme,
             locale,
-            scroll_pick_mode,
+            pick_mode,
             callback,
         );
         Ok(())
@@ -407,6 +438,156 @@ pub fn close_scroll_hud(app: &AppHandle) {
     {
         let _ = app.run_on_main_thread(|| {
             WIN_SCROLL_HUD.with(|slot| {
+                if let Some(mut existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+            });
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+    }
+}
+
+/// Opens the native zero-WebView live Screen Recording HUD (click-through border + draggable control pill).
+pub fn open_record_hud(
+    app: &AppHandle,
+    region: RectI32,
+    screen_bounds: RectI32,
+    initial: RecordHudSnapshot,
+    theme: UiTheme,
+    locale: UiLocale,
+    callback: RecordHudCallback,
+) -> Result<(Vec<u32>, RectI32), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(Vec<u32>, RectI32), String>>(1);
+        app.run_on_main_thread(move || {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                let _ = tx.send(Err("open_record_hud invoked off macOS main thread".to_string()));
+                return;
+            };
+            MAC_RECORD_HUD.with(|slot| {
+                if let Some(existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+                match pinex_native_ui::macos::PinexRecordHud::open(
+                    mtm,
+                    region,
+                    screen_bounds,
+                    initial,
+                    theme,
+                    locale,
+                    callback,
+                ) {
+                    Ok(hud) => {
+                        let ids = hud.window_numbers();
+                        let ctrl_rect = hud.control_rect();
+                        *slot.borrow_mut() = Some(hud);
+                        let _ = tx.send(Ok((ids, ctrl_rect)));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                    }
+                }
+            });
+        })
+        .map_err(|err| format!("failed to dispatch record HUD to main thread: {err}"))?;
+
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|err| format!("timed out waiting for record HUD creation: {err}"))?
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(Vec<u32>, RectI32), String>>(1);
+        app.run_on_main_thread(move || {
+            WIN_RECORD_HUD.with(|slot| {
+                if let Some(mut existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+                match pinex_native_ui::windows::RecordHudHwnd::open(
+                    region,
+                    screen_bounds,
+                    initial,
+                    theme,
+                    locale,
+                    callback,
+                ) {
+                    Ok(hud) => {
+                        let ids = hud.window_numbers();
+                        let ctrl_rect = hud.control_rect();
+                        *slot.borrow_mut() = Some(hud);
+                        let _ = tx.send(Ok((ids, ctrl_rect)));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                    }
+                }
+            });
+        })
+        .map_err(|err| format!("failed to dispatch record HUD to main thread: {err}"))?;
+
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|err| format!("timed out waiting for record HUD creation: {err}"))?
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, region, screen_bounds, initial, theme, locale, callback);
+        Ok((Vec::new(), RectI32::new(0, 0, 0, 0)))
+    }
+}
+
+/// Updates the native live Screen Recording HUD timer and finalizing state on the OS main thread.
+pub fn update_record_hud(app: &AppHandle, snapshot: RecordHudSnapshot) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            MAC_RECORD_HUD.with(|slot| {
+                if let Some(hud) = slot.borrow().as_ref() {
+                    hud.update(snapshot);
+                }
+            });
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            WIN_RECORD_HUD.with(|slot| {
+                if let Some(hud) = slot.borrow_mut().as_mut() {
+                    hud.update(snapshot);
+                }
+            });
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, snapshot);
+    }
+}
+
+/// Closes any open native live Screen Recording HUD on the OS main thread.
+pub fn close_record_hud(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(|| {
+            MAC_RECORD_HUD.with(|slot| {
+                if let Some(existing) = slot.borrow_mut().take() {
+                    existing.close();
+                }
+            });
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app.run_on_main_thread(|| {
+            WIN_RECORD_HUD.with(|slot| {
                 if let Some(mut existing) = slot.borrow_mut().take() {
                     existing.close();
                 }
@@ -730,6 +911,64 @@ fn notify_copy_hex_result(
         },
     };
     show_feedback_toast(app, state, payload);
+}
+
+pub fn notify_record_saved(
+    app: &AppHandle,
+    state: &HostState,
+    region: RectI32,
+    output_path: &std::path::Path,
+    elapsed_ms: u64,
+) {
+    let labels = hud_labels(state.resolve_ui_locale());
+    let file_name = output_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("recording");
+    let secs = (elapsed_ms as f64) / 1000.0;
+    let detail = if secs >= 0.1 {
+        format!("{file_name} \u{00B7} {secs:.1}s")
+    } else {
+        file_name.to_string()
+    };
+    show_feedback_toast(
+        app,
+        state,
+        FeedbackToastPayload {
+            title: labels.toast_record_saved.clone(),
+            detail: Some(detail),
+            kind: FeedbackToastKind::Success,
+            anchor_region: region,
+        },
+    );
+}
+
+pub fn notify_record_cancelled(app: &AppHandle, state: &HostState, region: RectI32) {
+    let labels = hud_labels(state.resolve_ui_locale());
+    show_feedback_toast(
+        app,
+        state,
+        FeedbackToastPayload {
+            title: labels.toast_record_cancelled.clone(),
+            detail: None,
+            kind: FeedbackToastKind::Success,
+            anchor_region: region,
+        },
+    );
+}
+
+pub fn notify_record_failed(app: &AppHandle, state: &HostState, region: RectI32, err: &str) {
+    let labels = hud_labels(state.resolve_ui_locale());
+    show_feedback_toast(
+        app,
+        state,
+        FeedbackToastPayload {
+            title: labels.toast_record_failed.clone(),
+            detail: Some(err.to_string()),
+            kind: FeedbackToastKind::Error,
+            anchor_region: region,
+        },
+    );
 }
 
 /// Closes any currently open native capture overlay on the OS main thread.

@@ -377,10 +377,17 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        let _ = position;
-                        hide_tray_popup(app_handle);
-                        if let Err(err) = commands::start_capture_overlay(app_handle) {
-                            tracing::warn!(error = %err, "tray left-click capture failed");
+                        let recording = app_handle
+                            .try_state::<Arc<HostState>>()
+                            .is_some_and(|s| s.is_recording());
+                        if recording {
+                            toggle_tray_popup(app_handle, Some(position));
+                        } else {
+                            let _ = position;
+                            hide_tray_popup(app_handle);
+                            if let Err(err) = commands::start_capture_overlay(app_handle) {
+                                tracing::warn!(error = %err, "tray left-click capture failed");
+                            }
                         }
                     }
                 }

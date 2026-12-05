@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use pinex_capture::{CaptureBackend, PermissionStatus};
 use pinex_core::clipboard::{
@@ -15,7 +15,7 @@ use pinex_core::clipboard::{
 use pinex_core::config::{
     AppConfig, DataDirResolution, ImageFormat, LanguageSetting, OcrEnginePreference,
     RecordFormat as CoreRecordFormat, ThemeSetting, atomic_write_bytes_with_swap, config_path_in,
-    format_filename, replace_file_atomic,
+    format_filename_local, replace_file_atomic,
 };
 use pinex_core::geometry::RectI32;
 use pinex_core::history::{
@@ -23,7 +23,7 @@ use pinex_core::history::{
 };
 use pinex_core::image_buf::RgbaBuffer;
 use pinex_core::memory::{MemorySnapshot, MemoryTracker};
-use pinex_native_ui::{PinManager, PinSummary, UiLocale, UiTheme};
+use pinex_native_ui::{PinManager, PinSummary, RecordHudAction, UiLocale, UiTheme};
 use pinex_ocr::{
     MAX_FRAME_BYTES, OcrEngineMode, OcrImageFormat, OcrRequest, OcrResponse, OcrSupervisor,
 };
@@ -198,6 +198,8 @@ pub struct HostState {
     shortcut_map: RwLock<HashMap<Shortcut, HotkeyAction>>,
     last_region: Mutex<Option<RectI32>>,
     scroll_active: AtomicBool,
+    record_session_active: AtomicBool,
+    record_pending_action: Mutex<Option<RecordHudAction>>,
     quitting: AtomicBool,
 }
 
@@ -232,6 +234,8 @@ impl HostState {
             shortcut_map: RwLock::new(HashMap::new()),
             last_region: Mutex::new(None),
             scroll_active: AtomicBool::new(false),
+            record_session_active: AtomicBool::new(false),
+            record_pending_action: Mutex::new(None),
             quitting: AtomicBool::new(false),
         }
     }
@@ -575,9 +579,8 @@ impl HostState {
     pub fn save_image(&self, image: &RgbaBuffer, label: &str) -> Result<PathBuf, String> {
         let cfg = self.get_config()?;
         let output_dir = self.resolve_output_dir(&cfg);
-        let unix_secs = now_unix_secs();
         let ext = cfg.core.output.format.extension();
-        let filename = format_filename(&cfg.core.output.filename_template, unix_secs, ext);
+        let filename = format_filename_local(&cfg.core.output.filename_template, ext);
         let target = unique_output_path(&output_dir, &filename);
 
         let encoded =
@@ -623,9 +626,8 @@ impl HostState {
     ) -> Result<Option<SaveAsResult>, String> {
         let cfg = self.get_config()?;
         let initial_dir = self.resolve_output_dir(&cfg);
-        let suggested = format_filename(
+        let suggested = format_filename_local(
             &cfg.core.output.filename_template,
-            now_unix_secs(),
             cfg.core.output.format.extension(),
         );
         let Some(selection) = dialog.prompt_save_as(
@@ -726,31 +728,65 @@ impl HostState {
         Ok(response)
     }
 
-    /// Returns `true` when the ephemeral recorder worker is currently active.
+    /// Returns `true` when an interactive recording session or ephemeral recorder worker is active.
     #[must_use]
     pub fn is_recording(&self) -> bool {
+        self.record_session_active.load(Ordering::Acquire)
+            || self.record_supervisor.is_worker_running()
+    }
+
+    /// Returns `true` while the isolated `--worker record` child process itself is alive.
+    #[must_use]
+    pub fn is_record_worker_running(&self) -> bool {
         self.record_supervisor.is_worker_running()
     }
 
-    /// Starts or stops the ephemeral `--worker record` subprocess.
-    /// Returns `Ok(Some(summary))` when stopping an active recording, or `Ok(None)` when started.
-    pub fn toggle_recording(
+    /// Atomically marks an interactive recording session active and clears stale control signals.
+    #[must_use]
+    pub fn try_begin_record_session(&self) -> bool {
+        if self
+            .record_session_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if let Ok(mut pending) = self.record_pending_action.lock() {
+                *pending = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Releases the active recording session lock and clears any queued HUD action.
+    pub fn end_record_session(&self) {
+        if let Ok(mut pending) = self.record_pending_action.lock() {
+            *pending = None;
+        }
+        self.record_session_active.store(false, Ordering::Release);
+    }
+
+    /// Queues a Stop or Cancel request for the currently active recording monitor thread.
+    pub fn request_record_action(&self, action: RecordHudAction) {
+        if let Ok(mut pending) = self.record_pending_action.lock()
+            && pending.is_none()
+        {
+            *pending = Some(action);
+        }
+    }
+
+    /// Consumes the pending Stop or Cancel request for the active recording monitor, if any.
+    #[must_use]
+    pub fn take_pending_record_action(&self) -> Option<RecordHudAction> {
+        self.record_pending_action.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Spawns a fresh isolated `--worker record` subprocess for `region` and returns its
+    /// resolved `(output_path, format, fps, max_duration_secs)`.
+    pub fn start_recording_worker(
         &self,
         region: Option<RectI32>,
-    ) -> Result<Option<RecordWorkerSummary>, String> {
-        if self.record_supervisor.is_worker_running() {
-            let summary = self
-                .record_supervisor
-                .stop()
-                .map_err(|err| err.to_string())?;
-            let _ = self.memory_snapshot();
-            return Ok(Some(summary));
-        }
-        if let Some(finished) = self.record_supervisor.take_finished_result() {
-            let _ = self.memory_snapshot();
-            return finished.map(Some).map_err(|err| err.to_string());
-        }
-
+    ) -> Result<(PathBuf, WorkerRecordFormat, u32, u32), String> {
         let cfg = self.get_config()?;
         let format = match cfg.core.record.format {
             CoreRecordFormat::Mp4 => WorkerRecordFormat::Mp4,
@@ -767,12 +803,12 @@ impl HostState {
                 output_dir.display()
             )
         })?;
-        let filename = format_filename(&cfg.core.output.filename_template, now_unix_secs(), ext);
+        let filename = format_filename_local(&cfg.core.output.filename_template, ext);
         let output_path = unique_output_path(&output_dir, &filename);
 
         let rec_cfg = WorkerRecordConfig {
             format,
-            output_path,
+            output_path: output_path.clone(),
             region: region.map(RecordRegion::from),
             fps: cfg.core.record.fps,
             max_duration_secs: cfg.core.record.max_duration_secs,
@@ -782,6 +818,49 @@ impl HostState {
             .start(&rec_cfg)
             .map_err(|err| err.to_string())?;
         let _ = self.memory_snapshot();
+        Ok((output_path, format, rec_cfg.fps, rec_cfg.max_duration_secs))
+    }
+
+    /// Gracefully stops the running recorder worker and returns its finalization summary.
+    pub fn stop_recording_worker(&self) -> Result<RecordWorkerSummary, String> {
+        let summary = self
+            .record_supervisor
+            .stop()
+            .map_err(|err| err.to_string())?;
+        let _ = self.memory_snapshot();
+        Ok(summary)
+    }
+
+    /// Cancels the running recorder worker, instructing it to discard any partial output file.
+    pub fn cancel_recording_worker(&self) -> Result<RecordWorkerSummary, String> {
+        let summary = self
+            .record_supervisor
+            .cancel()
+            .map_err(|err| err.to_string())?;
+        let _ = self.memory_snapshot();
+        Ok(summary)
+    }
+
+    /// Collects the result of a recorder worker that already exited on its own (e.g. error or max duration).
+    pub fn take_finished_recording_worker(&self) -> Option<Result<RecordWorkerSummary, String>> {
+        let finished = self.record_supervisor.take_finished_result()?;
+        let _ = self.memory_snapshot();
+        Some(finished.map_err(|err| err.to_string()))
+    }
+
+    /// Starts or stops the ephemeral `--worker record` subprocess.
+    /// Returns `Ok(Some(summary))` when stopping an active recording, or `Ok(None)` when started.
+    pub fn toggle_recording(
+        &self,
+        region: Option<RectI32>,
+    ) -> Result<Option<RecordWorkerSummary>, String> {
+        if self.record_supervisor.is_worker_running() {
+            return self.stop_recording_worker().map(Some);
+        }
+        if let Some(finished) = self.take_finished_recording_worker() {
+            return finished.map(Some);
+        }
+        let _ = self.start_recording_worker(region)?;
         Ok(None)
     }
 
@@ -861,7 +940,7 @@ impl HostState {
                 output_dir.display()
             )
         })?;
-        let filename = format_filename(&cfg.core.output.filename_template, now_unix_secs(), "png");
+        let filename = format_filename_local(&cfg.core.output.filename_template, "png");
         let output_path = unique_output_path(&output_dir, &filename);
 
         scroll_loop
@@ -912,7 +991,7 @@ impl HostState {
                 output_dir.display()
             )
         })?;
-        let filename = format_filename(&cfg.core.output.filename_template, now_unix_secs(), "png");
+        let filename = format_filename_local(&cfg.core.output.filename_template, "png");
         Ok(unique_output_path(&output_dir, &filename))
     }
 
@@ -1046,13 +1125,6 @@ impl Drop for ScrollActiveGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn unique_output_path(dir: &Path, filename: &str) -> PathBuf {
