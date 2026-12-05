@@ -84,11 +84,6 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
@@ -271,7 +266,5 @@ jobs:
       - name: Rust Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Rust workspace tests (nextest + doctests)
-        run: |
-          cargo nextest run --workspace
-          cargo test --workspace --doc
+      - name: Rust workspace tests
+        run: cargo test --workspace

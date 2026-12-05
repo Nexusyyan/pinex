@@ -89,12 +89,6 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Install cargo-nextest
-        if: ${{ inputs.skip_rust_checks != true }}
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
@@ -187,8 +181,7 @@ jobs:
         if: ${{ inputs.skip_rust_checks != true }}
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo nextest run --workspace
-          cargo test --workspace --doc
+          cargo test --workspace
 
       - name: Import macOS code signing certificate (optional)
         id: codesign
@@ -408,12 +401,6 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Install cargo-nextest
-        if: ${{ inputs.skip_rust_checks != true }}
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
@@ -506,8 +493,7 @@ jobs:
         if: ${{ inputs.skip_rust_checks != true }}
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo nextest run --workspace
-          cargo test --workspace --doc
+          cargo test --workspace
 
       - name: Build Windows NSIS installer and signed updater artifact
         env:
