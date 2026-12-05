@@ -32,6 +32,15 @@ pub enum CapturePhase {
     Cancelled,
 }
 
+/// Target workflow mode when opening the native region-selection overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayPickMode {
+    #[default]
+    Capture,
+    ScrollCapture,
+    Record,
+}
+
 /// Keyboard modifier flags normalized across macOS (Cmd) and Windows (Ctrl).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Modifiers {
@@ -89,6 +98,7 @@ pub enum ControllerOutcome {
 pub struct CaptureController {
     phase: CapturePhase,
     virtual_bounds: RectI32,
+    display_bounds: Vec<RectI32>,
     safe_work_areas: Vec<RectI32>,
     selection: Option<RectI32>,
     last_region: Option<RectI32>,
@@ -100,7 +110,7 @@ pub struct CaptureController {
     window_only_snap: bool,
     window_snap_enabled: bool,
     element_snap_enabled: bool,
-    scroll_pick_mode: bool,
+    pick_mode: OverlayPickMode,
     pin_edit_id: Option<PinId>,
     active_tool: AnnotationTool,
     tool_style: ToolStyle,
@@ -125,6 +135,7 @@ impl CaptureController {
         Self {
             phase: CapturePhase::Idle,
             virtual_bounds,
+            display_bounds: Vec::new(),
             safe_work_areas: Vec::new(),
             selection: None,
             last_region: None,
@@ -136,7 +147,7 @@ impl CaptureController {
             window_only_snap: false,
             window_snap_enabled: true,
             element_snap_enabled: false,
-            scroll_pick_mode: false,
+            pick_mode: OverlayPickMode::Capture,
             pin_edit_id: None,
             active_tool: AnnotationTool::Select,
             tool_style: ToolStyle {
@@ -181,7 +192,7 @@ impl CaptureController {
         self.window_only_snap = false;
         self.window_snap_enabled = window_snap_enabled;
         self.element_snap_enabled = element_snap_enabled;
-        self.scroll_pick_mode = false;
+        self.pick_mode = OverlayPickMode::Capture;
         self.pin_edit_id = None;
         self.locale = locale;
         self.selection = None;
@@ -195,6 +206,11 @@ impl CaptureController {
         self.drawing_points.clear();
         self.text_editing = None;
         self.phase = CapturePhase::HoverSnap;
+    }
+
+    /// Configures per-monitor full bounds so full-screen shortcuts target the active monitor.
+    pub fn set_display_bounds(&mut self, bounds: Vec<RectI32>) {
+        self.display_bounds = bounds;
     }
 
     /// Configures usable per-display work areas (excluding OS Dock/Taskbar and Menu Bar)
@@ -246,14 +262,45 @@ impl CaptureController {
             .unwrap_or(self.virtual_bounds)
     }
 
+    /// Configures the overlay pick mode (`Capture`, `ScrollCapture`, or `Record`).
+    pub fn set_pick_mode(&mut self, mode: OverlayPickMode) {
+        self.pick_mode = mode;
+    }
+
+    /// Active overlay pick mode.
+    pub fn pick_mode(&self) -> OverlayPickMode {
+        self.pick_mode
+    }
+
     /// Configures scroll-pick mode: completing a snap click or drag immediately commits
     /// `CaptureCommitAction::ScrollCapture` instead of opening the annotation toolbar.
     pub fn set_scroll_pick_mode(&mut self, enabled: bool) {
-        self.scroll_pick_mode = enabled;
+        self.pick_mode = if enabled {
+            OverlayPickMode::ScrollCapture
+        } else {
+            OverlayPickMode::Capture
+        };
     }
 
     pub fn is_scroll_pick_mode(&self) -> bool {
-        self.scroll_pick_mode
+        self.pick_mode == OverlayPickMode::ScrollCapture
+    }
+
+    pub fn is_record_pick_mode(&self) -> bool {
+        self.pick_mode == OverlayPickMode::Record
+    }
+
+    fn active_monitor_bounds(&self) -> RectI32 {
+        let pt = self.cursor_pos;
+        if let Some(&disp) = self.display_bounds.iter().find(|d| {
+            pt.x >= d.x && pt.y >= d.y && pt.x < d.right() && pt.y < d.bottom()
+        }) {
+            return disp;
+        }
+        self.display_bounds
+            .first()
+            .copied()
+            .unwrap_or(self.virtual_bounds)
     }
 
     pub fn window_snap_enabled(&self) -> bool {
@@ -507,7 +554,7 @@ impl CaptureController {
     pub fn begin_pin_annotation(&mut self, pin_id: PinId, pin_bounds: RectI32, locale: UiLocale) {
         let clamped = clamp_rect(pin_bounds, self.virtual_bounds);
         self.pin_edit_id = Some(pin_id);
-        self.scroll_pick_mode = false;
+        self.pick_mode = OverlayPickMode::Capture;
         self.window_snap_enabled = false;
         self.element_snap_enabled = false;
         self.snap_candidates.clear();
@@ -861,12 +908,19 @@ impl CaptureController {
                 if let Some(final_rect) = chosen {
                     self.selection = Some(final_rect);
                     self.last_region = Some(final_rect);
-                    if self.scroll_pick_mode {
-                        self.phase = CapturePhase::Committed(CaptureCommitAction::ScrollCapture);
-                        ControllerOutcome::Committed(CaptureCommitAction::ScrollCapture)
-                    } else {
-                        self.phase = CapturePhase::Annotating;
-                        ControllerOutcome::NeedsRedraw
+                    match self.pick_mode {
+                        OverlayPickMode::ScrollCapture => {
+                            self.phase = CapturePhase::Committed(CaptureCommitAction::ScrollCapture);
+                            ControllerOutcome::Committed(CaptureCommitAction::ScrollCapture)
+                        }
+                        OverlayPickMode::Record => {
+                            self.phase = CapturePhase::Committed(CaptureCommitAction::Record);
+                            ControllerOutcome::Committed(CaptureCommitAction::Record)
+                        }
+                        OverlayPickMode::Capture => {
+                            self.phase = CapturePhase::Annotating;
+                            ControllerOutcome::NeedsRedraw
+                        }
                     }
                 } else {
                     self.selection = None;
@@ -922,13 +976,20 @@ impl CaptureController {
                 self.phase = CapturePhase::Cancelled;
                 ControllerOutcome::Cancelled
             }
-            KeyCode::Enter => {
-                if self.scroll_pick_mode {
+            KeyCode::Enter => match self.pick_mode {
+                OverlayPickMode::ScrollCapture => {
                     self.commit_action(CaptureCommitAction::ScrollCapture)
-                } else {
-                    self.commit_action(CaptureCommitAction::Copy)
                 }
-            }
+                OverlayPickMode::Record => {
+                    if self.selection.is_none() && self.hover_snap.is_none() {
+                        let full = self.active_monitor_bounds();
+                        self.selection = Some(full);
+                        self.last_region = Some(full);
+                    }
+                    self.commit_action(CaptureCommitAction::Record)
+                }
+                OverlayPickMode::Capture => self.commit_action(CaptureCommitAction::Copy),
+            },
             KeyCode::Tab => {
                 let delta = if modifiers.shift { -1 } else { 1 };
                 self.cycle_snap_level(delta)
@@ -980,6 +1041,13 @@ impl CaptureController {
                     }
                 } else {
                     match ch {
+                        'f' if self.pick_mode == OverlayPickMode::Record => {
+                            let full = self.active_monitor_bounds();
+                            self.selection = Some(full);
+                            self.last_region = Some(full);
+                            self.phase = CapturePhase::Committed(CaptureCommitAction::Record);
+                            ControllerOutcome::Committed(CaptureCommitAction::Record)
+                        }
                         'c' => ControllerOutcome::CopyHexColor {
                             hex: self.hovered_hex_color.clone(),
                             point: self.cursor_pos,
@@ -1570,6 +1638,23 @@ mod tests {
         let out = ctrl.on_mouse_up(PointI32::new(200, 200), MouseButton::Left);
         assert_eq!(out, ControllerOutcome::Committed(CaptureCommitAction::ScrollCapture));
         assert_eq!(ctrl.selection(), Some(RectI32::new(100, 100, 800, 600)));
+
+        // Record-pick mode commits Record immediately upon drag/click, and F selects active monitor.
+        ctrl.begin_session(screen, sample_candidates(), true, false, UiLocale::ZhCn);
+        ctrl.set_display_bounds(vec![screen]);
+        ctrl.set_pick_mode(OverlayPickMode::Record);
+        ctrl.on_mouse_move(PointI32::new(200, 200));
+        ctrl.on_mouse_down(PointI32::new(200, 200), MouseButton::Left, Modifiers::default());
+        let rec_out = ctrl.on_mouse_up(PointI32::new(200, 200), MouseButton::Left);
+        assert_eq!(rec_out, ControllerOutcome::Committed(CaptureCommitAction::Record));
+        assert_eq!(ctrl.selection(), Some(RectI32::new(100, 100, 800, 600)));
+
+        ctrl.begin_session(screen, sample_candidates(), true, false, UiLocale::En);
+        ctrl.set_display_bounds(vec![screen]);
+        ctrl.set_pick_mode(OverlayPickMode::Record);
+        let full_out = ctrl.on_key_down(KeyCode::Char('f'), Modifiers::default());
+        assert_eq!(full_out, ControllerOutcome::Committed(CaptureCommitAction::Record));
+        assert_eq!(ctrl.selection(), Some(screen));
 
         // Visual + AX fusion deduplicates near-identical rects while ordering tightest-first.
         let ax = vec![SnapCandidate {

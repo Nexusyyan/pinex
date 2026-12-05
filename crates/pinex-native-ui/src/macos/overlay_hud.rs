@@ -218,9 +218,9 @@ pub(crate) fn draw_overlay_surface(state: &OverlayRuntimeState, view_bounds: NSR
         draw_loupe_hud(state, vb, view_bounds);
     }
 
-    // Clear top-center banner when opened in Scroll Capture region-picker mode.
-    if state.controller.is_scroll_pick_mode() {
-        draw_scroll_pick_banner(state, view_bounds);
+    // Clear top-center banner when opened in Scroll Capture or Screen Record pick mode.
+    if state.controller.pick_mode() != crate::state::OverlayPickMode::Capture {
+        draw_pick_mode_banner(state, view_bounds);
     }
 
     // Floating hover tooltip pill above/below the hovered toolbar button.
@@ -569,14 +569,26 @@ fn draw_dimension_badge(
     );
 }
 
-fn draw_scroll_pick_banner(state: &OverlayRuntimeState, view_bounds: NSRect) {
-    let text = match state.controller.locale() {
-        crate::toolbar::UiLocale::ZhCn => {
+fn draw_pick_mode_banner(state: &OverlayRuntimeState, view_bounds: NSRect) {
+    let is_record = state.controller.is_record_pick_mode();
+    let text = match (is_record, state.controller.locale()) {
+        (true, crate::toolbar::UiLocale::ZhCn) => {
+            "\u{533a}\u{57df}\u{5f55}\u{5c4f}\u{ff1a}\u{70b9}\u{51fb}\u{7a97}\u{53e3}\u{6216}\u{62d6}\u{62fd}\u{6846}\u{9009}\u{533a}\u{57df} \u{00B7} F \u{952e}\u{5f55}\u{5168}\u{5c4f} \u{00B7} Esc \u{53d6}\u{6d88}"
+        }
+        (true, crate::toolbar::UiLocale::En) => {
+            "Screen Record: click a window or drag a region \u{00B7} F full screen \u{00B7} Esc cancel"
+        }
+        (false, crate::toolbar::UiLocale::ZhCn) => {
             "\u{6eda}\u{52a8}\u{957f}\u{622a}\u{56fe}\u{ff1a}\u{70b9}\u{51fb}\u{7a97}\u{53e3}\u{6216}\u{62d6}\u{62fd}\u{6846}\u{9009}\u{533a}\u{57df} \u{00B7} Tab \u{5207}\u{6362}\u{5c42}\u{7ea7} \u{00B7} Esc \u{53d6}\u{6d88}"
         }
-        crate::toolbar::UiLocale::En => {
+        (false, crate::toolbar::UiLocale::En) => {
             "Scroll Capture: click a window or drag a region \u{00B7} Tab cycle \u{00B7} Esc cancel"
         }
+    };
+    let accent = if is_record {
+        ColorRgba::rgba(0xEF, 0x44, 0x44, 0xFF)
+    } else {
+        ColorRgba::rgba(0x10, 0xB9, 0x81, 0xFF)
     };
     let font = NSFont::systemFontOfSize_weight(12.5, unsafe { NSFontWeightSemibold });
     let fg = NSColor::whiteColor();
@@ -591,16 +603,15 @@ fn draw_scroll_pick_banner(state: &OverlayRuntimeState, view_bounds: NSRect) {
     let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 8.0, 8.0);
     NSColor::colorWithRed_green_blue_alpha(0.08, 0.10, 0.12, 0.90).setFill();
     pill.fill();
-    ns_color_with_alpha(ColorRgba::rgba(0x10, 0xB9, 0x81, 0xFF), 0.72).setStroke();
+    ns_color_with_alpha(accent, 0.72).setStroke();
     pill.setLineWidth(1.2);
     pill.stroke();
 
-    // Emerald live status dot.
     let dot = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
         NSPoint::new(bx + 11.0, by + (pill_h - 7.0) * 0.5),
         NSSize::new(7.0, 7.0),
     ));
-    ns_color(ColorRgba::rgba(0x10, 0xB9, 0x81, 0xFF)).setFill();
+    ns_color(accent).setFill();
     dot.fill();
 
     draw_text_at(

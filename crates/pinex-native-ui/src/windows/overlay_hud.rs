@@ -714,12 +714,14 @@ pub(crate) fn paint_overlay_frame(
             );
         }
 
-        // 7. Top-center emerald Scroll Capture guidance banner when in scroll-pick mode.
-        if state.controller.is_scroll_pick_mode() {
-            draw_scroll_pick_banner_overlay(
+        // 7. Top-center guidance banner when opened in Scroll Capture or Screen Record pick mode.
+        let pick_mode = state.controller.pick_mode();
+        if pick_mode != crate::state::OverlayPickMode::Capture {
+            draw_pick_mode_banner_overlay(
                 dib_pixels,
                 w,
                 h,
+                pick_mode,
                 state.controller.locale(),
                 dpi_scale,
                 &mut texts,
@@ -1883,23 +1885,46 @@ fn draw_rect_border_blend_bgra(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_scroll_pick_banner_overlay(
+fn draw_pick_mode_banner_overlay(
     dib: &mut [u8],
     w: u32,
     h: u32,
+    pick_mode: crate::state::OverlayPickMode,
     locale: UiLocale,
     dpi_scale: f32,
     texts: &mut Vec<PendingText>,
     next_hud: &mut Vec<RectI32>,
     dirty: &mut Vec<RectI32>,
 ) {
-    let text = match locale {
-        UiLocale::ZhCn => {
+    let is_record = pick_mode == crate::state::OverlayPickMode::Record;
+    let text = match (is_record, locale) {
+        (true, UiLocale::ZhCn) => {
+            "\u{533a}\u{57df}\u{5f55}\u{5c4f}\u{ff1a}\u{70b9}\u{51fb}\u{7a97}\u{53e3}\u{6216}\u{62d6}\u{62fd}\u{6846}\u{9009}\u{533a}\u{57df} \u{00B7} F \u{952e}\u{5f55}\u{5168}\u{5c4f} \u{00B7} Esc \u{53d6}\u{6d88}"
+        }
+        (true, UiLocale::En) => {
+            "Screen Record: Click a window or drag a region \u{00B7} F full screen \u{00B7} Esc cancel"
+        }
+        (false, UiLocale::ZhCn) => {
             "\u{6eda}\u{52a8}\u{957f}\u{622a}\u{56fe}\u{ff1a}\u{70b9}\u{51fb}\u{7a97}\u{53e3}\u{6216}\u{62d6}\u{62fd}\u{6846}\u{9009}\u{533a}\u{57df} \u{00B7} Tab/Space \u{5207}\u{6362}\u{5c42}\u{7ea7} \u{00B7} Esc \u{53d6}\u{6d88}"
         }
-        UiLocale::En => {
+        (false, UiLocale::En) => {
             "Scroll Capture: Click a window or drag a region \u{00B7} Tab/Space cycle \u{00B7} Esc cancel"
         }
+    };
+    let (bg_col, border_col, dot_col, text_col) = if is_record {
+        (
+            Color::from_rgba8(28, 16, 18, 234),
+            Color::from_rgba8(239, 68, 68, 235),
+            Color::from_rgba8(239, 68, 68, 255),
+            ColorRgba::rgba(0xFE, 0xF2, 0xF2, 0xFF),
+        )
+    } else {
+        (
+            Color::from_rgba8(14, 24, 22, 232),
+            Color::from_rgba8(16, 185, 129, 230),
+            Color::from_rgba8(16, 185, 129, 255),
+            ColorRgba::rgba(0xF0, 0xFD, 0xF4, 0xFF),
+        )
     };
     let font_px = scale_i32(13, dpi_scale);
     let bw = (estimate_text_width(text, font_px) + scale_i32(34, dpi_scale))
@@ -1914,15 +1939,7 @@ fn draw_scroll_pick_banner_overlay(
     let mut view = pm.as_mut();
     let rad = scale_f32(8.0, dpi_scale);
     let border_w = scale_f32(1.2, dpi_scale).max(1.0);
-    fill_rounded_rect(
-        &mut view,
-        0.0,
-        0.0,
-        bw as f32,
-        bh as f32,
-        rad,
-        Color::from_rgba8(14, 24, 22, 232),
-    );
+    fill_rounded_rect(&mut view, 0.0, 0.0, bw as f32, bh as f32, rad, bg_col);
     stroke_rounded_rect(
         &mut view,
         border_w * 0.5,
@@ -1931,14 +1948,14 @@ fn draw_scroll_pick_banner_overlay(
         (bh as f32 - border_w).max(1.0),
         rad,
         border_w,
-        Color::from_rgba8(16, 185, 129, 230),
+        border_col,
     );
     fill_circle(
         &mut view,
         scale_f32(14.0, dpi_scale),
         (bh as f32) * 0.5,
         scale_f32(4.0, dpi_scale),
-        Color::from_rgba8(16, 185, 129, 255),
+        dot_col,
     );
 
     blend_pixmap_into_dib(dib, w, h, bx, by, pm.data(), bw as u32, bh as u32);
@@ -1950,7 +1967,7 @@ fn draw_scroll_pick_banner_overlay(
             (bw - scale_i32(30, dpi_scale)).max(40),
             bh,
         ),
-        color: ColorRgba::rgba(0xF0, 0xFD, 0xF4, 0xFF),
+        color: text_col,
         font_px,
         semibold: true,
         centered: false,

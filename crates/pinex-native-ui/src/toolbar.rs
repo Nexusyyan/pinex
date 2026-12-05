@@ -89,6 +89,12 @@ pub struct HudLabels {
     pub toast_color_copied: String,
     pub toast_copy_failed: String,
     pub toast_save_failed: String,
+    pub toast_record_saved: String,
+    pub toast_record_cancelled: String,
+    pub toast_record_failed: String,
+    pub record_stop: String,
+    pub record_cancel: String,
+    pub record_saving: String,
 }
 
 #[derive(Debug, Deserialize)]

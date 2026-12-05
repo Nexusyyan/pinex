@@ -54,7 +54,7 @@ use crate::events::{CaptureCommitAction, NativeUiCallback, NativeUiEvent};
 use crate::pin_manager::PinId;
 use crate::state::{
     CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,
-    hit_test_resize_handle_scaled,
+    OverlayPickMode, hit_test_resize_handle_scaled,
 };
 use crate::toolbar::{HudPalette, UiLocale, UiPlatform, UiTheme};
 use crate::windows::overlay_hud::{
@@ -263,13 +263,40 @@ impl OverlayHwnd {
         scroll_pick_mode: bool,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
+        let pick_mode = if scroll_pick_mode {
+            OverlayPickMode::ScrollCapture
+        } else {
+            OverlayPickMode::Capture
+        };
+        Self::open_with_pick_mode(
+            session,
+            window_snap,
+            element_snap,
+            theme,
+            locale,
+            pick_mode,
+            callback,
+        )
+    }
+
+    /// Creates and shows the Win32 capture overlay in an explicit [`OverlayPickMode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_pick_mode(
+        session: CaptureSession,
+        window_snap: bool,
+        element_snap: bool,
+        theme: UiTheme,
+        locale: UiLocale,
+        pick_mode: OverlayPickMode,
+        callback: Option<NativeUiCallback>,
+    ) -> Result<Self, String> {
         Self::open_internal(
             session,
             window_snap,
             element_snap,
             theme,
             locale,
-            scroll_pick_mode,
+            pick_mode,
             None,
             callback,
         )
@@ -291,7 +318,7 @@ impl OverlayHwnd {
             false,
             theme,
             locale,
-            false,
+            OverlayPickMode::Capture,
             Some((pin_id, pin_bounds)),
             callback,
         )
@@ -304,13 +331,18 @@ impl OverlayHwnd {
         element_snap: bool,
         theme: UiTheme,
         locale: UiLocale,
-        scroll_pick_mode: bool,
+        pick_mode: OverlayPickMode,
         pin_edit: Option<(PinId, RectI32)>,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
         ensure_overlay_class_registered()?;
 
         let bounds = session.virtual_bounds();
+        let display_bounds: Vec<RectI32> = session
+            .frames()
+            .iter()
+            .map(|f| f.display.bounds)
+            .collect();
         let (backdrop_bgra, dimmed_bgra, backdrop_w, backdrop_h) =
             build_virtual_backdrops_bgra(&session);
         let visual_snap = if pin_edit.is_none() && element_snap {
@@ -331,6 +363,7 @@ impl OverlayHwnd {
         let initial_ui_scale = session.ui_scale_for_point(scale_ref_pt) as f32;
 
         let mut controller = CaptureController::new(bounds);
+        controller.set_display_bounds(display_bounds);
         controller.set_safe_work_areas(pinex_capture::windows::list_work_areas());
         controller.set_ui_scale(initial_ui_scale);
         if let Some((pin_id, pin_bounds)) = pin_edit {
@@ -338,7 +371,7 @@ impl OverlayHwnd {
         } else {
             let candidates = session.snap_candidates().to_vec();
             controller.begin_session(bounds, candidates, window_snap, element_snap, locale);
-            controller.set_scroll_pick_mode(scroll_pick_mode);
+            controller.set_pick_mode(pick_mode);
         }
 
         let uia_worker = if pin_edit.is_none() && window_snap && element_snap {
@@ -434,7 +467,7 @@ impl OverlayHwnd {
             present_overlay_incremental(hwnd, st);
         }
 
-        debug!(?hwnd, ?bounds, scroll_pick_mode, "opened Win32 OverlayHwnd");
+        debug!(?hwnd, ?bounds, ?pick_mode, "opened Win32 OverlayHwnd");
         Ok(Self { hwnd, state_ptr })
     }
 

@@ -181,11 +181,32 @@ pub struct FeedbackToastPayload {
     pub anchor_region: RectI32,
 }
 
+/// Interactive user action triggered from the live Screen Recording HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecordHudAction {
+    Stop,
+    Cancel,
+}
+
+/// Live telemetry rendered by the native Screen Recording HUD.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecordHudSnapshot {
+    pub elapsed_secs: u64,
+    pub format_label: String,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub finalizing: bool,
+}
+
 /// Thread-safe callback sink used by `src-tauri` to handle OCR panel actions.
 pub type OcrPanelCallback = Arc<dyn Fn(OcrPanelAction) + Send + Sync>;
 
 /// Thread-safe callback sink used by `src-tauri` to observe live Scroll Capture HUD actions.
 pub type ScrollHudCallback = Arc<dyn Fn(ScrollHudAction) + Send + Sync>;
+
+/// Thread-safe callback sink used by `src-tauri` to observe live Screen Recording HUD actions.
+pub type RecordHudCallback = Arc<dyn Fn(RecordHudAction) + Send + Sync>;
 
 /// Thread-safe callback sink used by `src-tauri` to observe native UI events.
 pub type NativeUiCallback = Arc<dyn Fn(NativeUiEvent) + Send + Sync>;

@@ -7,6 +7,7 @@ pub mod ocr_panel;
 pub mod overlay;
 mod overlay_hud;
 pub mod pin;
+pub mod record_hud;
 pub mod scroll_hud;
 
 use std::ptr;
@@ -25,6 +26,7 @@ pub use feedback_toast::PinexFeedbackToast;
 pub use ocr_panel::PinexOcrPanel;
 pub use overlay::PinexOverlayPanel;
 pub use pin::PinexPinPanel;
+pub use record_hud::PinexRecordHud;
 pub use scroll_hud::PinexScrollHud;
 
 /// Converts a straight-alpha sRGB `RgbaBuffer` into an immutable `CGImage` backed by an

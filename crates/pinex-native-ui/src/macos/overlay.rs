@@ -46,7 +46,7 @@ use crate::macos::{
 use crate::pin_manager::PinId;
 use crate::state::{
     CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,
-    hit_test_resize_handle,
+    OverlayPickMode, hit_test_resize_handle,
 };
 use crate::toolbar::{HudPalette, UiLocale, UiPlatform, UiTheme};
 
@@ -1146,6 +1146,35 @@ impl PinexOverlayPanel {
         scroll_pick_mode: bool,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
+        let pick_mode = if scroll_pick_mode {
+            OverlayPickMode::ScrollCapture
+        } else {
+            OverlayPickMode::Capture
+        };
+        Self::open_with_pick_mode(
+            mtm,
+            session,
+            window_snap,
+            element_snap,
+            theme,
+            locale,
+            pick_mode,
+            callback,
+        )
+    }
+
+    /// Creates and presents a capture overlay panel in an explicit [`OverlayPickMode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_pick_mode(
+        mtm: MainThreadMarker,
+        session: CaptureSession,
+        window_snap: bool,
+        element_snap: bool,
+        theme: UiTheme,
+        locale: UiLocale,
+        pick_mode: OverlayPickMode,
+        callback: Option<NativeUiCallback>,
+    ) -> Result<Self, String> {
         Self::open_internal(
             mtm,
             session,
@@ -1153,7 +1182,7 @@ impl PinexOverlayPanel {
             element_snap,
             theme,
             locale,
-            scroll_pick_mode,
+            pick_mode,
             None,
             callback,
         )
@@ -1177,7 +1206,7 @@ impl PinexOverlayPanel {
             false,
             theme,
             locale,
-            false,
+            OverlayPickMode::Capture,
             Some((pin_id, pin_bounds)),
             callback,
         )
@@ -1191,7 +1220,7 @@ impl PinexOverlayPanel {
         element_snap: bool,
         theme: UiTheme,
         locale: UiLocale,
-        scroll_pick_mode: bool,
+        pick_mode: OverlayPickMode,
         pin_edit: Option<(PinId, RectI32)>,
         callback: Option<NativeUiCallback>,
     ) -> Result<Self, String> {
@@ -1271,6 +1300,11 @@ impl PinexOverlayPanel {
             } else {
                 None
             };
+            let display_bounds: Vec<RectI32> = session
+                .frames()
+                .iter()
+                .map(|f| f.display.bounds)
+                .collect();
             let mut controller = CaptureController::new(bounds);
             let candidates = session.snap_candidates().to_vec();
             let prewarm_pids: Vec<i32> = candidates
@@ -1279,12 +1313,13 @@ impl PinexOverlayPanel {
                 .map(|c| c.owner_pid)
                 .take(2)
                 .collect();
+            controller.set_display_bounds(display_bounds);
             controller.set_safe_work_areas(visible_work_areas(mtm));
             if let Some((pin_id, pin_bounds)) = pin_edit {
                 controller.begin_pin_annotation(pin_id, pin_bounds, locale);
             } else {
                 controller.begin_session(bounds, candidates, window_snap, element_snap, locale);
-                controller.set_scroll_pick_mode(scroll_pick_mode);
+                controller.set_pick_mode(pick_mode);
             }
 
             let ax_worker = if pin_edit.is_none() && window_snap && element_snap {

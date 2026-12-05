@@ -14,14 +14,16 @@ pub mod windows;
 pub use events::{
     CaptureCommitAction, FeedbackToastKind, FeedbackToastPayload, NativeUiCallback,
     NativeUiCommand, NativeUiEvent, OcrPanelAction, OcrPanelCallback, OcrPanelStatus,
-    PinContextAction, ScrollHudAction, ScrollHudCallback, ScrollHudSnapshot,
+    PinContextAction, RecordHudAction, RecordHudCallback, RecordHudSnapshot, ScrollHudAction,
+    ScrollHudCallback, ScrollHudSnapshot,
 };
 pub use pin_manager::{
     PinError, PinId, PinManager, PinRotation, PinState, PinSummary, resolve_pin_wheel_action,
 };
 pub use state::{
     CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,
-    TextEditState, hit_test_resize_handle, hit_test_resize_handle_scaled, resize_handle_centers,
+    OverlayPickMode, TextEditState, hit_test_resize_handle, hit_test_resize_handle_scaled,
+    resize_handle_centers,
 };
 pub use toolbar::{
     HudLabels, HudPalette, StyleOption, ToolbarAction, ToolbarButton, ToolbarLayout,

@@ -40,7 +40,13 @@
     "toast_saved_as": "Saved as",
     "toast_color_copied": "Color copied",
     "toast_copy_failed": "Copy failed",
-    "toast_save_failed": "Save failed"
+    "toast_save_failed": "Save failed",
+    "toast_record_saved": "Recording saved",
+    "toast_record_cancelled": "Recording cancelled",
+    "toast_record_failed": "Recording failed",
+    "record_stop": "Stop",
+    "record_cancel": "Cancel",
+    "record_saving": "Saving..."
   },
   "zh-CN": {
     "tool_rect": "矩形",
@@ -83,6 +89,12 @@
     "toast_saved_as": "已另存为",
     "toast_color_copied": "已复制色值",
     "toast_copy_failed": "复制失败",
-    "toast_save_failed": "保存失败"
+    "toast_save_failed": "保存失败",
+    "toast_record_saved": "录屏已保存",
+    "toast_record_cancelled": "已取消录屏",
+    "toast_record_failed": "录屏失败",
+    "record_stop": "停止",
+    "record_cancel": "取消",
+    "record_saving": "正在保存..."
   }
 }
