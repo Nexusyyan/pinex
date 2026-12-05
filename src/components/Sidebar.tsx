@@ -54,7 +54,7 @@ export function Sidebar({
   const rssBytes = memory?.rss_bytes ?? 0;
   const rssMb = bytesToMbNumber(rssBytes);
   const rssText = memory ? formatMegabytes(rssBytes) : "-- MB";
-  const versionText = `v${platformInfo?.app_version ?? "0.1.5"}`;
+  const versionText = `v${platformInfo?.app_version ?? "0.1.6"}`;
 
   const handleDragMouseDown = (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) {

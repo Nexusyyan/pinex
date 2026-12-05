@@ -94,7 +94,7 @@ export function GeneralView({
   ];
 
   const dataDir = platformInfo?.data_dir ?? "./pinex-data";
-  const versionText = `v${platformInfo?.app_version ?? "0.1.5"}`;
+  const versionText = `v${platformInfo?.app_version ?? "0.1.6"}`;
   const modeBadgeLabel = platformInfo?.portable_mode
     ? t("app.portableBadge")
     : previewMode
