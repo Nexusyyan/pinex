@@ -5,9 +5,12 @@ export type BrandLogoProps = SVGProps<SVGSVGElement> & {
   variant?: "mono" | "tile";
 };
 
-/* Official Pinex brand component:
- * - "mono": currentColor offset glass panes + pin stud (for compact chrome/headers)
- * - "tile": Light Ceramic Tile + obsidian floating glass pane + 45deg emerald pushpin
+const SQUIRCLE_TILE_PATH =
+  "M 512 64 L 718 64 C 868 64 960 156 960 306 L 960 718 C 960 868 868 960 718 960 L 306 960 C 156 960 64 868 64 718 L 64 306 C 64 156 156 64 306 64 Z";
+
+/* Official Pinex brand component (Aperture Viewfinder P2):
+ * - "mono": currentColor open viewfinder corners + focus jewel (for compact chrome)
+ * - "tile": Ceramic-White G2 squircle + mint-cyan-azure viewfinder corners + emerald focus jewel
  */
 export function BrandLogo({
   size = 20,
@@ -19,14 +22,14 @@ export function BrandLogo({
   if (variant === "tile") {
     const bgId = `pinex-bl-bg-${uid}`;
     const glowId = `pinex-bl-glow-${uid}`;
-    const paneId = `pinex-bl-pane-${uid}`;
-    const tackId = `pinex-bl-tack-${uid}`;
+    const vfId = `pinex-bl-vf-${uid}`;
+    const jewelId = `pinex-bl-jewel-${uid}`;
 
     return (
       <svg
         width={size}
         height={size}
-        viewBox="0 0 1024 1024"
+        viewBox="56 56 912 912"
         fill="none"
         aria-hidden="true"
         {...props}
@@ -34,96 +37,72 @@ export function BrandLogo({
         <defs>
           <linearGradient
             id={bgId}
-            x1="512"
-            y1="96"
-            x2="512"
-            y2="928"
+            x1="120"
+            y1="100"
+            x2="900"
+            y2="924"
             gradientUnits="userSpaceOnUse"
           >
             <stop offset="0%" stopColor="#ffffff" />
-            <stop offset="100%" stopColor="#f1f7f4" />
+            <stop offset="72%" stopColor="#feffff" />
+            <stop offset="100%" stopColor="#f0f9ff" />
           </linearGradient>
           <radialGradient
             id={glowId}
-            cx="690"
-            cy="250"
+            cx="680"
+            cy="280"
             r="520"
             gradientUnits="userSpaceOnUse"
           >
-            <stop offset="0%" stopColor="#10b981" stopOpacity="0.14" />
-            <stop offset="100%" stopColor="#10b981" stopOpacity="0" />
+            <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.11" />
+            <stop offset="100%" stopColor="#38bdf8" stopOpacity="0" />
           </radialGradient>
           <linearGradient
-            id={paneId}
-            x1="584"
-            y1="248"
-            x2="584"
-            y2="672"
+            id={vfId}
+            x1="250"
+            y1="250"
+            x2="774"
+            y2="774"
             gradientUnits="userSpaceOnUse"
           >
-            <stop offset="0%" stopColor="#1e293b" />
-            <stop offset="100%" stopColor="#0f172a" />
+            <stop offset="0%" stopColor="#2dd4bf" />
+            <stop offset="48%" stopColor="#0ea5e9" />
+            <stop offset="100%" stopColor="#2563eb" />
           </linearGradient>
           <linearGradient
-            id={tackId}
-            x1="0"
-            y1="-110"
-            x2="0"
-            y2="128"
+            id={jewelId}
+            x1="418"
+            y1="418"
+            x2="606"
+            y2="606"
             gradientUnits="userSpaceOnUse"
           >
             <stop offset="0%" stopColor="#34d399" />
-            <stop offset="55%" stopColor="#10b981" />
-            <stop offset="100%" stopColor="#059669" />
+            <stop offset="100%" stopColor="#06b6d4" />
           </linearGradient>
         </defs>
-        <rect x="64" y="64" width="896" height="896" rx="200" fill={`url(#${bgId})`} />
-        <rect x="64" y="64" width="896" height="896" rx="200" fill={`url(#${glowId})`} />
-        <rect
-          x="67"
-          y="67"
-          width="890"
-          height="890"
-          rx="197"
+        <path d={SQUIRCLE_TILE_PATH} fill={`url(#${bgId})`} />
+        <path d={SQUIRCLE_TILE_PATH} fill={`url(#${glowId})`} />
+        <path
+          d={SQUIRCLE_TILE_PATH}
+          fill="none"
           stroke="#cbd5e1"
-          strokeOpacity="0.85"
-          strokeWidth="8"
+          strokeOpacity="0.78"
+          strokeWidth="12"
         />
-        <rect
-          x="212"
-          y="366"
-          width="412"
-          height="412"
-          rx="78"
-          fill="#e2e8f0"
-          fillOpacity="0.78"
-          stroke="#94a3b8"
-          strokeOpacity="0.58"
-          strokeWidth="18"
-        />
-        <rect
-          x="364"
-          y="272"
-          width="432"
-          height="432"
-          rx="86"
-          fill="#000000"
-          opacity="0.18"
-        />
-        <rect
-          x="364"
-          y="246"
-          width="432"
-          height="432"
-          rx="86"
-          fill={`url(#${paneId})`}
-        />
-        <g transform="translate(580 462) rotate(45)">
-          <path d="M -18 40 H 18 L 4 122 Q 0 132 -4 122 Z" fill="#059669" />
-          <rect x="-74" y="-108" width="148" height="42" rx="21" fill={`url(#${tackId})`} />
-          <path d="M -42 -68 H 42 L 62 12 H -62 Z" fill={`url(#${tackId})`} />
-          <rect x="-86" y="4" width="172" height="38" rx="19" fill={`url(#${tackId})`} />
+        <g
+          stroke={`url(#${vfId})`}
+          strokeWidth="92"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M 260 402 V 316 Q 260 260 316 260 H 402" />
+          <path d="M 622 260 H 708 Q 764 260 764 316 V 402" />
+          <path d="M 764 622 V 708 Q 764 764 708 764 H 622" />
+          <path d="M 402 764 H 316 Q 260 764 260 708 V 622" />
         </g>
+        <circle cx="512" cy="512" r="108" fill={`url(#${jewelId})`} />
+        <circle cx="484" cy="482" r="28" fill="#ffffff" opacity="0.38" />
       </svg>
     );
   }
@@ -137,23 +116,18 @@ export function BrandLogo({
       aria-hidden="true"
       {...props}
     >
-      <path
-        d="M13.4 19.8H6.4Q4.2 19.8 4.2 17.6V10.6Q4.2 8.6 6.2 8.6H8.4"
+      <g
         stroke="currentColor"
-        strokeWidth={2}
+        strokeWidth={2.35}
         strokeLinecap="round"
         strokeLinejoin="round"
-      />
-      <rect
-        x="8.6"
-        y="4.2"
-        width="11.2"
-        height="11.2"
-        rx="2.6"
-        stroke="currentColor"
-        strokeWidth={2}
-      />
-      <circle cx="14.2" cy="9.8" r="2.2" fill="currentColor" />
+      >
+        <path d="M 3.9 8.9 V 5.9 Q 3.9 3.9 5.9 3.9 H 8.9" />
+        <path d="M 15.1 3.9 H 18.1 Q 20.1 3.9 20.1 5.9 V 8.9" />
+        <path d="M 20.1 15.1 V 18.1 Q 20.1 20.1 18.1 20.1 H 15.1" />
+        <path d="M 8.9 20.1 H 5.9 Q 3.9 20.1 3.9 18.1 V 15.1" />
+      </g>
+      <circle cx="12" cy="12" r="3.2" fill="currentColor" />
     </svg>
   );
 }

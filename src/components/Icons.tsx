@@ -1,5 +1,7 @@
 import type { SVGProps } from "react";
 
+export { BrandLogo } from "./BrandLogo";
+
 type IconProps = SVGProps<SVGSVGElement> & {
   size?: number;
 };
@@ -19,38 +21,6 @@ function BaseIcon({ size = 16, children, ...props }: IconProps) {
       {...props}
     >
       {children}
-    </svg>
-  );
-}
-
-/* Official Pinex monochrome brand mark: offset floating glass panes + sculpted pin stud */
-export function BrandLogo({ size = 16, ...props }: IconProps) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      {...props}
-    >
-      <path
-        d="M13.4 19.8H6.4Q4.2 19.8 4.2 17.6V10.6Q4.2 8.6 6.2 8.6H8.4"
-        stroke="currentColor"
-        strokeWidth={2}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <rect
-        x="8.6"
-        y="4.2"
-        width="11.2"
-        height="11.2"
-        rx="2.6"
-        stroke="currentColor"
-        strokeWidth={2}
-      />
-      <circle cx="14.2" cy="9.8" r="2.2" fill="currentColor" />
     </svg>
   );
 }

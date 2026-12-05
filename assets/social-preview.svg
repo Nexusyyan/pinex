@@ -5,36 +5,37 @@
       <stop offset="55%" stop-color="#111827" />
       <stop offset="100%" stop-color="#0f172a" />
     </linearGradient>
-    <radialGradient id="sp-emerald" cx="310" cy="300" r="420" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22" />
-      <stop offset="100%" stop-color="#10b981" stop-opacity="0" />
+    <radialGradient id="sp-aqua" cx="310" cy="300" r="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0" />
     </radialGradient>
-    <radialGradient id="sp-cobalt" cx="1050" cy="140" r="460" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60cdff" stop-opacity="0.14" />
-      <stop offset="100%" stop-color="#60cdff" stop-opacity="0" />
+    <radialGradient id="sp-emerald" cx="1040" cy="150" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0" />
     </radialGradient>
-    <linearGradient id="sp-tile-bg" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
+    <linearGradient id="sp-tile-bg" x1="120" y1="100" x2="900" y2="924" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff" />
-      <stop offset="100%" stop-color="#f1f7f4" />
+      <stop offset="72%" stop-color="#feffff" />
+      <stop offset="100%" stop-color="#f0f9ff" />
     </linearGradient>
-    <radialGradient id="sp-tile-glow" cx="690" cy="250" r="520" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#10b981" stop-opacity="0.14" />
-      <stop offset="100%" stop-color="#10b981" stop-opacity="0" />
+    <radialGradient id="sp-tile-glow" cx="680" cy="280" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
     </radialGradient>
-    <linearGradient id="sp-pane" x1="584" y1="248" x2="584" y2="672" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1e293b" />
-      <stop offset="100%" stop-color="#0f172a" />
+    <linearGradient id="sp-vf" x1="250" y1="250" x2="774" y2="774" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2dd4bf" />
+      <stop offset="48%" stop-color="#0ea5e9" />
+      <stop offset="100%" stop-color="#2563eb" />
     </linearGradient>
-    <linearGradient id="sp-tack" x1="0" y1="-110" x2="0" y2="128" gradientUnits="userSpaceOnUse">
+    <linearGradient id="sp-jewel" x1="418" y1="418" x2="606" y2="606" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#34d399" />
-      <stop offset="55%" stop-color="#10b981" />
-      <stop offset="100%" stop-color="#059669" />
+      <stop offset="100%" stop-color="#06b6d4" />
     </linearGradient>
   </defs>
 
   <rect width="1280" height="640" fill="url(#sp-canvas)" />
+  <rect width="1280" height="640" fill="url(#sp-aqua)" />
   <rect width="1280" height="640" fill="url(#sp-emerald)" />
-  <rect width="1280" height="640" fill="url(#sp-cobalt)" />
 
   <!-- Subtle architectural grid lines -->
   <g stroke="#ffffff" stroke-opacity="0.04" stroke-width="1">
@@ -46,28 +47,27 @@
     <line x1="960" y1="0" x2="960" y2="640" />
   </g>
 
-  <!-- Left: Light Ceramic Tile Emblem -->
+  <!-- Left: Ceramic-White Aperture Viewfinder Emblem -->
   <g transform="translate(88 128) scale(0.375)">
-    <rect x="96" y="122" width="832" height="832" rx="196" fill="#000000" opacity="0.45" />
-    <rect x="96" y="96" width="832" height="832" rx="196" fill="url(#sp-tile-bg)" />
-    <rect x="96" y="96" width="832" height="832" rx="196" fill="url(#sp-tile-glow)" />
-    <rect x="98" y="98" width="828" height="828" rx="194" stroke="#cbd5e1" stroke-opacity="0.88" stroke-width="6" />
-    <rect x="228" y="366" width="404" height="404" rx="76" fill="#e2e8f0" fill-opacity="0.78" stroke="#94a3b8" stroke-opacity="0.58" stroke-width="18" />
-    <rect x="372" y="274" width="424" height="424" rx="84" fill="#000000" opacity="0.18" />
-    <rect x="372" y="248" width="424" height="424" rx="84" fill="url(#sp-pane)" />
-    <g transform="translate(584 460) rotate(45)">
-      <path d="M -18 40 H 18 L 4 122 Q 0 132 -4 122 Z" fill="#059669" />
-      <rect x="-74" y="-108" width="148" height="42" rx="21" fill="url(#sp-tack)" />
-      <path d="M -42 -68 H 42 L 62 12 H -62 Z" fill="url(#sp-tack)" />
-      <rect x="-86" y="4" width="172" height="38" rx="19" fill="url(#sp-tack)" />
+    <path d="M 512 100 L 702 100 C 842 100 924 182 924 322 L 924 702 C 924 842 842 924 702 924 L 322 924 C 182 924 100 842 100 702 L 100 322 C 100 182 182 100 322 100 Z" transform="translate(0 24)" fill="#000000" opacity="0.42" />
+    <path d="M 512 100 L 702 100 C 842 100 924 182 924 322 L 924 702 C 924 842 842 924 702 924 L 322 924 C 182 924 100 842 100 702 L 100 322 C 100 182 182 100 322 100 Z" fill="url(#sp-tile-bg)" />
+    <path d="M 512 100 L 702 100 C 842 100 924 182 924 322 L 924 702 C 924 842 842 924 702 924 L 322 924 C 182 924 100 842 100 702 L 100 322 C 100 182 182 100 322 100 Z" fill="url(#sp-tile-glow)" />
+    <path d="M 512 100 L 702 100 C 842 100 924 182 924 322 L 924 702 C 924 842 842 924 702 924 L 322 924 C 182 924 100 842 100 702 L 100 322 C 100 182 182 100 322 100 Z" fill="none" stroke="#cbd5e1" stroke-opacity="0.82" stroke-width="7" />
+    <g stroke="url(#sp-vf)" stroke-width="84" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 278 410 V 330 Q 278 278 330 278 H 410" />
+      <path d="M 614 278 H 694 Q 746 278 746 330 V 410" />
+      <path d="M 746 614 V 694 Q 746 746 694 746 H 614" />
+      <path d="M 410 746 H 330 Q 278 746 278 694 V 614" />
     </g>
+    <circle cx="512" cy="512" r="102" fill="url(#sp-jewel)" />
+    <circle cx="484" cy="482" r="28" fill="#ffffff" opacity="0.38" />
   </g>
 
   <!-- Right: Wordmark & Architecture Metrics -->
   <g transform="translate(520 176)">
-    <rect x="0" y="0" width="284" height="34" rx="17" fill="#10b981" fill-opacity="0.16" stroke="#34d399" stroke-opacity="0.45" stroke-width="1" />
-    <circle cx="20" cy="17" r="4.5" fill="#34d399" />
-    <text x="36" y="22" fill="#a7f3d0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif" font-size="14" font-weight="600" letter-spacing="0.06em">RUST + NATIVE OS WINDOWS</text>
+    <rect x="0" y="0" width="284" height="34" rx="17" fill="#0ea5e9" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1" />
+    <circle cx="20" cy="17" r="4.5" fill="#2dd4bf" />
+    <text x="36" y="22" fill="#bae6fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif" font-size="14" font-weight="600" letter-spacing="0.06em">RUST + NATIVE OS WINDOWS</text>
 
     <text x="0" y="120" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif" font-size="84" font-weight="700" letter-spacing="-0.03em">Pinex</text>
     <text x="0" y="170" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif" font-size="25" font-weight="400">Ultra-low-memory screenshot, vector annotation,</text>
@@ -80,7 +80,7 @@
       <text x="18" y="52" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13">Idle Footprint</text>
 
       <rect x="214" y="0" width="212" height="68" rx="10" fill="#ffffff" fill-opacity="0.05" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1" />
-      <text x="232" y="30" fill="#60cdff" font-family="ui-monospace, 'SF Mono', 'Cascadia Mono', monospace" font-size="24" font-weight="700">0 WebViews</text>
+      <text x="232" y="30" fill="#38bdf8" font-family="ui-monospace, 'SF Mono', 'Cascadia Mono', monospace" font-size="24" font-weight="700">0 WebViews</text>
       <text x="232" y="52" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13">Resident at Idle</text>
 
       <rect x="444" y="0" width="210" height="68" rx="10" fill="#ffffff" fill-opacity="0.05" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1" />

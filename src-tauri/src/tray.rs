@@ -2,8 +2,9 @@
 //!
 //! Matches the custom tray ergonomics of sibling apps (Bypax / Palex) while strictly preserving
 //! Pinex's < 20 MB idle footprint:
-//! - Dynamically switches between 7 status tray icon variants (macOS monochrome template +
-//!   light/dark taskbar x idle / emerald active / amber permission-warn).
+//! - Uses full-color transparent Aperture Viewfinder tray icons across macOS (`44x44 @2x`,
+//!   `as_template = false`) and Windows/Linux (`48x48` high-DPI) with knockout emerald active
+//!   and amber permission-warn status dots so the icon stays vivid on both Light and Dark bars.
 //! - Renders a custom frameless bilingual popover (`index.html?view=tray`) inside an ephemeral
 //!   `--worker tray` child process anchored cleanly under the macOS menu bar or above the Windows
 //!   taskbar. On blur, Esc, or action execution the worker exits so idle WebView RAM stays 0.0 MB.
@@ -55,17 +56,18 @@ pub fn tray_popup_height(perms: PermissionStatus) -> f64 {
 const TRAY_ANCHOR_MARGIN_LOGICAL: f64 = 8.0;
 
 #[cfg(target_os = "macos")]
-const TRAY_TEMPLATE_IDLE: &[u8] = include_bytes!("../icons/tray-template.png");
+const TRAY_COLOR_IDLE: &[u8] = include_bytes!("../icons/tray-color-2x.png");
+#[cfg(target_os = "macos")]
+const TRAY_COLOR_ACTIVE: &[u8] = include_bytes!("../icons/tray-color-2x-active.png");
+#[cfg(target_os = "macos")]
+const TRAY_COLOR_WARN: &[u8] = include_bytes!("../icons/tray-color-2x-warn.png");
 
 #[cfg(not(target_os = "macos"))]
-const TRAY_LIGHT_IDLE: &[u8] = include_bytes!("../icons/tray-light.png");
-const TRAY_LIGHT_ACTIVE: &[u8] = include_bytes!("../icons/tray-light-active.png");
-const TRAY_LIGHT_WARN: &[u8] = include_bytes!("../icons/tray-light-warn.png");
-
+const TRAY_COLOR_IDLE: &[u8] = include_bytes!("../icons/tray-color.png");
 #[cfg(not(target_os = "macos"))]
-const TRAY_DARK_IDLE: &[u8] = include_bytes!("../icons/tray-dark.png");
-const TRAY_DARK_ACTIVE: &[u8] = include_bytes!("../icons/tray-dark-active.png");
-const TRAY_DARK_WARN: &[u8] = include_bytes!("../icons/tray-dark-warn.png");
+const TRAY_COLOR_ACTIVE: &[u8] = include_bytes!("../icons/tray-color-active.png");
+#[cfg(not(target_os = "macos"))]
+const TRAY_COLOR_WARN: &[u8] = include_bytes!("../icons/tray-color-warn.png");
 
 /// Maps current runtime status to `(active, warn)` tray icon indicator flags.
 #[must_use]
@@ -250,36 +252,14 @@ fn read_windows_personalize_dark(value_name: &str) -> Option<bool> {
 }
 
 fn load_tray_icon(active: bool, warn: bool) -> Option<(Image<'static>, bool)> {
-    #[cfg(target_os = "macos")]
-    {
-        if !active && !warn {
-            return Image::from_bytes(TRAY_TEMPLATE_IDLE)
-                .ok()
-                .map(|img| (img, true));
-        }
-        let dark_bar = is_os_dark_mode();
-        let bytes = match (dark_bar, warn) {
-            (true, true) => TRAY_DARK_WARN,
-            (true, false) => TRAY_DARK_ACTIVE,
-            (false, true) => TRAY_LIGHT_WARN,
-            (false, false) => TRAY_LIGHT_ACTIVE,
-        };
-        Image::from_bytes(bytes).ok().map(|img| (img, false))
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let dark_bar = is_os_dark_mode();
-        let bytes = match (dark_bar, warn, active) {
-            (true, true, _) => TRAY_DARK_WARN,
-            (true, false, true) => TRAY_DARK_ACTIVE,
-            (true, false, false) => TRAY_DARK_IDLE,
-            (false, true, _) => TRAY_LIGHT_WARN,
-            (false, false, true) => TRAY_LIGHT_ACTIVE,
-            (false, false, false) => TRAY_LIGHT_IDLE,
-        };
-        Image::from_bytes(bytes).ok().map(|img| (img, false))
-    }
+    let bytes = if warn {
+        TRAY_COLOR_WARN
+    } else if active {
+        TRAY_COLOR_ACTIVE
+    } else {
+        TRAY_COLOR_IDLE
+    };
+    Image::from_bytes(bytes).ok().map(|img| (img, false))
 }
 
 /// Computes the anchored physical `(x, y)` coordinates for the custom tray popover near `click_pos`.
@@ -527,8 +507,11 @@ mod tests {
 
     #[test]
     fn all_embedded_tray_icon_variants_decode_cleanly() {
-        assert!(load_tray_icon(false, false).is_some());
-        assert!(load_tray_icon(true, false).is_some());
-        assert!(load_tray_icon(false, true).is_some());
+        let idle = load_tray_icon(false, false).expect("idle tray icon");
+        let active = load_tray_icon(true, false).expect("active tray icon");
+        let warn = load_tray_icon(false, true).expect("warn tray icon");
+        assert!(!idle.1);
+        assert!(!active.1);
+        assert!(!warn.1);
     }
 }

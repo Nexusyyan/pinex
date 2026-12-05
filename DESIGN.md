@@ -34,13 +34,13 @@ spacing:
 ## Brand Identity & Logo
 
 - **Official Brand Name**: **Pinex** (CLI/crate/repo slug: `pinex`, bundle ID: `io.github.nexusyyan.pinex`)
-- **Visual Metaphor**: **Offset Floating Glass Panes x 45-deg Sculpted Emerald Pushpin** on the **Light Ceramic Tile** (`#ffffff` -> `#f1f7f4` with subtle `#10b981` radial wash, `#e2e8f0`/`#94a3b8` recessed capture frame, elevated obsidian `#1e293b` -> `#0f172a` floating glass pane, and sculpted 45-degree emerald geometric pushpin `#34d399` -> `#10b981` -> `#059669`).
-- **Master Vector**: `src-tauri/icons/logo.svg` (`1024x1024` macOS squircle framing)
+- **Visual Metaphor**: **Aperture Viewfinder (P2)** on the unified **Ceramic-White G2 Squircle Tile** (`#ffffff` -> `#feffff` -> `#f0f9ff` with subtle `#38bdf8` radial sky wash and `#cbd5e1` hairline rim, sharing identical G2 squircle geometry with sibling apps Bypax and Palex): four open rounded cool-spectrum capture corners (`#2dd4bf` -> `#0ea5e9` -> `#2563eb`) framing a luminous emerald-to-cyan focus jewel (`#34d399` -> `#06b6d4`) with soft specular highlight.
+- **Master Vector**: `src-tauri/icons/logo.svg` (`1024x1024` macOS G2 squircle framing) and `src-tauri/icons/pinex-tray.svg` (`24x24` `currentColor` monochrome glyph)
 - **Reproducible Generator**: `scripts/generate-pinex-assets.mjs`
 - **Synced Surfaces**:
   - Desktop icons: `src-tauri/icons/{icon.icns, icon.ico, icon.png, 32x32.png, 64x64.png, 128x128.png, 128x128@2x.png}`
-  - Monochrome menu bar / tray templates: `src-tauri/icons/tray-{template,light,dark}.png` (`44x44`)
-  - Web favicon: `public/favicon.svg`
+  - All-platform full-color transparent system tray icons: `src-tauri/icons/tray-color{,-active,-warn}.png` (`48x48` high-DPI for Windows/Linux) and `src-tauri/icons/tray-color-2x{,-active,-warn}.png` (`44x44 @2x` for macOS with `icon_as_template = false`) with knockout emerald (`active`) and amber (`warn`) status dots
+  - Web favicon: `public/favicon.svg` (small-size optical full-bleed framing)
   - In-app brand component: `src/components/BrandLogo.tsx` (supports `variant="mono"` and `variant="tile"`)
   - GitHub Social Preview: `assets/social-preview.svg` and `assets/social-preview.png` (`1280x640`)
 
