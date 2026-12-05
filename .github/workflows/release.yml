@@ -10,6 +10,16 @@ on:
         description: "Release tag to build and publish (defaults to v<package.json version>)"
         required: false
         type: string
+      dry_run:
+        description: "Run full checks, builds, and warm main sccache without publishing a GitHub Release"
+        required: false
+        type: boolean
+        default: false
+      skip_rust_checks:
+        description: "Skip Rust clippy/nextest when ci.yml already verified this exact commit"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -20,6 +30,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   build-macos:
@@ -72,11 +86,24 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
-      - name: Cache Rust dependencies
+      - name: Install cargo-nextest
+        if: ${{ inputs.skip_rust_checks != true }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "pinex-macos-arm64"
+          cache-targets: false
+          cache-bin: false
+          shared-key: "pinex-cargo-registry"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Verify pure 7-bit ASCII source files
@@ -150,12 +177,18 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
 
-      - name: Run fast pre-release checks
-        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
-        # pnpm tauri build runs beforeBuildCommand (pnpm build) automatically.
+      - name: Run frontend checks and build bundle
         run: |
           pnpm typecheck
           pnpm test
+          pnpm build
+
+      - name: Run Rust verification (single-round release gate)
+        if: ${{ inputs.skip_rust_checks != true }}
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo nextest run --workspace
+          cargo test --workspace --doc
 
       - name: Import macOS code signing certificate (optional)
         id: codesign
@@ -307,6 +340,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Speed up Windows runner (Defender exclusion and lld-link)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) {
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+            foreach ($p in @($env:GITHUB_WORKSPACE, $cargoHome)) {
+              try { Add-MpPreference -ExclusionPath $p } catch { Write-Host "Defender exclusion skipped for ${p}: $_" }
+            }
+            foreach ($proc in @('rustc.exe', 'cargo.exe', 'sccache.exe', 'lld-link.exe', 'link.exe')) {
+              try { Add-MpPreference -ExclusionProcess $proc } catch {}
+            }
+            Write-Host "Configured Windows Defender exclusions for Rust build."
+          }
+          $lldCandidates = @(
+            (Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            'C:\Program Files\LLVM\bin\lld-link.exe'
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $lld = $lldCandidates | Select-Object -First 1
+          if ($lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Enabled fast LLVM linker: $lld"
+          } else {
+            Write-Host "lld-link.exe not found; keeping default MSVC link.exe"
+          }
+
       - name: Resolve release tag and version
         id: meta
         run: |
@@ -346,11 +405,24 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
-      - name: Cache Rust dependencies
+      - name: Install cargo-nextest
+        if: ${{ inputs.skip_rust_checks != true }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "pinex-win-release"
+          cache-targets: false
+          cache-bin: false
+          shared-key: "pinex-cargo-registry"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Verify pure 7-bit ASCII source files
@@ -424,12 +496,18 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
 
-      - name: Run fast pre-release checks
-        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
-        # pnpm tauri build runs beforeBuildCommand (pnpm build) automatically.
+      - name: Run frontend checks and build bundle
         run: |
           pnpm typecheck
           pnpm test
+          pnpm build
+
+      - name: Run Rust verification (single-round release gate)
+        if: ${{ inputs.skip_rust_checks != true }}
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo nextest run --workspace
+          cargo test --workspace --doc
 
       - name: Build Windows NSIS installer and signed updater artifact
         env:
@@ -491,6 +569,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release & Updater Manifest
     needs: [build-macos, build-windows]
+    if: ${{ inputs.dry_run != true }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -627,5 +706,6 @@ jobs:
           else
             gh release create "$TAG" release-final/* \
               --title "Pinex $TAG" \
-              --notes-file release-notes.md
+              --notes-file release-notes.md \
+              --target "${{ github.sha }}"
           fi
