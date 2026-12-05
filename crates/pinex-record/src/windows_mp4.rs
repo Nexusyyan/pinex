@@ -24,7 +24,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo,
+    GetSystemMetrics, ICONINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 use windows::core::HSTRING;
 
@@ -225,7 +227,9 @@ impl GdiFrameCapturer {
 
     fn capture_rgba(&mut self) -> Result<Vec<u8>, RecordError> {
         unsafe {
-            let blit_ok = BitBlt(
+            // Prefer `SRCCOPY` on Windows 10/11 DWM so hardware cursors do not flicker at 30-60 Hz;
+            // fall back to `SRCCOPY | CAPTUREBLT` if the display surface requires it.
+            let blit_res = BitBlt(
                 self.mem_dc,
                 0,
                 0,
@@ -234,12 +238,26 @@ impl GdiFrameCapturer {
                 Some(self.screen_dc),
                 self.region.x,
                 self.region.y,
-                SRCCOPY | CAPTUREBLT,
+                SRCCOPY,
             )
-            .is_ok();
-            if !blit_ok {
-                return Err(RecordError::Capture("GDI BitBlt failed".to_string()));
+            .or_else(|_| {
+                BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    self.region.width as i32,
+                    self.region.height as i32,
+                    Some(self.screen_dc),
+                    self.region.x,
+                    self.region.y,
+                    SRCCOPY | CAPTUREBLT,
+                )
+            });
+            if let Err(err) = blit_res {
+                return Err(RecordError::Capture(format!("GDI BitBlt failed: {err}")));
             }
+
+            draw_cursor_onto_dc(self.mem_dc, self.region);
 
             let mut buf = vec![0u8; (self.region.width as usize) * (self.region.height as usize) * 4];
             let lines = GetDIBits(
@@ -263,6 +281,60 @@ impl GdiFrameCapturer {
                 px[3] = 255;
             }
             Ok(buf)
+        }
+    }
+}
+
+/// Composites the live Windows mouse cursor onto `mem_dc` when visible inside `region`,
+/// releasing all temporary GDI bitmaps returned by `GetIconInfo` every frame.
+unsafe fn draw_cursor_onto_dc(mem_dc: HDC, region: RecordRegion) {
+    let mut ci = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetCursorInfo(&mut ci) }.is_err()
+        || (ci.flags.0 & CURSOR_SHOWING.0) == 0
+        || ci.hCursor.is_invalid()
+    {
+        return;
+    }
+
+    let mut icon_info = ICONINFO::default();
+    let got_info = unsafe { GetIconInfo(ci.hCursor.into(), &mut icon_info) }.is_ok();
+    let (hot_x, hot_y) = if got_info {
+        (icon_info.xHotspot as i32, icon_info.yHotspot as i32)
+    } else {
+        (0, 0)
+    };
+
+    let rel_x = ci.ptScreenPos.x - region.x - hot_x;
+    let rel_y = ci.ptScreenPos.y - region.y - hot_y;
+    let max_w = region.width as i32;
+    let max_h = region.height as i32;
+    if rel_x < max_w && rel_y < max_h && rel_x > -128 && rel_y > -128 {
+        let _ = unsafe {
+            DrawIconEx(
+                mem_dc,
+                rel_x,
+                rel_y,
+                ci.hCursor.into(),
+                0,
+                0,
+                0,
+                None,
+                DI_NORMAL,
+            )
+        };
+    }
+
+    if got_info {
+        unsafe {
+            if !icon_info.hbmMask.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(icon_info.hbmMask.0));
+            }
+            if !icon_info.hbmColor.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(icon_info.hbmColor.0));
+            }
         }
     }
 }
@@ -360,6 +432,97 @@ unsafe fn write_mp4_sample(
     Ok(())
 }
 
+/// Initializes a Media Foundation H.264 MP4 sink writer, optionally enabling hardware MFTs.
+unsafe fn open_mf_sink_writer(
+    output_path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    enable_hardware: bool,
+) -> Result<(IMFSinkWriter, u32), RecordError> {
+    let url = HSTRING::from(output_path.as_os_str());
+    let mut attrs: Option<IMFAttributes> = None;
+    let _ = unsafe { MFCreateAttributes(&mut attrs, 1) };
+    if let Some(a) = attrs.as_ref() {
+        let _ = unsafe {
+            a.SetUINT32(
+                &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                u32::from(enable_hardware),
+            )
+        };
+    }
+    let writer: IMFSinkWriter = unsafe { MFCreateSinkWriterFromURL(&url, None, attrs.as_ref()) }
+        .map_err(|err| {
+            RecordError::Mp4Encode(format!("MFCreateSinkWriterFromURL failed: {err}"))
+        })?;
+
+    // Scale H.264 bitrate cleanly with area and framerate (2..16 Mbps).
+    let bitrate = ((u64::from(width) * u64::from(height) * u64::from(fps)) / 8)
+        .clamp(2_000_000, 16_000_000) as u32;
+
+    let out_type = unsafe { MFCreateMediaType() }
+        .map_err(|err| RecordError::Mp4Encode(format!("MFCreateMediaType out: {err}")))?;
+    unsafe {
+        out_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        out_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        out_type
+            .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        out_type
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        out_type
+            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        out_type
+            .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        out_type
+            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+    }
+
+    let stream_index = unsafe { writer.AddStream(&out_type) }
+        .map_err(|err| RecordError::Mp4Encode(format!("AddStream failed: {err}")))?;
+
+    let in_type = unsafe { MFCreateMediaType() }
+        .map_err(|err| RecordError::Mp4Encode(format!("MFCreateMediaType in: {err}")))?;
+    unsafe {
+        in_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        in_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        in_type
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        in_type
+            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        in_type
+            .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+        in_type
+            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+            .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
+
+        writer
+            .SetInputMediaType(stream_index, &in_type, None)
+            .map_err(|err| RecordError::Mp4Encode(format!("SetInputMediaType failed: {err}")))?;
+
+        writer
+            .BeginWriting()
+            .map_err(|err| RecordError::Mp4Encode(format!("BeginWriting failed: {err}")))?;
+    }
+
+    Ok((writer, stream_index))
+}
+
 /// Encodes captured frames from `ring` into an H.264 MP4 via Media Foundation using
 /// real capture timestamps for sample PTS and duration (including the final frame).
 ///
@@ -400,77 +563,15 @@ pub fn encode_mp4_from_ring(
             .map_err(|err| RecordError::Mp4Encode(format!("MFStartup failed: {err}")))?;
 
         let result = (|| -> Result<(), RecordError> {
-            let url = HSTRING::from(output_path.as_os_str());
-            let mut attrs: Option<IMFAttributes> = None;
-            let _ = MFCreateAttributes(&mut attrs, 1);
-            if let Some(a) = attrs.as_ref() {
-                let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-            }
-            let writer: IMFSinkWriter =
-                MFCreateSinkWriterFromURL(&url, None, attrs.as_ref()).map_err(|err| {
-                    RecordError::Mp4Encode(format!("MFCreateSinkWriterFromURL failed: {err}"))
-                })?;
-
-            // Scale H.264 bitrate cleanly with area and framerate (2..16 Mbps).
-            let bitrate = ((u64::from(width) * u64::from(height) * u64::from(fps)) / 8)
-                .clamp(2_000_000, 16_000_000) as u32;
-
-            let out_type = MFCreateMediaType()
-                .map_err(|err| RecordError::Mp4Encode(format!("MFCreateMediaType out: {err}")))?;
-            out_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            out_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            out_type
-                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            out_type
-                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            out_type
-                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            out_type
-                .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            out_type
-                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-
-            let stream_index = writer
-                .AddStream(&out_type)
-                .map_err(|err| RecordError::Mp4Encode(format!("AddStream failed: {err}")))?;
-
-            let in_type = MFCreateMediaType()
-                .map_err(|err| RecordError::Mp4Encode(format!("MFCreateMediaType in: {err}")))?;
-            in_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            in_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            in_type
-                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            in_type
-                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            in_type
-                .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-            in_type
-                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
-                .map_err(|err| RecordError::Mp4Encode(err.to_string()))?;
-
-            writer
-                .SetInputMediaType(stream_index, &in_type, None)
-                .map_err(|err| RecordError::Mp4Encode(format!("SetInputMediaType failed: {err}")))?;
-
-            writer
-                .BeginWriting()
-                .map_err(|err| RecordError::Mp4Encode(format!("BeginWriting failed: {err}")))?;
+            // Try hardware H.264 MFT first; fall back cleanly to software MFT if a GPU driver
+            // rejects non-16-aligned regions or specific frame rates.
+            let (writer, stream_index) = match open_mf_sink_writer(output_path, width, height, fps, true) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    let _ = std::fs::remove_file(output_path);
+                    open_mf_sink_writer(output_path, width, height, fps, false)?
+                }
+            };
 
             let mut bgra_scratch = vec![0u8; frame_bytes];
             let mut scheduler = Mp4TimingScheduler::new(fps);

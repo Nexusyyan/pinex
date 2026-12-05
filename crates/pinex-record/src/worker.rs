@@ -28,6 +28,8 @@ pub struct RecordWorkerSummary {
     pub metrics: RingMetrics,
     pub elapsed_ms: u64,
     #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -149,7 +151,9 @@ fn parse_region(spec: &str) -> Result<RecordRegion, RecordError> {
 pub fn run_record_worker(args: RecordWorkerArgs) -> i32 {
     let started = Instant::now();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     let stdin_stop = stop_flag.clone();
+    let stdin_cancel = cancel_flag.clone();
 
     let _stdin_thread = thread::Builder::new()
         .name("pinex-record-stdin".to_string())
@@ -166,6 +170,11 @@ pub fn run_record_worker(args: RecordWorkerArgs) -> i32 {
                     }
                     Ok(_) => {
                         let trimmed = line.trim();
+                        if trimmed.eq_ignore_ascii_case("CANCEL") || trimmed.contains("\"cancel\"") {
+                            stdin_cancel.store(true, Ordering::Relaxed);
+                            stdin_stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
                         if trimmed.eq_ignore_ascii_case("STOP")
                             || trimmed.contains("\"stop\"")
                             || trimmed.eq_ignore_ascii_case("QUIT")
@@ -188,29 +197,51 @@ pub fn run_record_worker(args: RecordWorkerArgs) -> i32 {
         run_platform_recording(&args.config, stop_flag)
     };
 
-    let (summary, exit_code) = match outcome {
-        Ok(metrics) => (
+    let was_cancelled = cancel_flag.load(Ordering::Relaxed);
+    if was_cancelled && args.config.output_path.exists() {
+        let _ = std::fs::remove_file(&args.config.output_path);
+    }
+
+    let (summary, exit_code) = if was_cancelled {
+        (
             RecordWorkerSummary {
                 ok: true,
                 output_path: args.config.output_path.to_string_lossy().into_owned(),
                 format: args.config.format,
-                metrics,
+                metrics: outcome.unwrap_or_default(),
                 elapsed_ms: started.elapsed().as_millis() as u64,
+                cancelled: true,
                 error: None,
             },
             0,
-        ),
-        Err(err) => (
-            RecordWorkerSummary {
-                ok: false,
-                output_path: args.config.output_path.to_string_lossy().into_owned(),
-                format: args.config.format,
-                metrics: RingMetrics::default(),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                error: Some(err.to_string()),
-            },
-            1,
-        ),
+        )
+    } else {
+        match outcome {
+            Ok(metrics) => (
+                RecordWorkerSummary {
+                    ok: true,
+                    output_path: args.config.output_path.to_string_lossy().into_owned(),
+                    format: args.config.format,
+                    metrics,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    cancelled: false,
+                    error: None,
+                },
+                0,
+            ),
+            Err(err) => (
+                RecordWorkerSummary {
+                    ok: false,
+                    output_path: args.config.output_path.to_string_lossy().into_owned(),
+                    format: args.config.format,
+                    metrics: RingMetrics::default(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    cancelled: false,
+                    error: Some(err.to_string()),
+                },
+                1,
+            ),
+        }
     };
 
     if let Ok(json) = serde_json::to_string(&summary) {

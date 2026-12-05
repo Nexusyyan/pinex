@@ -636,11 +636,33 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> CoreResult<()> {
     atomic_write_bytes_with_swap(target, bytes, replace_file_atomic)
 }
 
-/// Formats a screenshot filename from a template (`{yyyy}`, `{MM}`, `{dd}`, `{HH}`, `{mm}`, `{ss}`)
+/// Formats a filename from a template (`{yyyy}`, `{MM}`, `{dd}`, `{HH}`, `{mm}`, `{ss}`)
 /// and a UTC Unix timestamp in seconds.
 #[must_use]
 pub fn format_filename(template: &str, unix_secs: u64, extension: &str) -> String {
     let (year, month, day, hour, minute, second) = unix_secs_to_utc(unix_secs);
+    format_filename_parts(template, year, month, day, hour, minute, second, extension)
+}
+
+/// Formats a filename using the host OS local wall-clock date/time so saved screenshots and
+/// screen recordings match the user's local clock.
+#[must_use]
+pub fn format_filename_local(template: &str, extension: &str) -> String {
+    let (year, month, day, hour, minute, second) = current_local_datetime();
+    format_filename_parts(template, year, month, day, hour, minute, second, extension)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_filename_parts(
+    template: &str,
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    extension: &str,
+) -> String {
     let base = template
         .replace("{yyyy}", &format!("{year:04}"))
         .replace("{MM}", &format!("{month:02}"))
@@ -667,6 +689,66 @@ pub fn format_filename(template: &str, unix_secs: u64, extension: &str) -> Strin
     };
     let ext = extension.trim_start_matches('.');
     format!("{stem}.{ext}")
+}
+
+fn current_local_datetime() -> (i64, u32, u32, u32, u32, u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+        let mut st = SYSTEMTIME {
+            wYear: 0,
+            wMonth: 0,
+            wDayOfWeek: 0,
+            wDay: 0,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        };
+        // SAFETY: `st` is a valid writable `SYSTEMTIME` struct passed to `GetLocalTime`.
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        if st.wYear >= 1970 && (1..=12).contains(&st.wMonth) && (1..=31).contains(&st.wDay) {
+            return (
+                i64::from(st.wYear),
+                u32::from(st.wMonth),
+                u32::from(st.wDay),
+                u32::from(st.wHour),
+                u32::from(st.wMinute),
+                u32::from(st.wSecond),
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as libc::time_t)
+            .unwrap_or(0);
+        // SAFETY: zero-initialized `libc::tm` populated by POSIX `localtime_r`.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let res = unsafe { libc::localtime_r(&unix, &mut tm) };
+        if !res.is_null() {
+            return (
+                i64::from(tm.tm_year) + 1900,
+                (tm.tm_mon + 1).max(1) as u32,
+                tm.tm_mday.max(1) as u32,
+                tm.tm_hour.clamp(0, 23) as u32,
+                tm.tm_min.clamp(0, 59) as u32,
+                tm.tm_sec.clamp(0, 59) as u32,
+            );
+        }
+    }
+
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    unix_secs_to_utc(unix_secs)
 }
 
 /// Howard Hinnant civil-from-days algorithm for zero-dependency UTC date decomposition.

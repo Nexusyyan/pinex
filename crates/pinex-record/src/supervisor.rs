@@ -1,7 +1,7 @@
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ struct ActiveRecordWorker {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
 }
 
 enum WorkerSlot {
@@ -31,12 +32,30 @@ impl ActiveRecordWorker {
     fn collect_exited(mut self) -> Result<RecordWorkerSummary, RecordError> {
         drop(self.stdin.take());
         let _ = self.child.wait();
-        read_summary_from_stdout(self.stdout.take())
+        read_summary_from_pipes(self.stdout.take(), self.stderr.take())
     }
 
-    fn stop_and_collect(mut self, wait_timeout: Duration) -> Result<RecordWorkerSummary, RecordError> {
+    fn stop_and_collect(
+        self,
+        wait_timeout: Duration,
+    ) -> Result<RecordWorkerSummary, RecordError> {
+        self.signal_and_collect(b"STOP\n", wait_timeout)
+    }
+
+    fn cancel_and_collect(
+        self,
+        wait_timeout: Duration,
+    ) -> Result<RecordWorkerSummary, RecordError> {
+        self.signal_and_collect(b"CANCEL\n", wait_timeout)
+    }
+
+    fn signal_and_collect(
+        mut self,
+        command: &[u8],
+        wait_timeout: Duration,
+    ) -> Result<RecordWorkerSummary, RecordError> {
         if let Some(mut stdin) = self.stdin.take() {
-            let _ = stdin.write_all(b"STOP\n");
+            let _ = stdin.write_all(command);
             let _ = stdin.flush();
             // Dropping stdin also delivers EOF as a fallback stop trigger.
         }
@@ -64,12 +83,13 @@ impl ActiveRecordWorker {
             ));
         }
 
-        read_summary_from_stdout(self.stdout.take())
+        read_summary_from_pipes(self.stdout.take(), self.stderr.take())
     }
 }
 
-fn read_summary_from_stdout(
+fn read_summary_from_pipes(
     stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
 ) -> Result<RecordWorkerSummary, RecordError> {
     if let Some(stdout) = stdout {
         let mut reader = BufReader::new(stdout);
@@ -87,6 +107,15 @@ fn read_summary_from_stdout(
                 ));
             }
             line.clear();
+        }
+    }
+
+    if let Some(mut stderr) = stderr {
+        let mut err_buf = String::new();
+        let _ = stderr.read_to_string(&mut err_buf);
+        let trimmed = err_buf.trim();
+        if !trimmed.is_empty() {
+            return Err(RecordError::WorkerExited(trimmed.to_string()));
         }
     }
 
@@ -242,7 +271,7 @@ impl RecordSupervisor {
 
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
 
         #[cfg(target_os = "windows")]
         {
@@ -254,11 +283,13 @@ impl RecordSupervisor {
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
 
         *guard = Some(WorkerSlot::Running(ActiveRecordWorker {
             child,
             stdin,
             stdout,
+            stderr,
         }));
         Ok(())
     }
@@ -275,6 +306,22 @@ impl RecordSupervisor {
         };
         match slot {
             WorkerSlot::Running(active) => active.stop_and_collect(Duration::from_secs(10)),
+            WorkerSlot::Finished(result) => result,
+        }
+    }
+
+    /// Sends a cancel signal to the recorder worker, instructing it to stop and delete any
+    /// partial output file before exiting.
+    pub fn cancel(&self) -> Result<RecordWorkerSummary, RecordError> {
+        let slot = {
+            let mut guard = self
+                .worker
+                .lock()
+                .map_err(|_| RecordError::WorkerExited("supervisor lock poisoned".to_string()))?;
+            guard.take().ok_or(RecordError::NotRunning)?
+        };
+        match slot {
+            WorkerSlot::Running(active) => active.cancel_and_collect(Duration::from_secs(6)),
             WorkerSlot::Finished(result) => result,
         }
     }

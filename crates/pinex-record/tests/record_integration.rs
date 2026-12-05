@@ -73,6 +73,7 @@ fn main() {
                     format: parsed.config.format,
                     metrics,
                     elapsed_ms: started.elapsed().as_millis() as u64,
+                    cancelled: false,
                     error: None,
                 },
                 0,
@@ -84,6 +85,7 @@ fn main() {
                     format: parsed.config.format,
                     metrics: RingMetrics::default(),
                     elapsed_ms: started.elapsed().as_millis() as u64,
+                    cancelled: false,
                     error: Some(err.to_string()),
                 },
                 1,
@@ -114,6 +116,9 @@ fn main() {
 
     record_supervisor_surfaces_capture_init_failure_promptly();
     println!("test record_supervisor_surfaces_capture_init_failure_promptly ... ok");
+
+    record_supervisor_cancel_discards_output_file();
+    println!("test record_supervisor_cancel_discards_output_file ... ok");
 }
 
 fn ring_buffer_backpressure_caps_memory_under_encoder_stall() {
@@ -351,4 +356,59 @@ fn record_supervisor_surfaces_capture_init_failure_promptly() {
         "must not hit supervisor finalize timeout: {msg}"
     );
     assert!(!out_path.exists());
+}
+
+fn record_supervisor_cancel_discards_output_file() {
+    let out_path: PathBuf = std::env::temp_dir().join(format!(
+        "pinex-record-cancel-{}.gif",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&out_path);
+    let exe = std::env::current_exe().expect("test binary path");
+
+    let cfg = RecordConfig {
+        format: RecordFormat::Gif,
+        output_path: out_path.clone(),
+        region: Some(RecordRegion {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 90,
+        }),
+        fps: 15,
+        max_duration_secs: 10,
+    };
+
+    let mut worker_cli: Vec<String> = RecordSupervisor::build_worker_args(&cfg)
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    worker_cli.push("--synthetic-frames".to_string());
+    worker_cli.push("200".to_string());
+    let args_json = serde_json::to_string(&worker_cli).expect("encode worker CLI args");
+
+    let supervisor = RecordSupervisor::with_command(
+        exe,
+        Vec::new(),
+        vec![(
+            OsString::from(RECORD_TEST_WORKER_ENV),
+            OsString::from(args_json),
+        )],
+    );
+
+    supervisor.start(&cfg).expect("spawn cancelable record worker");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !out_path.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(30));
+
+    let summary = supervisor.cancel().expect("cancel and collect summary");
+    assert!(summary.ok);
+    assert!(summary.cancelled, "summary must mark cancelled=true");
+    assert!(!supervisor.is_worker_running());
+    assert!(
+        !out_path.exists(),
+        "cancelled recording must delete partial output file"
+    );
 }
