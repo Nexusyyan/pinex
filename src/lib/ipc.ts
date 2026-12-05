@@ -65,7 +65,7 @@ function buildMockPlatformInfo(os: PlatformOs): PlatformInfo {
   return {
     os,
     arch: isMac ? "aarch64" : "x86_64",
-    app_version: "0.1.8",
+    app_version: "0.1.9",
     portable_mode: portable,
     data_dir: portable
       ? isMac
@@ -315,7 +315,7 @@ interface MockState {
 function resolveInitialMockUpdate(): UpdateStatusDto {
   const base: UpdateStatusDto = {
     phase: "idle",
-    current_version: "0.1.8",
+    current_version: "0.1.9",
     latest_version: null,
     release_notes: null,
     published_at: null,
