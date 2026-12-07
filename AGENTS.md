@@ -22,9 +22,9 @@ Ultra-low-memory cross-platform screenshot, vector annotation, floating pin, nat
 ## Verification Commands
 
 ```bash
-# 1. Pure 7-bit ASCII source check & UI style-drift gate
-node ~/.agents/skills/project-pipeline/scripts/check_ascii.mjs --root "."
-node ~/.agents/skills/ui-style-presets/scripts/check_style_drift.mjs --root "."
+# 1. Pure 7-bit ASCII source check & privacy/secret hygiene check
+node -e 'const fs=require("node:fs"),p=require("node:path"),ex=new Set(["target","node_modules","dist","dist-release","release-artifacts","release-stage",".git"]),ok=/\.(rs|toml|ts|tsx|js|jsx|mjs|cjs|css|ps1|yml|yaml)$/i;(function w(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory()){if(!ex.has(e.name))w(f)}else if(e.isFile()&&ok.test(e.name)&&fs.readFileSync(f).some(b=>b>127)){console.error("Non-ASCII:",f);process.exit(1)}}})(".");console.log("OK: pure 7-bit ASCII");'
+node scripts/check-privacy.mjs
 
 # 2. Frontend typecheck, tests, and build
 pnpm typecheck

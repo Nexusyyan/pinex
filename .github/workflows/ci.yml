@@ -163,6 +163,9 @@ jobs:
           console.log('OK: all audited source files are pure 7-bit ASCII');
           EOF
 
+      - name: Privacy and secret hygiene check
+        run: node scripts/check-privacy.mjs
+
       - name: Verify UI style drift invariants
         run: |
           node - <<'EOF'
