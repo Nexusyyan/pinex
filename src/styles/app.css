@@ -3026,13 +3026,75 @@ html[data-view="tray"][data-platform="windows"] .tray-popover-card {
 }
 
 .update-notes-body {
+  --rn-scrollbar-thumb: var(--ui-text-secondary);
+  --rn-scrollbar-track: transparent;
   margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.5;
   color: var(--ui-text-secondary);
-  white-space: pre-line;
-  max-height: 76px;
+  max-height: 180px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rn-scrollbar-thumb) var(--rn-scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .update-notes-body {
+    scrollbar-width: auto;
+  }
+
+  .update-notes-body::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .update-notes-body::-webkit-scrollbar-thumb {
+    background: var(--rn-scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  .update-notes-body::-webkit-scrollbar-track {
+    background: var(--rn-scrollbar-track);
+  }
+}
+
+.pinex-rn-heading {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ui-text-primary);
+}
+
+.pinex-rn-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pinex-rn-para {
+  margin: 0;
+}
+
+.pinex-rn-strong {
+  font-weight: 600;
+  color: var(--ui-text-primary);
+}
+
+.pinex-rn-code {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--ui-bg-hover);
+  border: 1px solid var(--ui-border-subtle);
+  color: var(--ui-text-primary);
 }
 
 .update-notes-hint {

@@ -12,6 +12,7 @@ import type {
   UpdateStatusDto,
 } from "../types/ipc";
 import { BrandLogo } from "../components/BrandLogo";
+import { ReleaseNotesContent } from "../components/ReleaseNotesContent";
 import {
   PaneHeader,
   SegmentedControl,
@@ -304,12 +305,15 @@ export function GeneralView({
             </div>
           ) : null}
 
-          {updatePhase === "available" && updateStatus?.release_notes ? (
+          {(updatePhase === "available" ||
+            updatePhase === "downloading" ||
+            updatePhase === "installing") &&
+          updateStatus?.release_notes ? (
             <div className="update-notes-panel">
               <div className="update-notes-title">
                 {t("general.updatesNotesTitle", { version: latestVersion })}
               </div>
-              <p className="update-notes-body">{updateStatus.release_notes}</p>
+              <ReleaseNotesContent raw={updateStatus.release_notes} />
               {!canInstallInApp ? (
                 <p className="update-notes-hint">{t("general.updatesPortableHint")}</p>
               ) : platformInfo?.portable_mode ? (

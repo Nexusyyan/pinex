@@ -564,6 +564,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download platform release assets
         uses: actions/download-artifact@v4
@@ -593,11 +595,103 @@ jobs:
           REPO="${{ github.repository }}"
           PUB_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
+          RELEASE_TAG="$TAG" \
+          GH_REPO="$REPO" \
+          node - <<'EOF'
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+
+          const tag = process.env.RELEASE_TAG || '';
+          const repo = process.env.GH_REPO || '';
+          const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+          const tags = execFileSync('git', ['tag', '--merged', 'HEAD', '--sort=-v:refname'], { encoding: 'utf8' })
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter((s) => /^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(s) && s !== tag);
+
+          let prevTag = '';
+          for (const candidate of tags) {
+            const candidateSha = execFileSync('git', ['rev-parse', `${candidate}^{commit}`], { encoding: 'utf8' }).trim();
+            if (candidateSha !== headSha) {
+              prevTag = candidate;
+              break;
+            }
+          }
+
+          const range = prevTag ? `${prevTag}..HEAD` : 'HEAD';
+          const rawLog = execFileSync(
+            'git',
+            ['log', range, '--no-merges', '--max-count=50', '--pretty=format:%h%x09%s'],
+            { encoding: 'utf8' }
+          ).trim();
+
+          const allCommits = rawLog
+            ? rawLog.split(/\r?\n/).map((line) => {
+                const idx = line.indexOf('\t');
+                const sha = idx >= 0 ? line.slice(0, idx).trim() : '';
+                const rawSubject = idx >= 0 ? line.slice(idx + 1).trim() : line.trim();
+                const subject = rawSubject.replace(/\s*\[(skip ci|ci skip)\]\s*/gi, ' ').trim();
+                return { sha, subject };
+              }).filter((c) => c.subject.length > 0)
+            : [];
+
+          const isNoise = (subject) =>
+            /^chore\(release\)\s*:/i.test(subject) ||
+            /^release\s*:\s*v?\d+\.\d+\.\d+/i.test(subject) ||
+            /^bump version to v?\d+\.\d+\.\d+/i.test(subject);
+
+          const filtered = allCommits.filter((c) => !isNoise(c.subject));
+          const commits = filtered.length > 0 ? filtered : allCommits;
+
+          const groups = [
+            { title: 'Features', types: new Set(['feat']), items: [] },
+            { title: 'Fixes', types: new Set(['fix']), items: [] },
+            { title: 'Improvements', types: new Set(['perf', 'refactor']), items: [] },
+            { title: 'Other Changes', types: null, items: [] },
+          ];
+
+          for (const { sha, subject } of commits) {
+            const m = subject.match(/^([a-z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$/i);
+            const type = m ? m[1].toLowerCase() : '';
+            const scope = m && m[2] ? m[2].trim() : '';
+            const breaking = m && m[3] ? '**[BREAKING]** ' : '';
+            const desc = m ? m[4].trim() : subject;
+            const bullet = scope
+              ? `- ${breaking}**${scope}**: ${desc} (\`${sha}\`)`
+              : `- ${breaking}${desc} (\`${sha}\`)`;
+            const bucket = groups.find((g) => g.types && g.types.has(type)) || groups[groups.length - 1];
+            bucket.items.push(bullet);
+          }
+
+          const inAppLines = ['### What\'s Changed', ''];
+          let hasBullets = false;
+          for (const g of groups) {
+            if (g.items.length === 0) continue;
+            hasBullets = true;
+            inAppLines.push(`#### ${g.title}`);
+            inAppLines.push(...g.items);
+            inAppLines.push('');
+          }
+          if (!hasBullets) {
+            inAppLines.push(`- Maintenance release (${tag}).`, '');
+          }
+
+          const inAppNotes = inAppLines.join('\n').trim();
+          const releaseChangelogLines = [...inAppLines];
+          if (prevTag && repo) {
+            releaseChangelogLines.push(`**Full Changelog**: https://github.com/${repo}/compare/${prevTag}...${tag}`, '');
+          }
+
+          fs.writeFileSync('in-app-notes.md', inAppNotes + '\n', 'utf8');
+          fs.writeFileSync('release-changelog.md', releaseChangelogLines.join('\n'), 'utf8');
+          EOF
+
           node - "$PKG_VER" "$TAG" "$REPO" "$PUB_DATE" <<'EOF'
           const fs = require('node:fs');
           const [ver, tag, repo, pubDate] = process.argv.slice(2);
           const mac = JSON.parse(fs.readFileSync('release-final/macos-updater.json', 'utf8'));
           const win = JSON.parse(fs.readFileSync('release-final/windows-updater.json', 'utf8'));
+          const inAppNotes = fs.readFileSync('in-app-notes.md', 'utf8').trim();
           const base = `https://github.com/${repo}/releases/download/${tag}`;
 
           const macEntry = {
@@ -611,7 +705,7 @@ jobs:
 
           const manifest = {
             version: ver,
-            notes: `Pinex ${tag}: Ultra-low-memory native macOS & Windows screenshot, annotation, pin, OCR, live scroll capture, and screen recording.`,
+            notes: inAppNotes,
             pub_date: pubDate,
             platforms: {
               'darwin-aarch64': macEntry,
@@ -635,6 +729,7 @@ jobs:
           node - "$TAG" "$PKG_VER" > release-notes.md <<'EOF'
           const fs = require('node:fs');
           const [tag, ver] = process.argv.slice(2);
+          const changelog = fs.readFileSync('release-changelog.md', 'utf8').trim();
           const sums = fs.readFileSync('release-final/SHA256SUMS.txt', 'utf8')
             .trim()
             .split('\n')
@@ -649,20 +744,9 @@ jobs:
             .join('\n');
 
           const body = [
-            `# Pinex ${tag}`,
+            changelog,
             '',
-            'Ultra-low-memory native screenshot, vector annotation, floating pin, offline OS OCR, live scrolling capture, and screen recording for **macOS (Apple Silicon)** and **Windows (x64)**.',
-            '',
-            '\u4e13\u4e3a **macOS (Apple Silicon)** \u4e0e **Windows (x64)** \u6253\u9020\u7684\u8d85\u4f4e\u5185\u5b58\u539f\u751f\u622a\u56fe\u3001\u77e2\u91cf\u6807\u6ce8\u3001\u60ac\u6d6e\u8d34\u56fe\u3001\u79bb\u7ebf\u539f\u751f OCR\u3001\u6eda\u52a8\u957f\u622a\u56fe\u4e0e\u5f55\u5c4f\u5de5\u5177\u3002',
-            '',
-            '## Highlights / \u7248\u672c\u4eae\u70b9',
-            '',
-            '- **Zero-WebView Idle (~13 MB RSS)**: Tray-only native daemon with ephemeral `--worker settings`, `--worker tray`, `--worker ocr`, and `--worker record` child workers.',
-            '- **PixPin-grade Native Capture & Smart Snapping**: Retina HiDPI capture, 19-icon native HUD, Visual + AX / UIA hybrid snapping, 120Hz morphing highlight, `Tab`/`Space`/wheel cycling, and Dock/Taskbar-safe layout.',
-            '- **Interactive Live Scroll Capture**: Click-through emerald border, floating control bar, and growing live preview strip on both macOS and Windows.',
-            '- **Signed In-App Auto-Update**: Built-in Ed25519-verified one-click updates (`Settings -> General -> Software Updates`) via `latest.json` on macOS & Windows.',
-            '',
-            '## Downloads & Verification / \u4e0b\u8f7d\u4e0e\u6821\u9a8c',
+            '### Downloads & Verification',
             '',
             '- **macOS (Apple Silicon)**: Download `Pinex_' + ver + '_aarch64.dmg`, drag `Pinex.app` into `/Applications`. Because open-source builds are not Apple-notarized, run `xattr -cr /Applications/Pinex.app` on first launch if macOS Gatekeeper warns.',
             '- **Windows (x64 Installer)**: Download `Pinex_' + ver + '_x64-setup.exe` for standard install with in-app one-click auto-updates.',
@@ -671,6 +755,8 @@ jobs:
             '| File | SHA-256 |',
             '| --- | --- |',
             rows,
+            '',
+            '> Built transparently from source via GitHub Actions (`macos-latest` and `windows-latest`). Verify downloads against `SHA256SUMS.txt`.',
             '',
           ].join('\n');
 
