@@ -276,6 +276,9 @@ describe("App Settings & Memory Diagnostics smoke tests", () => {
     const installBtn = screen.getByRole("button", { name: /Install & Relaunch v0\.2\.0/i });
     await user.click(installBtn);
     expect(await screen.findByRole("progressbar")).toBeInTheDocument();
+    const cancelBtn = screen.getByRole("button", { name: /^Cancel$/i });
+    await user.click(cancelBtn);
+    expect(await screen.findByText("v0.2.0 available")).toBeInTheDocument();
     unmountAvail();
 
     resetMockIpcState();

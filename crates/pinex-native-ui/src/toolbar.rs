@@ -92,6 +92,8 @@ pub struct HudLabels {
     pub toast_record_saved: String,
     pub toast_record_cancelled: String,
     pub toast_record_failed: String,
+    pub toast_update_applied: String,
+    pub toast_update_failed: String,
     pub record_stop: String,
     pub record_cancel: String,
     pub record_saving: String,

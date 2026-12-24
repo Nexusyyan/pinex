@@ -105,6 +105,9 @@
   "general.updatesNotesTitle": "What's new in v{version}",
   "general.updatesPortableHint": "Portable Mode detected: open GitHub Releases to download the latest portable archive.",
   "general.updatesPortableInPlaceHint": "Portable Mode in-place update: verifies SHA-256 and replaces only pinex.exe while preserving portable.json and pinex-data.",
+  "general.updatesTranslocationHint": "Move Pinex.app into /Applications to enable one-click in-app updates.",
+  "general.updatesCancelBtn": "Cancel",
+  "general.updatesCancelledToast": "Update download cancelled",
   "general.updatesUpToDateToast": "Pinex is already up to date",
   "general.updatesAvailableToast": "Pinex v{version} is available",
 

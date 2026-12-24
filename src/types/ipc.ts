@@ -223,6 +223,8 @@ export interface UpdateStatusDto {
   error: string | null;
   checked_at_ms: number | null;
   can_install_in_app: boolean;
+  no_release_yet?: boolean;
+  install_block_reason?: string | null;
 }
 
 export interface TrayStatusDto {

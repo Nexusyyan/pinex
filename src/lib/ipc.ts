@@ -1001,6 +1001,21 @@ export async function installUpdate(): Promise<UpdateStatusDto> {
   return structuredClone(mockState.updateStatus);
 }
 
+export async function cancelUpdateDownload(): Promise<UpdateStatusDto> {
+  if (isTauriRuntime()) {
+    return await invoke<UpdateStatusDto>("cancel_update_download");
+  }
+  mockState.updateDirty = true;
+  mockState.updateStatus = {
+    ...mockState.updateStatus,
+    phase: mockState.updateStatus.latest_version ? "available" : "idle",
+    downloaded_bytes: 0,
+    total_bytes: null,
+    error: null,
+  };
+  return structuredClone(mockState.updateStatus);
+}
+
 export async function openReleasesPage(): Promise<void> {
   if (isTauriRuntime()) {
     await invoke<void>("open_releases_page");

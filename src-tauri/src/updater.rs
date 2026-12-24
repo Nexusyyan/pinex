@@ -39,11 +39,88 @@ use crate::tray;
 /// Canonical GitHub Releases URL for manual downloads and fallback guidance.
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Nexusyyan/pinex/releases";
 
+/// Canonical public GitHub Releases API endpoint for latest release discovery.
+pub const GITHUB_LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/Nexusyyan/pinex/releases/latest";
+
 /// Canonical GitHub Release asset download prefix for Portable Mode updates.
 pub const RELEASES_DOWNLOAD_BASE_URL: &str = "https://github.com/Nexusyyan/pinex/releases/download";
 
 /// Filename of the post-update apply outcome JSON written under `data_dir`.
 pub const UPDATE_APPLY_RESULT_FILENAME: &str = "last-update-result.json";
+
+/// Ordered outbound HTTP proxy fallback channel for update checks and downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyChannel {
+    /// Respect OS system proxy and `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` env vars.
+    SystemProxy,
+    /// Direct connection bypassing proxies (`no_proxy`) when a local proxy fails or is stale.
+    Direct,
+}
+
+impl ProxyChannel {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemProxy => "system_proxy",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+/// Canonical ordered proxy fallback chain (`system_proxy` -> `direct`).
+pub const OUTBOUND_PROXY_CHAIN: [ProxyChannel; 2] =
+    [ProxyChannel::SystemProxy, ProxyChannel::Direct];
+
+/// Classification of updater failures to cleanly separate `404` (`no_release_yet`) from errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdaterErrorKind {
+    NoReleaseYet,
+    Cancelled,
+    NetworkOrProxy,
+    Other,
+}
+
+/// Classifies an updater error message or HTTP status into [`UpdaterErrorKind`].
+#[must_use]
+pub fn classify_updater_error(raw: &str) -> UpdaterErrorKind {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("valid release json")
+        || lower.contains("no_release_yet")
+    {
+        UpdaterErrorKind::NoReleaseYet
+    } else if lower.contains("cancelled") || lower.contains("canceled") {
+        UpdaterErrorKind::Cancelled
+    } else if lower.contains("proxy")
+        || lower.contains("dns")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connect")
+        || lower.contains("network")
+        || lower.contains("sending request")
+        || lower.contains("hyper")
+        || lower.contains("tls")
+        || lower.contains("reset")
+    {
+        UpdaterErrorKind::NetworkOrProxy
+    } else {
+        UpdaterErrorKind::Other
+    }
+}
+
+/// Result of querying the public GitHub Releases API for the latest published release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubReleaseCheckResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub no_release_yet: bool,
+    pub channel_used: String,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+}
 
 /// Maximum accepted `SHA256SUMS.txt` manifest size (256 KiB).
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
@@ -107,12 +184,28 @@ pub struct UpdateStatusDto {
     pub error: Option<String>,
     pub checked_at_ms: Option<u64>,
     pub can_install_in_app: bool,
+    #[serde(default)]
+    pub no_release_yet: bool,
+    #[serde(default)]
+    pub install_block_reason: Option<String>,
+    #[serde(default)]
+    pub last_apply_result: Option<UpdateApplyResult>,
 }
 
 impl UpdateStatusDto {
     /// Creates an idle status snapshot for the running binary version and install mode.
     #[must_use]
     pub fn idle(current_version: impl Into<String>, can_install_in_app: bool) -> Self {
+        Self::idle_with_reason(current_version, can_install_in_app, None)
+    }
+
+    /// Creates an idle status snapshot with an optional in-app install block reason.
+    #[must_use]
+    pub fn idle_with_reason(
+        current_version: impl Into<String>,
+        can_install_in_app: bool,
+        install_block_reason: Option<String>,
+    ) -> Self {
         Self {
             phase: UpdatePhase::Idle,
             current_version: current_version.into(),
@@ -124,6 +217,9 @@ impl UpdateStatusDto {
             error: None,
             checked_at_ms: None,
             can_install_in_app,
+            no_release_yet: false,
+            install_block_reason,
+            last_apply_result: None,
         }
     }
 }
@@ -178,6 +274,8 @@ pub struct UpdaterManager {
     pending: tokio::sync::Mutex<Option<Update>>,
     portable_mode: bool,
     busy: AtomicBool,
+    cancel_requested: Arc<AtomicBool>,
+    active_install_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
 impl UpdaterManager {
@@ -190,26 +288,52 @@ impl UpdaterManager {
 
     /// Initializes an idle updater manager using an explicit executable path (testable).
     ///
-    /// On Windows Portable Mode (`portable.json` next to `pinex.exe`), in-app updates remain
-    /// enabled whenever the executable lives outside a local Cargo `target/` build directory.
+    /// - On Windows Portable Mode (`portable.json` next to `pinex.exe`), in-app updates remain
+    ///   enabled whenever the executable lives outside a local Cargo `target/` build directory.
+    /// - On macOS, detects Gatekeeper `/AppTranslocation/` and read-only bundle parents (such as
+    ///   launching directly from a mounted DMG) and disables in-app replacement with guidance.
     #[must_use]
     pub fn new_for_exe(
         current_version: impl Into<String>,
         portable_mode: bool,
         exe_path: Option<&Path>,
     ) -> Self {
-        let can_install_in_app = if portable_mode {
-            cfg!(target_os = "windows")
+        let (can_install_in_app, install_block_reason) = if portable_mode {
+            if cfg!(target_os = "windows")
                 && exe_path.is_some_and(can_self_install_portable_exe)
+            {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some("portable_manual_download: Download the latest portable archive from GitHub Releases".to_string()),
+                )
+            }
+        } else if cfg!(target_os = "macos")
+            && let Some(exe) = exe_path
+        {
+            preflight_macos_install_capability(exe)
         } else {
-            true
+            (true, None)
         };
         Self {
-            status: Mutex::new(UpdateStatusDto::idle(current_version, can_install_in_app)),
+            status: Mutex::new(UpdateStatusDto::idle_with_reason(
+                current_version,
+                can_install_in_app,
+                install_block_reason,
+            )),
             pending: tokio::sync::Mutex::new(None),
             portable_mode,
             busy: AtomicBool::new(false),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            active_install_task: Mutex::new(None),
         }
+    }
+
+    /// Returns a clone of the cooperative download cancellation flag.
+    #[must_use]
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_requested)
     }
 
     /// Returns `true` when updates should execute via the Windows Portable in-place swap flow.
@@ -238,6 +362,13 @@ impl UpdaterManager {
         }
     }
 
+    /// Records the consumed startup `last-update-result.json` onto the status snapshot.
+    pub fn set_last_apply_result(&self, result: UpdateApplyResult) {
+        self.update_status(|st| {
+            st.last_apply_result = Some(result);
+        });
+    }
+
     fn update_status(&self, f: impl FnOnce(&mut UpdateStatusDto)) -> UpdateStatusDto {
         match self.status.lock() {
             Ok(mut guard) => {
@@ -247,6 +378,140 @@ impl UpdaterManager {
             Err(_) => UpdateStatusDto::idle(env!("CARGO_PKG_VERSION"), true),
         }
     }
+}
+
+/// Returns `true` when `exe_path` resides under a macOS Gatekeeper App Translocation path.
+#[must_use]
+pub fn is_macos_translocated_path(exe_path: &Path) -> bool {
+    let lower = exe_path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("/apptranslocation/")
+        || (lower.contains("/private/var/folders/") && lower.contains("apptranslocation"))
+}
+
+/// Resolves the enclosing `<App>.app` bundle root when `exe_path` points inside
+/// `<App>.app/Contents/MacOS/<binary>`.
+#[must_use]
+pub fn resolve_macos_app_bundle_root(exe_path: &Path) -> Option<PathBuf> {
+    let mut cur = exe_path;
+    while let Some(parent) = cur.parent() {
+        if parent
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            return Some(parent.to_path_buf());
+        }
+        cur = parent;
+    }
+    None
+}
+
+/// Preflight check for macOS in-app `.app` replacement: blocks Gatekeeper App Translocation
+/// and read-only bundle parent locations (such as a mounted `.dmg` under `/Volumes/`).
+#[must_use]
+pub fn preflight_macos_install_capability(exe_path: &Path) -> (bool, Option<String>) {
+    if is_macos_translocated_path(exe_path) {
+        return (
+            false,
+            Some(
+                "app_translocation: Move Pinex.app to /Applications to enable one-click in-app updates"
+                    .to_string(),
+            ),
+        );
+    }
+    if let Some(bundle_root) = resolve_macos_app_bundle_root(exe_path) {
+        let lower_bundle = bundle_root.to_string_lossy().to_ascii_lowercase();
+        if lower_bundle.starts_with("/volumes/") {
+            return (
+                false,
+                Some(
+                    "read_only_volume: Move Pinex.app to /Applications to enable one-click in-app updates"
+                        .to_string(),
+                ),
+            );
+        }
+        if let Some(parent) = bundle_root.parent()
+            && parent.exists()
+            && verify_dir_writable(parent).is_err()
+        {
+            return (
+                false,
+                Some(format!(
+                    "read_only_parent: '{}' is not writable; move Pinex.app to a writable /Applications folder",
+                    parent.display()
+                )),
+            );
+        }
+    }
+    (true, None)
+}
+
+/// Consumes `<data_dir>/last-update-result.json` once on startup, deleting the receipt file
+/// after reading so the notification is surfaced at most once.
+pub fn consume_last_update_result(data_dir: &Path) -> Option<UpdateApplyResult> {
+    let path = data_dir.join(UPDATE_APPLY_RESULT_FILENAME);
+    if !path.is_file() {
+        return None;
+    }
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed reading last-update-result.json"
+            );
+            return None;
+        }
+    };
+    let parsed = match serde_json::from_str::<UpdateApplyResult>(&raw) {
+        Ok(res) => Some(res),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "ignoring malformed last-update-result.json"
+            );
+            None
+        }
+    };
+    if let Err(err) = fs::remove_file(&path) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed removing consumed last-update-result.json"
+        );
+    }
+    parsed
+}
+
+/// Consumes `last-update-result.json` on startup, stores it on [`UpdaterManager`], and displays
+/// a bilingual native feedback toast confirming update success or reporting rollback failure.
+pub fn consume_and_notify_last_update_result(app: &AppHandle, state: &Arc<HostState>) {
+    let Some(result) = consume_last_update_result(&state.data_dir) else {
+        return;
+    };
+    if result.success {
+        tracing::info!(
+            from = %result.from_version,
+            to = %result.to_version,
+            "in-app update applied successfully on previous launch"
+        );
+    } else {
+        let err_msg = result
+            .error
+            .clone()
+            .unwrap_or_else(|| "update rolled back to previous version".to_string());
+        tracing::warn!(
+            from = %result.from_version,
+            to = %result.to_version,
+            error = %err_msg,
+            "in-app update failed and rolled back"
+        );
+        state.record_last_error(format!("Update failed: {err_msg}"));
+    }
+    state.updater.set_last_apply_result(result.clone());
+    native_bridge::notify_update_apply_result(app, state, &result);
 }
 
 /// Parses a `vX.Y.Z` or `X.Y.Z[-prerelease]` version string.
@@ -950,20 +1215,21 @@ async fn send_with_proxy_fallback(
     url: &reqwest::Url,
     timeout: Duration,
     allow_loopback: bool,
-) -> Result<reqwest::Response, String> {
-    let modes: &[bool] = if allow_loopback {
-        &[false]
+) -> Result<(reqwest::Response, ProxyChannel), String> {
+    let channels: &[ProxyChannel] = if allow_loopback {
+        &[ProxyChannel::Direct]
     } else {
-        &[true, false]
+        &OUTBOUND_PROXY_CHAIN
     };
 
     let mut last_err = String::new();
-    for &use_proxy in modes {
+    for &channel in channels {
+        let use_proxy = matches!(channel, ProxyChannel::SystemProxy);
         let client = build_http_client(use_proxy, timeout, allow_loopback)?;
         match client.get(url.clone()).send().await {
             Ok(resp) => {
                 if resp.status().is_success() {
-                    return Ok(resp);
+                    return Ok((resp, channel));
                 }
                 let status = resp.status();
                 last_err = format!("HTTP {status} from {}", url.host_str().unwrap_or("update host"));
@@ -980,6 +1246,105 @@ async fn send_with_proxy_fallback(
     Err(format!("update download request failed: {last_err}"))
 }
 
+#[derive(Debug, Deserialize)]
+struct GithubLatestReleasePayload {
+    tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    draft: bool,
+}
+
+/// Checks the public GitHub Releases API using the ordered proxy fallback chain
+/// (`system_proxy` -> `direct`) and maps HTTP 404 cleanly to `no_release_yet: true`.
+pub async fn check_github_latest_release(
+    api_url: &str,
+    current_version: &str,
+    allow_loopback: bool,
+) -> Result<GithubReleaseCheckResult, String> {
+    let url = validate_update_url(api_url, allow_loopback)?;
+    let channels: &[ProxyChannel] = if allow_loopback {
+        &[ProxyChannel::Direct]
+    } else {
+        &OUTBOUND_PROXY_CHAIN
+    };
+
+    let mut last_err = String::new();
+    for &channel in channels {
+        let use_proxy = matches!(channel, ProxyChannel::SystemProxy);
+        let client = build_http_client(use_proxy, MANIFEST_REQUEST_TIMEOUT, allow_loopback)?;
+        match client
+            .get(url.clone())
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.as_u16() == 404 {
+                    return Ok(GithubReleaseCheckResult {
+                        current_version: current_version.to_string(),
+                        latest_version: None,
+                        update_available: false,
+                        no_release_yet: true,
+                        channel_used: channel.as_str().to_string(),
+                        release_notes: None,
+                        published_at: None,
+                    });
+                }
+                if !status.is_success() {
+                    last_err = format!("HTTP {status} from GitHub Releases API");
+                    continue;
+                }
+                let payload_bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|err| format!("failed reading GitHub Releases response: {err}"))?;
+                if payload_bytes.len() > MAX_CHECKSUMS_BYTES * 4 {
+                    return Err("GitHub Releases API response exceeded size limit".to_string());
+                }
+                let release: GithubLatestReleasePayload = serde_json::from_slice(&payload_bytes)
+                    .map_err(|err| format!("failed parsing GitHub Releases JSON: {err}"))?;
+                if release.draft {
+                    return Ok(GithubReleaseCheckResult {
+                        current_version: current_version.to_string(),
+                        latest_version: None,
+                        update_available: false,
+                        no_release_yet: true,
+                        channel_used: channel.as_str().to_string(),
+                        release_notes: None,
+                        published_at: None,
+                    });
+                }
+                let latest = normalize_semver_string(&release.tag_name)
+                    .unwrap_or_else(|| release.tag_name.trim_start_matches(['v', 'V']).to_string());
+                let update_available = is_newer_version(current_version, &latest);
+                let notes = release
+                    .body
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                return Ok(GithubReleaseCheckResult {
+                    current_version: current_version.to_string(),
+                    latest_version: Some(latest),
+                    update_available,
+                    no_release_yet: false,
+                    channel_used: channel.as_str().to_string(),
+                    release_notes: notes,
+                    published_at: release.published_at,
+                });
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+    }
+    Err(format!("GitHub Releases API check failed: {last_err}"))
+}
+
 /// Downloads, SHA-256 verifies, safely extracts, and PE-validates a Windows Portable Mode update
 /// into a temporary staging folder.
 pub async fn download_and_stage_portable_windows_update<F>(
@@ -987,11 +1352,38 @@ pub async fn download_and_stage_portable_windows_update<F>(
     download_base_url: &str,
     allow_loopback: bool,
     min_pe_bytes: u64,
+    on_progress: F,
+) -> Result<StagedPortableUpdate, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let never_cancel = AtomicBool::new(false);
+    download_and_stage_portable_windows_update_cancellable(
+        version,
+        download_base_url,
+        allow_loopback,
+        min_pe_bytes,
+        &never_cancel,
+        on_progress,
+    )
+    .await
+}
+
+/// Cancellable variant of [`download_and_stage_portable_windows_update`].
+pub async fn download_and_stage_portable_windows_update_cancellable<F>(
+    version: &str,
+    download_base_url: &str,
+    allow_loopback: bool,
+    min_pe_bytes: u64,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<StagedPortableUpdate, String>
 where
     F: FnMut(u64, Option<u64>),
 {
+    if cancel.load(Ordering::Acquire) {
+        return Err("update download cancelled".to_string());
+    }
     let clean_version = normalize_semver_string(version)
         .ok_or_else(|| format!("invalid target update version '{version}'"))?;
     let tag = format!("v{clean_version}");
@@ -1003,8 +1395,11 @@ where
     let asset_url = validate_update_url(&format!("{base}/{tag}/{asset_name}"), allow_loopback)?;
 
     // 1. Fetch and parse mandatory SHA256SUMS.txt from the same release tag.
-    let sums_resp =
+    let (sums_resp, _) =
         send_with_proxy_fallback(&checksums_url, MANIFEST_REQUEST_TIMEOUT, allow_loopback).await?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("update download cancelled".to_string());
+    }
     let sums_bytes = sums_resp
         .bytes()
         .await
@@ -1026,7 +1421,10 @@ where
     let staged_exe = staging_dir.join("pinex.exe");
 
     let stage_result: Result<StagedPortableUpdate, String> = async {
-        let resp =
+        if cancel.load(Ordering::Acquire) {
+            return Err("update download cancelled".to_string());
+        }
+        let (resp, _) =
             send_with_proxy_fallback(&asset_url, DOWNLOAD_REQUEST_TIMEOUT, allow_loopback).await?;
         let total_bytes = resp.content_length();
         if let Some(total) = total_bytes
@@ -1045,6 +1443,9 @@ where
         let mut stream = resp.bytes_stream();
 
         while let Some(chunk_res) = stream.next().await {
+            if cancel.load(Ordering::Acquire) {
+                return Err("update download cancelled".to_string());
+            }
             let chunk = chunk_res.map_err(|err| format!("update stream interrupted: {err}"))?;
             downloaded = downloaded.saturating_add(chunk.len() as u64);
             if downloaded > MAX_PORTABLE_ZIP_BYTES {
@@ -1058,6 +1459,9 @@ where
                 on_progress(downloaded, total_bytes);
                 last_emit = Instant::now();
             }
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("update download cancelled".to_string());
         }
         file.sync_all()
             .map_err(|err| format!("failed flushing portable archive: {err}"))?;
@@ -1163,6 +1567,7 @@ pub fn start_install_update(
     if state.updater.busy.swap(true, Ordering::AcqRel) {
         return Ok(state.updater.snapshot());
     }
+    state.updater.cancel_requested.store(false, Ordering::Release);
 
     let immediate = state.updater.update_status(|st| {
         st.phase = UpdatePhase::Downloading;
@@ -1173,12 +1578,42 @@ pub fn start_install_update(
 
     let app_handle = app.clone();
     let host = Arc::clone(state);
-    tauri::async_runtime::spawn(async move {
+    let handle = tauri::async_runtime::spawn(async move {
         let _guard = BusyResetGuard(&host.updater.busy);
         run_install_task(&app_handle, &host).await;
+        if let Ok(mut slot) = host.updater.active_install_task.lock() {
+            *slot = None;
+        }
     });
+    if let Ok(mut slot) = state.updater.active_install_task.lock() {
+        *slot = Some(handle);
+    }
 
     Ok(immediate)
+}
+
+/// Cancels an active in-app update download cleanly and returns the updated status snapshot.
+pub fn cancel_update_download(state: &Arc<HostState>) -> UpdateStatusDto {
+    state.updater.cancel_requested.store(true, Ordering::Release);
+    if let Ok(mut slot) = state.updater.active_install_task.lock()
+        && let Some(handle) = slot.take()
+    {
+        handle.abort();
+    }
+    state.updater.busy.store(false, Ordering::Release);
+    tracing::info!("in-app update download cancelled by user");
+    state.updater.update_status(|st| {
+        if st.phase == UpdatePhase::Downloading {
+            st.phase = if st.latest_version.is_some() {
+                UpdatePhase::Available
+            } else {
+                UpdatePhase::Idle
+            };
+            st.downloaded_bytes = 0;
+            st.total_bytes = None;
+            st.error = None;
+        }
+    })
 }
 
 /// Opens the public GitHub Releases page in the user's default browser.
@@ -1211,28 +1646,48 @@ pub fn open_releases_page() -> Result<(), String> {
     }
 }
 
+async fn check_plugin_update_with_proxy_fallback(
+    app: &AppHandle,
+) -> Result<(Option<Update>, bool, ProxyChannel), String> {
+    let mut last_err = String::new();
+    for &channel in &OUTBOUND_PROXY_CHAIN {
+        let mut builder = app.updater_builder().timeout(MANIFEST_REQUEST_TIMEOUT);
+        if matches!(channel, ProxyChannel::Direct) {
+            builder = builder.no_proxy();
+        }
+        let updater = match builder.build() {
+            Ok(u) => u,
+            Err(err) => {
+                last_err = err.to_string();
+                continue;
+            }
+        };
+        match updater.check().await {
+            Ok(opt) => return Ok((opt, false, channel)),
+            Err(tauri_plugin_updater::Error::ReleaseNotFound) => {
+                return Ok((None, true, channel));
+            }
+            Err(err) => {
+                let raw = err.to_string();
+                if matches!(classify_updater_error(&raw), UpdaterErrorKind::NoReleaseYet) {
+                    return Ok((None, true, channel));
+                }
+                tracing::warn!(
+                    channel = channel.as_str(),
+                    error = %raw,
+                    "updater check failed on channel; evaluating fallback"
+                );
+                last_err = raw;
+            }
+        }
+    }
+    Err(last_err)
+}
+
 async fn run_check_task(app: &AppHandle, state: &Arc<HostState>, silent: bool) {
     let checked_at = now_epoch_ms();
-    let updater = match app.updater() {
-        Ok(u) => u,
-        Err(err) => {
-            tracing::warn!(error = %err, "updater plugin unavailable");
-            state.updater.update_status(|st| {
-                st.checked_at_ms = Some(checked_at);
-                if silent {
-                    st.phase = UpdatePhase::Idle;
-                    st.error = None;
-                } else {
-                    st.phase = UpdatePhase::Error;
-                    st.error = Some(format_updater_error(&err.to_string()));
-                }
-            });
-            return;
-        }
-    };
-
-    match updater.check().await {
-        Ok(Some(update)) => {
+    match check_plugin_update_with_proxy_fallback(app).await {
+        Ok((Some(update), _, channel)) => {
             let version = update.version.clone();
             let notes = update
                 .body
@@ -1253,15 +1708,26 @@ async fn run_check_task(app: &AppHandle, state: &Arc<HostState>, silent: bool) {
                 st.downloaded_bytes = 0;
                 st.total_bytes = None;
                 st.error = None;
+                st.no_release_yet = false;
                 st.checked_at_ms = Some(checked_at);
             });
-            tracing::info!(version = %version, "new Pinex update available");
+            tracing::info!(
+                version = %version,
+                channel = channel.as_str(),
+                "new Pinex update available"
+            );
             tray::refresh_tray_status(app);
         }
-        Ok(None) => {
+        Ok((None, no_release_yet, channel)) => {
             {
                 let mut slot = state.updater.pending.lock().await;
                 *slot = None;
+            }
+            if no_release_yet {
+                tracing::info!(
+                    channel = channel.as_str(),
+                    "no published release manifest found yet (404 -> no_release_yet)"
+                );
             }
             state.updater.update_status(|st| {
                 st.phase = if silent {
@@ -1275,15 +1741,17 @@ async fn run_check_task(app: &AppHandle, state: &Arc<HostState>, silent: bool) {
                 st.downloaded_bytes = 0;
                 st.total_bytes = None;
                 st.error = None;
+                st.no_release_yet = no_release_yet;
                 st.checked_at_ms = Some(checked_at);
             });
             tray::refresh_tray_status(app);
         }
         Err(err) => {
-            let msg = format_updater_error(&err.to_string());
-            tracing::warn!(error = %err, silent, "update check failed");
+            let msg = format_updater_error(&err);
+            tracing::warn!(error = %err, silent, "update check failed across proxy fallback chain");
             state.updater.update_status(|st| {
                 st.checked_at_ms = Some(checked_at);
+                st.no_release_yet = false;
                 if silent {
                     st.phase = UpdatePhase::Idle;
                     st.error = None;
@@ -1307,64 +1775,110 @@ async fn run_install_task(app: &AppHandle, state: &Arc<HostState>) {
         slot.take()
     };
 
-    let update = match cached {
+    let mut update = match cached {
         Some(u) => u,
-        None => {
-            let updater = match app.updater() {
-                Ok(u) => u,
-                Err(err) => {
-                    state.updater.update_status(|st| {
-                        st.phase = UpdatePhase::Error;
-                        st.error = Some(format_updater_error(&err.to_string()));
-                    });
-                    return;
-                }
-            };
-            match updater.check().await {
-                Ok(Some(u)) => u,
-                Ok(None) => {
-                    state.updater.update_status(|st| {
-                        st.phase = UpdatePhase::UpToDate;
-                        st.latest_version = None;
-                        st.error = None;
-                        st.checked_at_ms = Some(now_epoch_ms());
-                    });
-                    return;
-                }
-                Err(err) => {
-                    state.updater.update_status(|st| {
-                        st.phase = UpdatePhase::Error;
-                        st.error = Some(format_updater_error(&err.to_string()));
-                    });
-                    return;
-                }
+        None => match check_plugin_update_with_proxy_fallback(app).await {
+            Ok((Some(u), _, _)) => u,
+            Ok((None, no_release_yet, _)) => {
+                state.updater.update_status(|st| {
+                    st.phase = UpdatePhase::UpToDate;
+                    st.latest_version = None;
+                    st.error = None;
+                    st.no_release_yet = no_release_yet;
+                    st.checked_at_ms = Some(now_epoch_ms());
+                });
+                return;
             }
-        }
+            Err(err) => {
+                state.updater.update_status(|st| {
+                    st.phase = UpdatePhase::Error;
+                    st.error = Some(format_updater_error(&err));
+                });
+                return;
+            }
+        },
     };
 
-    let progress_host = Arc::clone(state);
-    let finish_host = Arc::clone(state);
-    let install_res = update
-        .download_and_install(
-            move |chunk_len, content_len| {
-                progress_host.updater.update_status(|st| {
-                    st.phase = UpdatePhase::Downloading;
-                    st.downloaded_bytes = st.downloaded_bytes.saturating_add(chunk_len as u64);
-                    if let Some(total) = content_len {
-                        st.total_bytes = Some(total);
-                    }
-                });
-            },
-            move || {
-                finish_host.updater.update_status(|st| {
-                    st.phase = UpdatePhase::Installing;
-                });
-            },
-        )
-        .await;
+    let target_version = update.version.clone();
+    let cancel_flag = state.updater.cancel_flag();
+    let mut downloaded_bytes_buf: Option<Vec<u8>> = None;
+    let mut last_download_err = String::new();
 
-    match install_res {
+    for &channel in &OUTBOUND_PROXY_CHAIN {
+        if cancel_flag.load(Ordering::Acquire) {
+            return;
+        }
+        update.no_proxy = matches!(channel, ProxyChannel::Direct);
+        state.updater.update_status(|st| {
+            st.phase = UpdatePhase::Downloading;
+            st.downloaded_bytes = 0;
+            st.total_bytes = None;
+            st.error = None;
+        });
+
+        let progress_host = Arc::clone(state);
+        let finish_host = Arc::clone(state);
+        match update
+            .download(
+                move |chunk_len, content_len| {
+                    progress_host.updater.update_status(|st| {
+                        st.phase = UpdatePhase::Downloading;
+                        st.downloaded_bytes = st.downloaded_bytes.saturating_add(chunk_len as u64);
+                        if let Some(total) = content_len {
+                            st.total_bytes = Some(total);
+                        }
+                    });
+                },
+                move || {
+                    finish_host.updater.update_status(|st| {
+                        st.phase = UpdatePhase::Installing;
+                    });
+                },
+            )
+            .await
+        {
+            Ok(bytes) => {
+                downloaded_bytes_buf = Some(bytes);
+                break;
+            }
+            Err(err) => {
+                last_download_err = err.to_string();
+                tracing::warn!(
+                    channel = channel.as_str(),
+                    error = %last_download_err,
+                    "signed update download failed on channel"
+                );
+            }
+        }
+    }
+
+    if cancel_flag.load(Ordering::Acquire) {
+        return;
+    }
+
+    let Some(bytes) = downloaded_bytes_buf else {
+        state.updater.update_status(|st| {
+            st.phase = UpdatePhase::Error;
+            st.error = Some(format_updater_error(&last_download_err));
+        });
+        return;
+    };
+
+    match update.install(bytes) {
         Ok(()) => {
+            let outcome = UpdateApplyResult {
+                success: true,
+                from_version: env!("CARGO_PKG_VERSION").to_string(),
+                to_version: target_version,
+                error: None,
+                applied_at_ms: now_epoch_ms(),
+            };
+            if let Ok(payload) = serde_json::to_vec_pretty(&outcome) {
+                let _ = atomic_write_bytes(
+                    &state.data_dir.join(UPDATE_APPLY_RESULT_FILENAME),
+                    &payload,
+                );
+            }
             tracing::info!("signed update installed successfully; restarting Pinex");
             state.mark_quitting();
             native_bridge::close_scroll_hud(app);
@@ -1375,7 +1889,7 @@ async fn run_install_task(app: &AppHandle, state: &Arc<HostState>) {
             app.restart();
         }
         Err(err) => {
-            tracing::warn!(error = %err, "update download/install failed");
+            tracing::warn!(error = %err, "update install failed");
             state.updater.update_status(|st| {
                 st.phase = UpdatePhase::Error;
                 st.error = Some(format_updater_error(&err.to_string()));
@@ -1444,11 +1958,13 @@ async fn run_portable_windows_install_task(app: &AppHandle, state: &Arc<HostStat
     };
 
     let progress_host = Arc::clone(state);
-    let staged = match download_and_stage_portable_windows_update(
+    let cancel_flag = state.updater.cancel_flag();
+    let staged = match download_and_stage_portable_windows_update_cancellable(
         &target_version,
         RELEASES_DOWNLOAD_BASE_URL,
         false,
         MIN_PRODUCTION_PE_BYTES,
+        &cancel_flag,
         move |downloaded, total| {
             progress_host.updater.update_status(|st| {
                 st.phase = UpdatePhase::Downloading;
@@ -1463,6 +1979,9 @@ async fn run_portable_windows_install_task(app: &AppHandle, state: &Arc<HostStat
     {
         Ok(staged) => staged,
         Err(err) => {
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
             mark_update_error(state, err);
             return;
         }
@@ -1644,6 +2163,9 @@ mod tests {
             error: None,
             checked_at_ms: Some(1_700_000_000_000),
             can_install_in_app: true,
+            no_release_yet: false,
+            install_block_reason: None,
+            last_apply_result: None,
         };
         let json = serde_json::to_string(&dto).expect("serialize dto");
         let parsed: UpdateStatusDto = serde_json::from_str(&json).expect("deserialize dto");
@@ -1941,5 +2463,160 @@ mod tests {
         assert!(err.contains("SHA-256 mismatch"), "unexpected err: {err}");
 
         let _ = server_handle.join();
+    }
+
+    #[test]
+    fn macos_translocation_and_bundle_preflight_detection() {
+        let translocated = Path::new(
+            "/private/var/folders/ab/cd/T/AppTranslocation/1234-5678/d/Pinex.app/Contents/MacOS/pinex",
+        );
+        assert!(is_macos_translocated_path(translocated));
+        let (ok_trans, reason_trans) = preflight_macos_install_capability(translocated);
+        assert!(!ok_trans);
+        assert!(
+            reason_trans
+                .as_deref()
+                .is_some_and(|r| r.contains("app_translocation"))
+        );
+
+        let dmg_mount = Path::new("/Volumes/Pinex/Pinex.app/Contents/MacOS/pinex");
+        assert!(!is_macos_translocated_path(dmg_mount));
+        assert_eq!(
+            resolve_macos_app_bundle_root(dmg_mount).as_deref(),
+            Some(Path::new("/Volumes/Pinex/Pinex.app"))
+        );
+        let (ok_dmg, reason_dmg) = preflight_macos_install_capability(dmg_mount);
+        assert!(!ok_dmg);
+        assert!(
+            reason_dmg
+                .as_deref()
+                .is_some_and(|r| r.contains("read_only_volume"))
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writable_exe = dir
+            .path()
+            .join("Pinex.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("pinex");
+        let (ok_writable, reason_writable) = preflight_macos_install_capability(&writable_exe);
+        assert!(ok_writable);
+        assert!(reason_writable.is_none());
+    }
+
+    #[test]
+    fn consume_last_update_result_reads_and_removes_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(consume_last_update_result(dir.path()).is_none());
+
+        let result_path = dir.path().join(UPDATE_APPLY_RESULT_FILENAME);
+        let expected = UpdateApplyResult {
+            success: true,
+            from_version: "0.1.9".to_string(),
+            to_version: "0.1.10".to_string(),
+            error: None,
+            applied_at_ms: 1_700_000_000_000,
+        };
+        fs::write(&result_path, serde_json::to_vec(&expected).expect("json")).expect("write");
+
+        let consumed = consume_last_update_result(dir.path()).expect("consumed receipt");
+        assert_eq!(consumed, expected);
+        assert!(
+            !result_path.exists(),
+            "last-update-result.json must be removed after startup consumption"
+        );
+        assert!(consume_last_update_result(dir.path()).is_none());
+    }
+
+    #[test]
+    fn proxy_fallback_chain_orders_system_proxy_then_direct() {
+        assert_eq!(
+            OUTBOUND_PROXY_CHAIN,
+            [ProxyChannel::SystemProxy, ProxyChannel::Direct]
+        );
+        assert_eq!(ProxyChannel::SystemProxy.as_str(), "system_proxy");
+        assert_eq!(ProxyChannel::Direct.as_str(), "direct");
+        assert_eq!(
+            classify_updater_error("HTTP 404 Not Found"),
+            UpdaterErrorKind::NoReleaseYet
+        );
+        assert_eq!(
+            classify_updater_error("Could not fetch a valid release JSON from the remote"),
+            UpdaterErrorKind::NoReleaseYet
+        );
+        assert_eq!(
+            classify_updater_error("update download cancelled"),
+            UpdaterErrorKind::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn github_api_404_maps_to_no_release_yet_and_valid_release_parses() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body) = match path {
+                    "/404" => ("404 Not Found", r#"{"message":"Not Found"}"#),
+                    "/latest" => (
+                        "200 OK",
+                        r####"{"tag_name":"v0.2.0","body":"### Features\n- Faster OCR","published_at":"2026-12-24T00:00:00Z","draft":false}"####,
+                    ),
+                    _ => ("500 Internal Server Error", "{}"),
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let no_rel = check_github_latest_release(&format!("http://{addr}/404"), "0.1.10", true)
+            .await
+            .expect("404 must map cleanly to no_release_yet");
+        assert!(no_rel.no_release_yet);
+        assert!(!no_rel.update_available);
+        assert!(no_rel.latest_version.is_none());
+
+        let found = check_github_latest_release(&format!("http://{addr}/latest"), "0.1.10", true)
+            .await
+            .expect("valid latest release parses");
+        assert!(!found.no_release_yet);
+        assert!(found.update_available);
+        assert_eq!(found.latest_version.as_deref(), Some("0.2.0"));
+
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn portable_download_cancellation_aborts_cleanly_and_cleans_staging() {
+        let cancel = AtomicBool::new(true);
+        let err = download_and_stage_portable_windows_update_cancellable(
+            "0.2.0",
+            "http://127.0.0.1:9",
+            true,
+            1024,
+            &cancel,
+            |_, _| {},
+        )
+        .await
+        .expect_err("pre-cancelled download must abort immediately");
+        assert!(err.contains("cancelled"), "unexpected error: {err}");
     }
 }

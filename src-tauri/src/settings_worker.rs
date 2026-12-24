@@ -852,6 +852,10 @@ fn handle_parent_rpc(app: &AppHandle, req: RpcRequest) -> ParentToChild {
         }
         "install_update" => updater::start_install_update(app, &state)
             .and_then(|dto| serde_json::to_value(dto).map_err(|e| e.to_string())),
+        "cancel_update_download" => {
+            let dto = updater::cancel_update_download(&state);
+            serde_json::to_value(dto).map_err(|e| e.to_string())
+        }
         "open_releases_page" => updater::open_releases_page().map(|()| Value::Null),
         "get_ocr_model_status" => {
             serde_json::to_value(state.ocr_models.snapshot()).map_err(|e| e.to_string())
@@ -1396,6 +1400,7 @@ pub fn run_settings_worker(args: SettingsWorkerArgs) -> i32 {
             get_update_status,
             check_for_updates,
             install_update,
+            cancel_update_download,
             open_releases_page,
             get_ocr_model_status,
             download_ocr_models,
@@ -1635,6 +1640,7 @@ pub fn run_tray_worker(args: TrayWorkerArgs) -> i32 {
             get_update_status,
             check_for_updates,
             install_update,
+            cancel_update_download,
             open_releases_page,
             get_ocr_model_status,
             download_ocr_models,
@@ -1901,6 +1907,16 @@ async fn check_for_updates(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<Update
 async fn install_update(rpc: State<'_, Arc<ChildRpcClient>>) -> Result<UpdateStatusDto, String> {
     let client = Arc::clone(rpc.inner());
     tauri::async_runtime::spawn_blocking(move || client.call("install_update", Value::Null))
+        .await
+        .map_err(|e| format!("rpc join error: {e}"))?
+}
+
+#[tauri::command]
+async fn cancel_update_download(
+    rpc: State<'_, Arc<ChildRpcClient>>,
+) -> Result<UpdateStatusDto, String> {
+    let client = Arc::clone(rpc.inner());
+    tauri::async_runtime::spawn_blocking(move || client.call("cancel_update_download", Value::Null))
         .await
         .map_err(|e| format!("rpc join error: {e}"))?
 }

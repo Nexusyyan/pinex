@@ -92,6 +92,7 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             app.manage(Arc::clone(&host_state));
             tray::setup_tray(app.handle())?;
             updater::cleanup_stale_updater_files();
+            updater::consume_and_notify_last_update_result(app.handle(), &host_state);
             updater::schedule_startup_check(app.handle().clone(), Arc::clone(&host_state));
 
             // Low-power background sweep compressing idle pin buffers without waking when idle.
@@ -153,6 +154,7 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             commands::get_update_status,
             commands::check_for_updates,
             commands::install_update,
+            commands::cancel_update_download,
             commands::open_releases_page,
             commands::get_ocr_model_status,
             commands::download_ocr_models,

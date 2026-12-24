@@ -46,6 +46,7 @@ interface GeneralViewProps {
   onRelaunchApp: () => void;
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
+  onCancelUpdate: () => void;
   onOpenReleases: () => void;
   onNotify: (message: string) => void;
 }
@@ -67,6 +68,7 @@ export function GeneralView({
   onRelaunchApp,
   onCheckUpdates,
   onInstallUpdate,
+  onCancelUpdate,
   onOpenReleases,
   onNotify,
 }: GeneralViewProps) {
@@ -302,6 +304,15 @@ export function GeneralView({
                     ? `${formatBytes(updateStatus.downloaded_bytes)} / ${formatBytes(updateStatus.total_bytes)}`
                     : formatBytes(updateStatus?.downloaded_bytes ?? 0)}
               </span>
+              {isDownloadingUpdate ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={onCancelUpdate}
+                >
+                  {t("general.updatesCancelBtn")}
+                </button>
+              ) : null}
             </div>
           ) : null}
 
@@ -315,7 +326,14 @@ export function GeneralView({
               </div>
               <ReleaseNotesContent raw={updateStatus.release_notes} />
               {!canInstallInApp ? (
-                <p className="update-notes-hint">{t("general.updatesPortableHint")}</p>
+                <p className="update-notes-hint">
+                  {platform === "macos" &&
+                  updateStatus?.install_block_reason &&
+                  (updateStatus.install_block_reason.includes("app_translocation") ||
+                    updateStatus.install_block_reason.includes("read_only"))
+                    ? t("general.updatesTranslocationHint")
+                    : t("general.updatesPortableHint")}
+                </p>
               ) : platformInfo?.portable_mode ? (
                 <p className="update-notes-hint">{t("general.updatesPortableInPlaceHint")}</p>
               ) : null}

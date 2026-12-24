@@ -44,6 +44,8 @@
     "toast_record_saved": "Recording saved",
     "toast_record_cancelled": "Recording cancelled",
     "toast_record_failed": "Recording failed",
+    "toast_update_applied": "Pinex updated",
+    "toast_update_failed": "Update rolled back",
     "record_stop": "Stop",
     "record_cancel": "Cancel",
     "record_saving": "Saving..."
@@ -93,6 +95,8 @@
     "toast_record_saved": "录屏已保存",
     "toast_record_cancelled": "已取消录屏",
     "toast_record_failed": "录屏失败",
+    "toast_update_applied": "Pinex 已完成更新",
+    "toast_update_failed": "更新失败已回滚",
     "record_stop": "停止",
     "record_cancel": "取消",
     "record_saving": "正在保存..."

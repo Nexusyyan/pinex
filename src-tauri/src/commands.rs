@@ -2066,6 +2066,13 @@ pub async fn install_update(
 }
 
 #[tauri::command]
+pub async fn cancel_update_download(
+    state: State<'_, Arc<HostState>>,
+) -> Result<UpdateStatusDto, String> {
+    Ok(updater::cancel_update_download(state.inner()))
+}
+
+#[tauri::command]
 pub async fn open_releases_page() -> Result<(), String> {
     updater::open_releases_page()
 }

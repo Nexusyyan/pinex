@@ -8,6 +8,7 @@ import {
 } from "./lib/format";
 import { createTranslator, type TranslationKey } from "./lib/i18n";
 import {
+  cancelUpdateDownload,
   checkForUpdates,
   checkPermissions,
   clearHistory,
@@ -448,6 +449,18 @@ function SettingsApp({
       });
   }, [showToast]);
 
+  const handleCancelUpdate = useCallback(() => {
+    void cancelUpdateDownload()
+      .then((next) => {
+        setUpdateStatus(next);
+        showToast(t("general.updatesCancelledToast"));
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(msg);
+      });
+  }, [showToast, t]);
+
   const handleOpenReleases = useCallback(() => {
     void openReleasesPage();
   }, []);
@@ -770,6 +783,7 @@ function SettingsApp({
                 onRelaunchApp={handleRelaunchApp}
                 onCheckUpdates={handleCheckUpdates}
                 onInstallUpdate={handleInstallUpdate}
+                onCancelUpdate={handleCancelUpdate}
                 onOpenReleases={handleOpenReleases}
                 onNotify={showToast}
               />

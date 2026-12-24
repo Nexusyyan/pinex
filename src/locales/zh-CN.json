@@ -105,6 +105,9 @@
   "general.updatesNotesTitle": "v{version} 更新内容",
   "general.updatesPortableHint": "检测到便携模式：请前往 GitHub Releases 下载最新便携压缩包覆盖更新。",
   "general.updatesPortableInPlaceHint": "便携模式支持原位热更：将自动校验 SHA-256 并仅替换 pinex.exe，完整保留 portable.json 与 pinex-data 数据。",
+  "general.updatesTranslocationHint": "请先将 Pinex.app 移入「应用程序」目录（/Applications），即可启用应用内一键更新。",
+  "general.updatesCancelBtn": "取消",
+  "general.updatesCancelledToast": "已取消更新下载",
   "general.updatesUpToDateToast": "当前已是最新版本",
   "general.updatesAvailableToast": "发现新版本 Pinex v{version}",
 

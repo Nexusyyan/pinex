@@ -971,6 +971,55 @@ pub fn notify_record_failed(app: &AppHandle, state: &HostState, region: RectI32,
     );
 }
 
+/// Surfaces a bilingual zero-WebView toast after consuming a startup `last-update-result.json`.
+pub fn notify_update_apply_result(
+    app: &AppHandle,
+    state: &HostState,
+    result: &crate::updater::UpdateApplyResult,
+) {
+    let labels = hud_labels(state.resolve_ui_locale());
+    let anchor = state
+        .capture_backend()
+        .list_displays()
+        .ok()
+        .and_then(|displays| {
+            displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| displays.first())
+                .map(|d| {
+                    let w = 320.min(d.bounds.width.max(1));
+                    let h = 64.min(d.bounds.height.max(1));
+                    RectI32::new(
+                        d.bounds.x + (d.bounds.width - w) / 2,
+                        d.bounds.y + 48,
+                        w,
+                        h,
+                    )
+                })
+        })
+        .unwrap_or_else(|| RectI32::new(560, 48, 320, 64));
+
+    let payload = if result.success {
+        FeedbackToastPayload {
+            title: labels.toast_update_applied.clone(),
+            detail: Some(format!("v{} -> v{}", result.from_version, result.to_version)),
+            kind: FeedbackToastKind::Success,
+            anchor_region: anchor,
+        }
+    } else {
+        FeedbackToastPayload {
+            title: labels.toast_update_failed.clone(),
+            detail: result.error.clone().or_else(|| {
+                Some(format!("v{} -> v{}", result.from_version, result.to_version))
+            }),
+            kind: FeedbackToastKind::Error,
+            anchor_region: anchor,
+        }
+    };
+    show_feedback_toast(app, state, payload);
+}
+
 /// Closes any currently open native capture overlay on the OS main thread.
 pub fn close_capture_overlay(app: &AppHandle) {
     #[cfg(target_os = "macos")]
