@@ -1454,8 +1454,13 @@ fn run_interactive_scroll_session(app: AppHandle, state: Arc<HostState>, target_
                     if let Ok(bytes) = std::fs::read(&output_path)
                         && let Ok(decoded) = RgbaBuffer::decode_png(&bytes)
                     {
-                        if copy_also {
-                            let _ = pinex_core::clipboard::write_clipboard_image_rgba(&decoded);
+                        if copy_also
+                            && let Err(err) = pinex_core::clipboard::write_clipboard_image_rgba(&decoded)
+                        {
+                            tracing::warn!(error = %err, "failed to copy saved scroll image to clipboard");
+                            state.record_last_error(format!(
+                                "scroll save clipboard write failed: {err}"
+                            ));
                         }
                         state.record_saved_scroll_history(&decoded, Some(output_path));
                     }

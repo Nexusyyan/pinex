@@ -40,6 +40,8 @@ pub enum OcrError {
     PayloadTooLarge { actual: usize, max: usize },
     #[error("OCR backend error: {0}")]
     Backend(String),
+    #[error("OCR worker timed out: {0}")]
+    Timeout(String),
     #[error("OCR worker exited before replying")]
     WorkerExited,
 }

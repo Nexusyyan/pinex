@@ -125,6 +125,58 @@ pub fn load_host_config_from(data_dir: &Path) -> Result<HostAppConfig, String> {
     Ok(parsed.sanitized())
 }
 
+/// Loads `HostAppConfig` on startup; if an existing `config.json` is corrupt or unreadable,
+/// preserves a timestamped backup (`config.json.corrupt.<ts>`) and emits a warning instead of
+/// silently overwriting user configuration.
+pub fn load_host_config_or_recover(data_dir: &Path) -> (HostAppConfig, Option<String>) {
+    match load_host_config_from(data_dir) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => {
+            let path = config_path_in(data_dir);
+            let backup_note = if path.exists() {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut backup = data_dir.join(format!("config.json.corrupt.{ts}"));
+                if backup.exists() {
+                    backup = data_dir.join(format!(
+                        "config.json.corrupt.{ts}.{}",
+                        Uuid::new_v4().simple()
+                    ));
+                }
+                match fs::rename(&path, &backup) {
+                    Ok(()) => Some(backup.display().to_string()),
+                    Err(_) => match fs::copy(&path, &backup) {
+                        Ok(_) => Some(backup.display().to_string()),
+                        Err(copy_err) => {
+                            tracing::warn!(
+                                error = %copy_err,
+                                path = %path.display(),
+                                "failed to back up corrupt config.json"
+                            );
+                            None
+                        }
+                    },
+                }
+            } else {
+                None
+            };
+
+            let warning = match backup_note {
+                Some(ref bak) => format!(
+                    "config.json failed to load ({err}); backed up corrupt file to '{bak}' and fell back to defaults"
+                ),
+                None => format!(
+                    "config.json failed to load ({err}); fell back to defaults without overwriting"
+                ),
+            };
+            tracing::warn!(error = %err, backup = ?backup_note, "{warning}");
+            (HostAppConfig::default(), Some(warning))
+        }
+    }
+}
+
 /// Atomically persists `HostAppConfig` to `data_dir/config.json`.
 pub fn save_host_config_to(data_dir: &Path, config: &HostAppConfig) -> Result<HostAppConfig, String> {
     save_host_config_to_with_swap(data_dir, config, replace_file_atomic)
@@ -200,6 +252,7 @@ pub struct HostState {
     scroll_active: AtomicBool,
     record_session_active: AtomicBool,
     record_pending_action: Mutex<Option<RecordHudAction>>,
+    last_error: Mutex<Option<String>>,
     quitting: AtomicBool,
 }
 
@@ -236,8 +289,22 @@ impl HostState {
             scroll_active: AtomicBool::new(false),
             record_session_active: AtomicBool::new(false),
             record_pending_action: Mutex::new(None),
+            last_error: Mutex::new(None),
             quitting: AtomicBool::new(false),
         }
+    }
+
+    /// Records the most recent runtime error/warning string for diagnostics (`status`).
+    pub fn record_last_error(&self, message: impl Into<String>) {
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = Some(message.into());
+        }
+    }
+
+    /// Returns the most recently recorded runtime error/warning, if any.
+    #[must_use]
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
     }
 
     /// Returns a cloned snapshot of the active configuration.
@@ -722,8 +789,11 @@ impl HostState {
                 .collect::<Vec<_>>()
                 .join("\n");
         }
-        if !combined.trim().is_empty() {
-            let _ = write_clipboard_text(&combined);
+        if !combined.trim().is_empty()
+            && let Err(err) = write_clipboard_text(&combined)
+        {
+            tracing::warn!(error = %err, "failed to copy OCR result to clipboard");
+            self.record_last_error(format!("OCR clipboard write failed: {err}"));
         }
         Ok(response)
     }
@@ -951,7 +1021,10 @@ impl HostState {
             && let Ok(bytes) = fs::read(&output_path)
             && let Ok(decoded) = RgbaBuffer::decode_png(&bytes)
         {
-            let _ = write_clipboard_image_rgba(&decoded);
+            if let Err(err) = write_clipboard_image_rgba(&decoded) {
+                tracing::warn!(error = %err, "failed to copy stitched scroll image to clipboard");
+                self.record_last_error(format!("scroll capture clipboard write failed: {err}"));
+            }
             self.record_history_best_effort(
                 &decoded,
                 Some(output_path.to_string_lossy().into_owned()),
@@ -1211,6 +1284,30 @@ fn default_pictures_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use pinex_capture::mock::MockCaptureBackend;
+
+    #[test]
+    fn corrupt_config_load_backs_up_file_and_returns_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = config_path_in(dir.path());
+        fs::write(&cfg_path, b"{ invalid json !!!").expect("write corrupt config");
+
+        let (cfg, warning) = load_host_config_or_recover(dir.path());
+        assert_eq!(cfg, HostAppConfig::default());
+        let warn_msg = warning.expect("corrupt config must emit warning");
+        assert!(warn_msg.contains("config.json.corrupt."), "unexpected warning: {warn_msg}");
+        assert!(!cfg_path.exists(), "corrupt config.json should be moved aside to backup");
+
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("config.json.corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly one corrupt backup");
+        assert_eq!(
+            fs::read(backups[0].path()).expect("read backup"),
+            b"{ invalid json !!!"
+        );
+    }
 
     #[test]
     fn host_config_roundtrips_with_scroll_and_core_fields() {

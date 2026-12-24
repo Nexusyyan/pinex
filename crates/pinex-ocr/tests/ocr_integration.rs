@@ -3,7 +3,7 @@ use std::io::Cursor;
 use std::time::{Duration, Instant};
 
 use image::{ImageFormat, Rgba, RgbaImage};
-use pinex_ocr::{OcrRequest, OcrSupervisor, recognize_png, run_ocr_worker};
+use pinex_ocr::{OcrError, OcrRequest, OcrSupervisor, recognize_png, run_ocr_worker};
 use qrcode::{Color, QrCode};
 
 const WORKER_ENV_KEY: &str = "PINEX_OCR_TEST_WORKER_MODE";
@@ -122,8 +122,13 @@ fn render_text_and_qr_png(text: &str, qr_payload: &str) -> (u32, u32, Vec<u8>) {
 /// Custom test harness so re-executing this binary in `PINEX_OCR_TEST_WORKER_MODE`
 /// emits zero libtest banner bytes on stdout before the length-prefixed OCR protocol starts.
 fn main() {
-    if let Ok(ttl_str) = std::env::var(WORKER_ENV_KEY) {
-        let ttl = ttl_str.parse::<u64>().unwrap_or(1);
+    if let Ok(mode) = std::env::var(WORKER_ENV_KEY) {
+        if mode == "hang" {
+            // Simulate a wedged child process that never writes a reply to stdout.
+            std::thread::sleep(Duration::from_secs(30));
+            std::process::exit(0);
+        }
+        let ttl = mode.parse::<u64>().unwrap_or(1);
         let code = run_ocr_worker(ttl);
         std::process::exit(code);
     }
@@ -133,6 +138,9 @@ fn main() {
 
     supervisor_spawns_isolated_worker_and_exits_after_idle_ttl();
     println!("test supervisor_spawns_isolated_worker_and_exits_after_idle_ttl ... ok");
+
+    supervisor_times_out_and_kills_wedged_worker();
+    println!("test supervisor_times_out_and_kills_wedged_worker ... ok");
 }
 
 fn recognizes_synthetic_text_and_qr_code() {
@@ -211,4 +219,36 @@ fn supervisor_spawns_isolated_worker_and_exits_after_idle_ttl() {
     assert!(resp2.qr_codes.iter().any(|q| q.payload == payload));
     supervisor.shutdown();
     assert!(!supervisor.is_worker_running());
+}
+
+fn supervisor_times_out_and_kills_wedged_worker() {
+    let current_exe = std::env::current_exe().expect("test binary path");
+    let supervisor = OcrSupervisor::with_command(
+        current_exe,
+        Vec::new(),
+        vec![(OsString::from(WORKER_ENV_KEY), OsString::from("hang"))],
+        1,
+    )
+    .with_timeout(Duration::from_millis(180));
+
+    let (width, height, png_bytes) = render_text_and_qr_png("HELLO", "PINEX-TIMEOUT");
+    let req = OcrRequest::new(width, height, png_bytes);
+
+    let started = Instant::now();
+    let err = supervisor
+        .recognize(&req)
+        .expect_err("wedged OCR child must time out instead of deadlocking");
+    assert!(
+        matches!(err, OcrError::Timeout(_)),
+        "expected Timeout error, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "timed-out OCR call took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !supervisor.is_worker_running(),
+        "wedged OCR worker must be killed and cleared after timeout"
+    );
 }

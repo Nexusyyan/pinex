@@ -149,7 +149,7 @@ pub fn compute_tray_popup_position(
 pub fn is_os_dark_mode() -> bool {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("defaults")
+        std::process::Command::new("/usr/bin/defaults")
             .args(["read", "-g", "AppleInterfaceStyle"])
             .output()
             .map(|out| {

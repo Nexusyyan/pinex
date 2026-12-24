@@ -22,7 +22,7 @@ use tauri::{Manager, RunEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::cli::DesktopLaunchOptions;
-use crate::state::{HostState, load_host_config_from, save_host_config_to};
+use crate::state::{HostState, load_host_config_or_recover, save_host_config_to};
 
 pub(crate) fn app_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
@@ -68,9 +68,11 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
                 .allow_directory(&resolution.path, true);
 
             let config_file = pinex_core::config::config_path_in(&resolution.path);
-            let config = load_host_config_from(&resolution.path).unwrap_or_default();
-            if !config_file.exists() {
-                let _ = save_host_config_to(&resolution.path, &config);
+            let (config, config_warning) = load_host_config_or_recover(&resolution.path);
+            if !config_file.exists()
+                && let Err(err) = save_host_config_to(&resolution.path, &config)
+            {
+                tracing::warn!(error = %err, "failed to write initial config.json");
             }
 
             // Reconcile OS Launch-at-Login (strictly no-op when PINEX_DATA_DIR is set).
@@ -80,6 +82,9 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
 
             let capture_backend = pinex_capture::default_backend();
             let host_state = Arc::new(HostState::new(resolution, config.clone(), capture_backend));
+            if let Some(warn) = config_warning {
+                host_state.record_last_error(warn);
+            }
 
             // Register configured global shortcuts gracefully without panicking on conflicts.
             commands::register_all_hotkeys(app.handle(), &host_state, &config.core.hotkeys);
