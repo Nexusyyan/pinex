@@ -22,6 +22,12 @@ const WINDOWS_APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com
 "#;
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    {
+        // Keep only `_main` exported for ThinLTO dead-stripping on macOS binaries.
+        println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbol,_main");
+    }
+
     #[cfg(target_os = "windows")]
     {
         let windows = tauri_build::WindowsAttributes::new().app_manifest(WINDOWS_APP_MANIFEST);

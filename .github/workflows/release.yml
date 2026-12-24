@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       skip_rust_checks:
-        description: "Skip Rust clippy/nextest when ci.yml already verified this exact commit"
+        description: "Skip Rust clippy and workspace tests when ci.yml already verified this exact commit"
         required: false
         type: boolean
         default: false
@@ -168,6 +168,9 @@ jobs:
           console.log('OK: all audited source files are pure 7-bit ASCII');
           EOF
 
+      - name: Privacy and secret hygiene check
+        run: node scripts/check-privacy.mjs
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
 
@@ -295,7 +298,7 @@ jobs:
           cp -a "${APP_BUNDLE}" "${DMG_STAGE}/Pinex.app"
           codesign --verify --deep --strict "${DMG_STAGE}/Pinex.app"
           ln -s /Applications "${DMG_STAGE}/Applications"
-          hdiutil create -volname "Pinex" -srcfolder "${DMG_STAGE}" -ov -format UDZO "release-stage/${DMG_NAME}"
+          hdiutil create -volname "Pinex" -srcfolder "${DMG_STAGE}" -ov -format ULMO "release-stage/${DMG_NAME}"
           rm -rf "${DMG_STAGE}"
 
           cp "${TAR_SRC}" "release-stage/${TAR_NAME}"
@@ -479,6 +482,9 @@ jobs:
           }
           console.log('OK: all audited source files are pure 7-bit ASCII');
           EOF
+
+      - name: Privacy and secret hygiene check
+        run: node scripts/check-privacy.mjs
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
@@ -776,8 +782,13 @@ jobs:
             gh release edit "$TAG" --title "Pinex $TAG" --notes-file release-notes.md
             gh release upload "$TAG" release-final/* --clobber
           else
+            PRERELEASE_FLAGS=()
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE_FLAGS+=(--prerelease)
+            fi
             gh release create "$TAG" release-final/* \
               --title "Pinex $TAG" \
               --notes-file release-notes.md \
-              --target "${{ github.sha }}"
+              --target "${{ github.sha }}" \
+              "${PRERELEASE_FLAGS[@]}"
           fi

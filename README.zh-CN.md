@@ -11,11 +11,15 @@
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="#为什么选择-pinex">核心优势</a> ·
+  <a href="#ai-集成">AI 集成</a> ·
+  <a href="DESIGN.md">设计规范</a> ·
   <a href="#架构亮点">架构亮点</a> ·
   <a href="#本地开发与构建">本地开发</a>
 </p>
 
 <p align="center">
+  <a href="https://github.com/Nexusyyan/pinex/actions/workflows/ci.yml"><img src="https://github.com/Nexusyyan/pinex/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/Nexusyyan/pinex/releases/latest"><img src="https://img.shields.io/github/v/release/Nexusyyan/pinex?style=flat-square&color=0067c0" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/平台-macOS%20%7C%20Windows-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/空载内存-13%20MB-10b981?style=flat-square" alt="Idle Footprint" />
   <img src="https://img.shields.io/badge/常驻%20WebView-0-0067c0?style=flat-square" alt="Zero Resident WebViews" />
@@ -55,6 +59,81 @@
 - **Windows (x64 安装版)**：运行 `Pinex_<version>_x64-setup.exe`（支持应用内一键自动更新）。
 - **Windows (x64 便携版)**：解压 `pinex-v<version>-x86_64-windows-portable.zip`（内置 `portable.json`，数据独立存于 `./pinex-data/`）。
 
+每个 GitHub Release 均附带覆盖全部产物的 `SHA256SUMS.txt`，建议安装前核验校验和：
+
+```bash
+# macOS / Linux
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+```
+
+```powershell
+# Windows PowerShell
+Get-FileHash .\Pinex_*_x64-setup.exe -Algorithm SHA256
+```
+
+## AI 集成
+
+Pinex 在同一可执行文件中内置了 **AI-First 结构化 CLI（`--json`）与官方 stdio MCP Server（`pinex mcp`）**，让 AI 编程助手可直接完成健康诊断、运行状态查询、JSONL 日志检索、离线图片 OCR 及带 `dry_run` / `confirm` 保护的安全配置变更，无需截屏或模拟点击界面。
+
+### 结构化命令行（`--json`）
+
+```bash
+# 自动化测试或 Agent 调试请使用 --profile（或 PINEX_PROFILE）隔离真实用户数据
+pinex --profile /tmp/pinex-sandbox --json doctor
+pinex --profile /tmp/pinex-sandbox --json status
+pinex --profile /tmp/pinex-sandbox --json logs --lines 50
+pinex --profile /tmp/pinex-sandbox --json debug-bundle --out /tmp/pinex-debug.zip
+
+# 配置预览/更新、历史查询与清理、离线 OCR 识别
+pinex --json config get
+pinex --json config set --theme dark --jpeg-quality 90 --dry-run
+pinex --json history list
+pinex --json history clear --confirm
+pinex --json ocr status
+pinex --json ocr recognize --image ./screenshot.png
+pinex --json pins status
+pinex --json update status
+```
+
+所有 `--json` 命令在 stdout 仅输出单个 JSON 信封（成功返回 `{"ok":true,"data":...}` 退出码 `0`；业务错误返回 `{"ok":false,"error":{"code","message","hint"}}` 退出码 `1`；参数错误退出码 `2`）。脱敏后的按日滚动 JSONL 日志写入 `<profile>/logs/app.jsonl.YYYY-MM-DD`（保留 14 天，支持 `PINEX_LOG` 环境变量过滤）。
+
+### MCP 服务（`pinex mcp`）
+
+执行以下命令可直接输出指向当前可执行文件的 `mcpServers` JSON 配置：
+
+```bash
+pinex mcp --print-config
+```
+
+**Antigravity（`~/.gemini/config/mcp_config.json`）/ Claude Code（`.mcp.json`）**：
+
+```json
+{
+  "mcpServers": {
+    "pinex": {
+      "command": "/Applications/Pinex.app/Contents/MacOS/pinex",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Claude Code CLI**：
+
+```bash
+claude mcp add pinex -- /Applications/Pinex.app/Contents/MacOS/pinex mcp
+```
+
+**Codex（`~/.codex/config.toml`）**：
+
+```toml
+[mcp_servers.pinex]
+command = "/Applications/Pinex.app/Contents/MacOS/pinex"
+args = ["mcp"]
+```
+
+内置 MCP 工具：`doctor`、`status`、`tail_logs`、`create_debug_bundle`、`get_config`、`update_config`（支持 `dry_run`）、`list_history`、`clear_history`（需 `confirm: true`，支持 `dry_run`）、`ocr_status`、`recognize_image`、`list_pins` 与 `update_status`。
+
 ## 架构亮点
 
 - `crates/pinex-core/`：几何运算、带 `Drop` 字节统计的 `RgbaBuffer`、配置与便携模式（`portable.json` → `pinex-data/`）、Palex 友好剪贴板、真实系统物理内存采样。
@@ -84,4 +163,4 @@ pnpm tauri build
 
 ## 开源协议
 
-本项目采用 [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) 双协议开源。
+本项目采用 [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) 双协议开源。第三方组件及 Windows 按需下载 OCR 模型的开源声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -11,11 +11,15 @@
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="#why-pinex">Why Pinex</a> ·
+  <a href="#ai-integration">AI Integration</a> ·
+  <a href="DESIGN.md">Design System</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#development">Development</a>
 </p>
 
 <p align="center">
+  <a href="https://github.com/Nexusyyan/pinex/actions/workflows/ci.yml"><img src="https://github.com/Nexusyyan/pinex/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/Nexusyyan/pinex/releases/latest"><img src="https://img.shields.io/github/v/release/Nexusyyan/pinex?style=flat-square&color=0067c0" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-1e293b?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/idle%20footprint-13%20MB-10b981?style=flat-square" alt="Idle Footprint" />
   <img src="https://img.shields.io/badge/resident%20webviews-0-0067c0?style=flat-square" alt="Zero Resident WebViews" />
@@ -57,6 +61,81 @@ Download the latest release from [GitHub Releases](https://github.com/Nexusyyan/
 - **Windows (x64 Installer)**: Run `Pinex_<version>_x64-setup.exe` (supports one-click in-app auto-updates).
 - **Windows (x64 Portable)**: Extract `pinex-v<version>-x86_64-windows-portable.zip` (includes `portable.json`, stores data in `./pinex-data/`).
 
+Every GitHub Release ships a consolidated `SHA256SUMS.txt` covering all artifacts. Verify downloads before running:
+
+```bash
+# macOS / Linux
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+```
+
+```powershell
+# Windows PowerShell
+Get-FileHash .\Pinex_*_x64-setup.exe -Algorithm SHA256
+```
+
+## AI Integration
+
+Pinex ships an **AI-First CLI (`--json`) and official stdio MCP server (`pinex mcp`)** inside the exact same binary, so AI coding agents can diagnose issues, inspect runtime/OCR/update state, tail structured JSONL logs, run offline OCR on local images, and safely update settings without screenshots or UI clicking.
+
+### Structured CLI (`--json`)
+
+```bash
+# Always isolate automated runs with --profile (or PINEX_PROFILE)
+pinex --profile /tmp/pinex-sandbox --json doctor
+pinex --profile /tmp/pinex-sandbox --json status
+pinex --profile /tmp/pinex-sandbox --json logs --lines 50
+pinex --profile /tmp/pinex-sandbox --json debug-bundle --out /tmp/pinex-debug.zip
+
+# Safe configuration preview & update, history inspection, and offline OCR
+pinex --json config get
+pinex --json config set --theme dark --jpeg-quality 90 --dry-run
+pinex --json history list
+pinex --json history clear --confirm
+pinex --json ocr status
+pinex --json ocr recognize --image ./screenshot.png
+pinex --json pins status
+pinex --json update status
+```
+
+All `--json` commands emit a single envelope on stdout (`{"ok":true,"data":...}` on exit `0`, or `{"ok":false,"error":{"code","message","hint"}}` on exit `1`; usage errors exit `2`). Daily redacted JSONL logs are written to `<profile>/logs/app.jsonl.YYYY-MM-DD` (14-day retention, controlled by `PINEX_LOG`).
+
+### MCP Server (`pinex mcp`)
+
+Print a ready-to-paste client snippet pointing at your installed binary:
+
+```bash
+pinex mcp --print-config
+```
+
+**Antigravity (`~/.gemini/config/mcp_config.json`) / Claude Code (`.mcp.json`)**:
+
+```json
+{
+  "mcpServers": {
+    "pinex": {
+      "command": "/Applications/Pinex.app/Contents/MacOS/pinex",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Claude Code CLI**:
+
+```bash
+claude mcp add pinex -- /Applications/Pinex.app/Contents/MacOS/pinex mcp
+```
+
+**Codex (`~/.codex/config.toml`)**:
+
+```toml
+[mcp_servers.pinex]
+command = "/Applications/Pinex.app/Contents/MacOS/pinex"
+args = ["mcp"]
+```
+
+Exposed MCP tools: `doctor`, `status`, `tail_logs`, `create_debug_bundle`, `get_config`, `update_config` (`dry_run`), `list_history`, `clear_history` (`confirm: true` + `dry_run`), `ocr_status`, `recognize_image`, `list_pins`, and `update_status`.
+
 ## Architecture
 
 - `crates/pinex-core/` -- Geometry, Drop-accounted `RgbaBuffer`, config/Portable Mode, Palex-safe clipboard, real OS footprint sampler, opt-in disk history ring.
@@ -89,4 +168,4 @@ pnpm tauri build
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party component and optional OCR model notices.

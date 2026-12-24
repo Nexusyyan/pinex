@@ -5,7 +5,9 @@
 /release-artifacts/
 /release-stage/
 /pinex-data/
-/.DS_Store
+/src-tauri/gen/schemas/
+**/.DS_Store
+.DS_Store
 /.vscode/
 /.idea/
 *.log
