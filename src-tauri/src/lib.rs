@@ -1,9 +1,13 @@
 //! pinex Tauri v2 desktop host wiring zero-WebView tray, native capture overlays,
 //! floating pins, ephemeral OCR/Record workers, and the hard-destroyed Settings WebView.
 
+pub mod agent_core;
 pub mod autostart;
 pub mod cli;
 pub mod commands;
+pub mod logging;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod native_bridge;
 pub mod ocr_models;
 pub mod save_dialog;
@@ -13,15 +17,18 @@ pub mod tray;
 pub mod updater;
 
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use pinex_core::config::resolve_data_dir_info;
+use pinex_core::config::{
+    DataDirResolution, ENV_DATA_DIR, ENV_PROFILE, log_dir_in, resolve_data_dir_info,
+};
 use tauri::{Manager, RunEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::cli::DesktopLaunchOptions;
+use crate::logging::ProfileInstanceLock;
 use crate::state::{HostState, load_host_config_or_recover, save_host_config_to};
 
 pub(crate) fn app_context() -> tauri::Context<tauri::Wry> {
@@ -34,8 +41,63 @@ pub fn run() {
 }
 
 /// Boots the pinex desktop host with explicit CLI options (always tray-only unless
-/// `--open-settings` / `--audit-settings` is passed alongside `PINEX_DATA_DIR`).
+/// `--open-settings` / `--audit-settings` is passed alongside `--profile` / `PINEX_PROFILE` / `PINEX_DATA_DIR`).
 pub fn run_with_options(options: DesktopLaunchOptions) {
+    let resolution = if let Some(ref profile_dir) = options.profile {
+        // Propagate explicit `--profile` to spawned ephemeral child workers (`--worker settings|tray|ocr|record`)
+        // before spawning any background threads.
+        // SAFETY: Called on the main thread before Tauri or worker threads start.
+        unsafe {
+            std::env::set_var(ENV_PROFILE, profile_dir);
+            std::env::set_var(ENV_DATA_DIR, profile_dir);
+        }
+        DataDirResolution {
+            path: profile_dir.clone(),
+            portable_mode: false,
+            from_env: true,
+        }
+    } else {
+        match resolve_data_dir_info() {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("[pinex] failed to resolve data directory: {err}");
+                return;
+            }
+        }
+    };
+
+    if let Err(err) = fs::create_dir_all(&resolution.path) {
+        eprintln!(
+            "[pinex] failed to create data directory '{}': {err}",
+            resolution.path.display()
+        );
+        return;
+    }
+
+    let _log_guard = logging::init_logging(&log_dir_in(&resolution.path));
+
+    let instance_lock = match ProfileInstanceLock::try_acquire(&resolution.path) {
+        Ok(Some(lock)) => Arc::new(Mutex::new(Some(lock))),
+        Ok(None) => {
+            tracing::warn!(
+                profile = %resolution.path.display(),
+                "another Pinex desktop instance is already running for this profile"
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(
+                profile = %resolution.path.display(),
+                error = %err,
+                "failed to create profile instance lock; continuing"
+            );
+            Arc::new(Mutex::new(None))
+        }
+    };
+
+    let setup_resolution = resolution.clone();
+    let setup_lock = Arc::clone(&instance_lock);
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
@@ -57,12 +119,11 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
 
-            let resolution = resolve_data_dir_info()
-                .map_err(|err| format!("failed to resolve data directory: {err}"))?;
+            let resolution = setup_resolution;
             fs::create_dir_all(&resolution.path)?;
 
             // Allow asset protocol reads under the active data directory (including Portable Mode
-            // and isolated PINEX_DATA_DIR sessions) for opt-in history thumbnails.
+            // and isolated profile sessions) for opt-in history thumbnails.
             let _ = app
                 .asset_protocol_scope()
                 .allow_directory(&resolution.path, true);
@@ -75,7 +136,7 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
                 tracing::warn!(error = %err, "failed to write initial config.json");
             }
 
-            // Reconcile OS Launch-at-Login (strictly no-op when PINEX_DATA_DIR is set).
+            // Reconcile OS Launch-at-Login (strictly no-op when isolated via --profile / PINEX_PROFILE / PINEX_DATA_DIR).
             if let Err(err) = autostart::sync_launch_at_login(config.core.launch_at_login) {
                 tracing::warn!(error = %err, "failed to reconcile launch_at_login on startup");
             }
@@ -95,9 +156,10 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             updater::consume_and_notify_last_update_result(app.handle(), &host_state);
             updater::schedule_startup_check(app.handle().clone(), Arc::clone(&host_state));
 
-            // Low-power background sweep compressing idle pin buffers without waking when idle.
+            // Low-power background sweep compressing idle pin buffers and refreshing lock telemetry.
             let sweep_state = Arc::clone(&host_state);
             let sweep_handle = app.handle().clone();
+            let sweep_lock = Arc::clone(&setup_lock);
             let _ = thread::Builder::new()
                 .name("pinex-idle-pin-sweep".to_string())
                 .spawn(move || {
@@ -109,10 +171,20 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
                         if sweep_state.sweep_idle_pins() > 0 {
                             tray::refresh_tray_status(&sweep_handle);
                         }
+                        let snap = sweep_state.memory_snapshot();
+                        if let Ok(guard) = sweep_lock.lock()
+                            && let Some(lock) = guard.as_ref()
+                        {
+                            lock.update_runtime_state(
+                                snap.active_pins,
+                                snap.settings_webview_open,
+                                sweep_state.is_recording(),
+                            );
+                        }
                     }
                 });
 
-            // Isolated QA / visual audit flag: opens Settings or Custom Tray only when PINEX_DATA_DIR is set.
+            // Isolated QA / visual audit flag: opens Settings or Custom Tray only when isolated.
             if options.should_open_settings_on_boot() {
                 let section = options.settings_section.as_deref();
                 if let Err(err) = commands::open_or_focus_settings_with_audit(
@@ -172,7 +244,7 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
         .build(app_context())
         .expect("error while building pinex desktop host");
 
-    app.run(|app_handle, event| match event {
+    app.run(move |app_handle, event| match event {
         RunEvent::ExitRequested { api, code, .. } => {
             let quitting = app_handle
                 .try_state::<Arc<HostState>>()
@@ -185,6 +257,10 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
             if let Some(state) = app_handle.try_state::<Arc<HostState>>() {
                 state.shutdown();
             }
+            if let Ok(mut guard) = instance_lock.lock() {
+                let _ = guard.take();
+            }
+            let _ = &_log_guard;
         }
         _ => {}
     });

@@ -367,6 +367,7 @@ pub fn apply_and_save_config(
     {
         tracing::warn!(error = %err, "failed to sync launch_at_login");
     }
+    tracing::info!(target: "audit", source = "gui", action = "save_config");
     tray::refresh_tray_status(app);
     Ok(saved)
 }
@@ -2094,7 +2095,9 @@ pub async fn remove_ocr_models(
     state: State<'_, Arc<HostState>>,
 ) -> Result<OcrModelStatusDto, String> {
     state.shutdown_ocr_worker();
-    state.ocr_models.remove_models()
+    let res = state.ocr_models.remove_models()?;
+    tracing::info!(target: "audit", source = "gui", action = "remove_ocr_models");
+    Ok(res)
 }
 
 #[tauri::command]

@@ -579,7 +579,9 @@ impl HostState {
             .history
             .lock()
             .map_err(|_| "history lock poisoned".to_string())?;
-        hist.clear().map_err(|err| err.to_string())
+        hist.clear().map_err(|err| err.to_string())?;
+        tracing::info!(target: "audit", source = "gui", action = "clear_history");
+        Ok(())
     }
 
     /// Records the most recently captured logical region for Repeat Last Region capture.

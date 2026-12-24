@@ -10,7 +10,10 @@ use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
 
-/// Environment variable overriding the configuration and data directory (also used for test isolation).
+/// Canonical environment variable overriding the isolated profile directory (`--profile`).
+pub const ENV_PROFILE: &str = "PINEX_PROFILE";
+
+/// Legacy/alias environment variable overriding the configuration and data directory.
 pub const ENV_DATA_DIR: &str = "PINEX_DATA_DIR";
 
 /// Sentinel filename placed next to the executable to activate Portable Mode.
@@ -436,12 +439,32 @@ pub fn resolve_data_dir() -> CoreResult<PathBuf> {
 }
 
 /// Resolves the active data directory along with Portable Mode and env-override metadata.
+///
+/// Precedence: `PINEX_PROFILE` -> `PINEX_DATA_DIR` -> Portable Mode (`portable.json`) -> OS default.
 pub fn resolve_data_dir_info() -> CoreResult<DataDirResolution> {
-    let env_val = env::var(ENV_DATA_DIR).ok();
+    let profile_env = env::var(ENV_PROFILE)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let data_dir_env = env::var(ENV_DATA_DIR)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_val = profile_env.or(data_dir_env);
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     resolve_data_dir_with(env_val.as_deref(), exe_dir.as_deref())
+}
+
+/// Returns the daily JSONL log directory inside an active profile/data directory (`<profile>/logs`).
+#[must_use]
+pub fn log_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs")
+}
+
+/// Returns the profile-scoped desktop single-instance lock file path (`<profile>/pinex.lock`).
+#[must_use]
+pub fn instance_lock_path_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("pinex.lock")
 }
 
 /// Deterministic helper for resolving data directory from explicit inputs (testable without global env mutation).
@@ -796,6 +819,10 @@ mod tests {
 
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, cfg);
+
+        let dir = TempDir::new().unwrap();
+        assert_eq!(log_dir_in(dir.path()), dir.path().join("logs"));
+        assert_eq!(instance_lock_path_in(dir.path()), dir.path().join("pinex.lock"));
     }
 
     #[test]

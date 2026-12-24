@@ -10,7 +10,10 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-/// Environment variable that isolates test and audit runs from mutating real OS login items.
+/// Primary profile isolation environment variable (`--profile` / `PINEX_PROFILE`).
+pub const ISOLATION_PROFILE_ENV: &str = "PINEX_PROFILE";
+
+/// Legacy alias environment variable that isolates test and audit runs from mutating real OS login items.
 pub const ISOLATION_DATA_DIR_ENV: &str = "PINEX_DATA_DIR";
 
 /// macOS LaunchAgent label written into `~/Library/LaunchAgents`.
@@ -29,10 +32,12 @@ fn is_isolated_env_value(value: Option<&str>) -> bool {
     value.is_some_and(|raw| !raw.trim().is_empty())
 }
 
-/// Returns `true` when `PINEX_DATA_DIR` is set to a non-empty value, disabling host autostart writes.
+/// Returns `true` when either `PINEX_PROFILE` or `PINEX_DATA_DIR` is set to a non-empty value,
+/// disabling host autostart writes and isolating QA/agent sessions.
 pub fn is_autostart_isolated() -> bool {
-    let value = std::env::var(ISOLATION_DATA_DIR_ENV).ok();
-    is_isolated_env_value(value.as_deref())
+    let profile_val = std::env::var(ISOLATION_PROFILE_ENV).ok();
+    let data_dir_val = std::env::var(ISOLATION_DATA_DIR_ENV).ok();
+    is_isolated_env_value(profile_val.as_deref()) || is_isolated_env_value(data_dir_val.as_deref())
 }
 
 fn is_cargo_profile_segment(segment: &str) -> bool {
@@ -472,6 +477,11 @@ mod tests {
         assert!(is_autostart_isolated());
         sync_launch_at_login(true).expect("isolated enable must no-op");
         sync_launch_at_login(false).expect("isolated disable must no-op");
+        drop(_data_guard);
+
+        let _profile_guard = EnvVarGuard::set(ISOLATION_PROFILE_ENV, &data_dir_str);
+        assert!(is_autostart_isolated());
+        sync_launch_at_login(true).expect("PINEX_PROFILE enable must no-op");
     }
 
     #[test]
