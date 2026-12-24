@@ -583,12 +583,19 @@ pub fn should_include_windows_window_candidate(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
     use crate::mock::{MockCaptureBackend, MockDisplaySpec};
     use pinex_core::image_buf::live_buffer_bytes;
 
+    // Serialize tests in this crate binary that allocate RgbaBuffers so the
+    // global `live_buffer_bytes()` counter is never perturbed by sibling tests.
+    static BUFFER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn session_raii_drop_releases_all_pixel_bytes() {
+        let _guard = BUFFER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = live_buffer_bytes();
         let backend = MockCaptureBackend::new_4k();
         {
@@ -608,6 +615,7 @@ mod tests {
 
     #[test]
     fn snap_at_point_respects_z_order_and_elements() {
+        let _guard = BUFFER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let backend = MockCaptureBackend::new_4k();
         let session = backend
             .capture_all_displays(&[], true)
@@ -623,6 +631,7 @@ mod tests {
 
     #[test]
     fn crop_virtual_rect_handles_single_and_multi_display() {
+        let _guard = BUFFER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let specs = vec![
             MockDisplaySpec {
                 id: 1,
@@ -680,6 +689,7 @@ mod tests {
 
     #[test]
     fn permission_denied_returns_structured_error() {
+        let _guard = BUFFER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let backend = MockCaptureBackend::new_4k().with_permissions(PermissionStatus {
             screen_recording: false,
             accessibility: false,

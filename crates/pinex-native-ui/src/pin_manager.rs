@@ -585,9 +585,15 @@ pub fn transform_rgba(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::Mutex;
+
     use super::*;
     use pinex_core::image_buf::live_buffer_bytes;
+
+    // Serialize unit tests in this crate binary that allocate RgbaBuffers so
+    // `live_buffer_bytes()` delta assertions are deterministic under parallel runs.
+    pub(crate) static BUFFER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn solid_buf(w: u32, h: u32, rgba: [u8; 4]) -> RgbaBuffer {
         RgbaBuffer::new_solid(w, h, rgba).expect("solid buf")
@@ -595,6 +601,7 @@ mod tests {
 
     #[test]
     fn pin_bounds_clamp_scale_opacity_and_transforms() {
+        let _guard = BUFFER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut mgr = PinManager::new();
         let buf = solid_buf(200, 100, [0x22, 0x44, 0x88, 0xFF]);
         let id = mgr.create_pin(RectI32::new(50, 60, 200, 100), buf, 1.0);
@@ -625,6 +632,7 @@ mod tests {
 
     #[test]
     fn idle_compression_frees_raw_rgba_and_destroy_zeros_live_bytes() {
+        let _guard = BUFFER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = live_buffer_bytes();
         let mut mgr = PinManager::new();
         let buf = solid_buf(512, 512, [0x10, 0x80, 0xF0, 0xFF]);
@@ -658,6 +666,7 @@ mod tests {
 
     #[test]
     fn global_click_through_toggles_all_active_pins() {
+        let _guard = BUFFER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut mgr = PinManager::new();
         let a = mgr.create_pin(RectI32::new(0, 0, 100, 100), solid_buf(100, 100, [1, 2, 3, 255]), 1.0);
         let b = mgr.create_pin(RectI32::new(120, 0, 100, 100), solid_buf(100, 100, [4, 5, 6, 255]), 1.0);
@@ -671,6 +680,7 @@ mod tests {
 
     #[test]
     fn pin_scroll_wheel_resolves_zoom_and_opacity_with_shift_modifier() {
+        let _guard = BUFFER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             resolve_pin_wheel_action(PinScrollAction::Zoom, false),
             PinScrollAction::Zoom
@@ -732,6 +742,7 @@ mod tests {
 
     #[test]
     fn pin_annotation_begin_draw_commit_updates_baked_pixels_and_cancel_preserves_original() {
+        let _guard = BUFFER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::events::CaptureCommitAction;
         use crate::state::{
             CaptureController, CapturePhase, ControllerOutcome, KeyCode, Modifiers, MouseButton,

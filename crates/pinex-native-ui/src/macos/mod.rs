@@ -178,6 +178,9 @@ mod tests {
 
     #[test]
     fn rgba_buffer_to_cg_image_preserves_full_retina_dimensions() {
+        let _guard = crate::pin_manager::tests::BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let buf = RgbaBuffer::new_solid(294, 192, [32, 128, 224, 255]).expect("solid buffer");
         let img = rgba_buffer_to_cg_image(&buf, false).expect("cg image created");
         assert_eq!(CGImage::width(Some(&img)), 294);
