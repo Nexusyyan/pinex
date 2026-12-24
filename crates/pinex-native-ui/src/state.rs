@@ -93,6 +93,50 @@ pub enum ControllerOutcome {
     Cancelled,
 }
 
+impl ControllerOutcome {
+    /// Returns `true` when this outcome dismisses the capture overlay window.
+    #[must_use]
+    pub fn closes_overlay(&self) -> bool {
+        matches!(self, Self::Committed(_) | Self::Cancelled)
+    }
+}
+
+/// Returns `true` when `display_bounds` partition `bounds` with zero uncovered dead area.
+///
+/// Single-display sessions and aligned same-height multi-display setups satisfy this invariant
+/// and can safely run with an opaque backing panel, whereas L-shaped mixed-height layouts leave
+/// uncovered corners outside every display and must keep a transparent background.
+#[must_use]
+pub fn frames_fully_cover_bounds(display_bounds: &[RectI32], bounds: RectI32) -> bool {
+    if display_bounds.is_empty() || bounds.width <= 0 || bounds.height <= 0 {
+        return false;
+    }
+    if display_bounds.len() == 1 {
+        return display_bounds[0] == bounds;
+    }
+    let mut covered_area: i64 = 0;
+    for (i, a) in display_bounds.iter().enumerate() {
+        if a.width <= 0
+            || a.height <= 0
+            || a.x < bounds.x
+            || a.y < bounds.y
+            || a.right() > bounds.right()
+            || a.bottom() > bounds.bottom()
+        {
+            return false;
+        }
+        for b in &display_bounds[(i + 1)..] {
+            let overlap_x = a.x < b.right() && b.x < a.right();
+            let overlap_y = a.y < b.bottom() && b.y < a.bottom();
+            if overlap_x && overlap_y {
+                return false;
+            }
+        }
+        covered_area = covered_area.saturating_add(i64::from(a.width) * i64::from(a.height));
+    }
+    covered_area == i64::from(bounds.width) * i64::from(bounds.height)
+}
+
 /// Shared pure-Rust capture & annotation state machine.
 #[derive(Debug)]
 pub struct CaptureController {
@@ -1755,5 +1799,63 @@ mod tests {
             MAX_SUB_ELEMENT_TIERS,
             compacted.len()
         );
+    }
+
+    #[test]
+    fn outcome_closes_overlay_and_display_bounds_coverage_invariants() {
+        assert!(ControllerOutcome::Committed(CaptureCommitAction::Copy).closes_overlay());
+        assert!(ControllerOutcome::Committed(CaptureCommitAction::Pin).closes_overlay());
+        assert!(ControllerOutcome::Cancelled.closes_overlay());
+        assert!(!ControllerOutcome::None.closes_overlay());
+        assert!(!ControllerOutcome::NeedsRedraw.closes_overlay());
+        assert!(!ControllerOutcome::BeginTextInput {
+            anchor: PointI32::new(10, 10),
+        }
+        .closes_overlay());
+        assert!(!ControllerOutcome::CommitTextInput.closes_overlay());
+        assert!(!ControllerOutcome::CancelTextInput.closes_overlay());
+        assert!(!ControllerOutcome::CopyHexColor {
+            hex: "#FFFFFF".to_string(),
+            point: PointI32::new(10, 10),
+        }
+        .closes_overlay());
+
+        let single = RectI32::new(0, 0, 1470, 956);
+        assert!(frames_fully_cover_bounds(&[single], single));
+        assert!(!frames_fully_cover_bounds(&[], single));
+        assert!(!frames_fully_cover_bounds(
+            &[RectI32::new(0, 0, 1470, 900)],
+            single
+        ));
+
+        // Side-by-side aligned dual displays completely cover the virtual bounding box.
+        let aligned_dual = [
+            RectI32::new(0, 0, 1920, 1080),
+            RectI32::new(1920, 0, 1920, 1080),
+        ];
+        assert!(frames_fully_cover_bounds(
+            &aligned_dual,
+            RectI32::new(0, 0, 3840, 1080)
+        ));
+
+        // Mixed-height L-shaped displays leave uncovered dead space in the virtual bounding box.
+        let mixed_dual = [
+            RectI32::new(0, 0, 1470, 956),
+            RectI32::new(1470, 0, 1920, 1080),
+        ];
+        assert!(!frames_fully_cover_bounds(
+            &mixed_dual,
+            RectI32::new(0, 0, 3390, 1080)
+        ));
+
+        // Overlapping displays must not falsely sum to virtual bounding box area.
+        let overlapping = [
+            RectI32::new(0, 0, 100, 100),
+            RectI32::new(50, 0, 100, 100),
+        ];
+        assert!(!frames_fully_cover_bounds(
+            &overlapping,
+            RectI32::new(0, 0, 150, 100)
+        ));
     }
 }

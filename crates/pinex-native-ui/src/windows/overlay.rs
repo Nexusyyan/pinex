@@ -42,11 +42,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEWE, LoadCursorW, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, RegisterClassExW,
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFONT,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WNDPROC,
+    WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -412,6 +412,8 @@ impl OverlayHwnd {
             submitted_uia_gen: 0,
             applied_uia_gen: 0,
             uia_worker,
+            pending_left_up_outcome: None,
+            pending_right_up_outcome: None,
         });
 
         // Seed initial cursor position so window/visual snapping and loupe illuminate immediately.
@@ -547,9 +549,26 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32;
             if active == WA_INACTIVE && state.edit_hwnd.is_none() {
+                let pending = state
+                    .pending_left_up_outcome
+                    .take()
+                    .or_else(|| state.pending_right_up_outcome.take());
                 unsafe {
                     let _ = ReleaseCapture();
                 }
+                if let Some(outcome) = pending {
+                    handle_overlay_outcome(hwnd, state, outcome);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(outcome) = state
+                .pending_left_up_outcome
+                .take()
+                .or_else(|| state.pending_right_up_outcome.take())
+            {
+                handle_overlay_outcome(hwnd, state, outcome);
             }
             LRESULT(0)
         }
@@ -567,6 +586,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(1)
         }
         WM_MOUSEMOVE => {
+            if state.pending_left_up_outcome.is_some() || state.pending_right_up_outcome.is_some() {
+                return LRESULT(0);
+            }
             // Input coalescing for high-polling-rate mice (500-1000 Hz): if a newer WM_MOUSEMOVE
             // is already queued, skip this stale intermediate point and render only the freshest one.
             let mut next_msg = MSG::default();
@@ -615,16 +637,29 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
+            if state.pending_left_up_outcome.is_some() || state.pending_right_up_outcome.is_some() {
+                return LRESULT(0);
+            }
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
             sync_controller_ui_scale(state, pt);
             if should_double_click_copy(state, pt) {
                 let outcome = state.controller.on_key_down(KeyCode::Enter, Modifiers::default());
-                handle_overlay_outcome(hwnd, state, outcome);
+                if outcome.closes_overlay() {
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                    state.pending_left_up_outcome = Some(outcome);
+                } else {
+                    handle_overlay_outcome(hwnd, state, outcome);
+                }
                 return LRESULT(0);
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            if state.pending_left_up_outcome.is_some() || state.pending_right_up_outcome.is_some() {
+                return LRESULT(0);
+            }
             unsafe {
                 if GetForegroundWindow() != hwnd {
                     let _ = SetForegroundWindow(hwnd);
@@ -639,12 +674,22 @@ unsafe extern "system" fn overlay_wnd_proc(
                 .controller
                 .on_mouse_down(pt, MouseButton::Left, read_modifiers());
             let _ = update_toolbar_hover(state, pt);
-            handle_overlay_outcome(hwnd, state, outcome);
+            if outcome.closes_overlay() {
+                // Keep capture until WM_LBUTTONUP so the release event cannot leak to apps below.
+                state.pending_left_up_outcome = Some(outcome);
+            } else {
+                handle_overlay_outcome(hwnd, state, outcome);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let pending = state.pending_left_up_outcome.take();
             unsafe {
                 let _ = ReleaseCapture();
+            }
+            if let Some(outcome) = pending {
+                handle_overlay_outcome(hwnd, state, outcome);
+                return LRESULT(0);
             }
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
             state.last_mouse_pos = Some(pt);
@@ -657,6 +702,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
+            if state.pending_left_up_outcome.is_some() || state.pending_right_up_outcome.is_some() {
+                return LRESULT(0);
+            }
             let pt = lparam_to_virtual_point(lparam, state.controller.virtual_bounds());
             state.last_mouse_pos = Some(pt);
             sync_controller_ui_scale(state, pt);
@@ -665,7 +713,25 @@ unsafe extern "system" fn overlay_wnd_proc(
             let outcome = state
                 .controller
                 .on_mouse_down(pt, MouseButton::Right, read_modifiers());
-            handle_overlay_outcome(hwnd, state, outcome);
+            if outcome.closes_overlay() {
+                // Keep capture until WM_RBUTTONUP so neither WM_RBUTTONUP nor WM_CONTEXTMENU leaks.
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+                state.pending_right_up_outcome = Some(outcome);
+            } else {
+                handle_overlay_outcome(hwnd, state, outcome);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let pending = state.pending_right_up_outcome.take();
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if let Some(outcome) = pending {
+                handle_overlay_outcome(hwnd, state, outcome);
+            }
             LRESULT(0)
         }
         WM_SYSKEYDOWN => {
@@ -847,6 +913,8 @@ fn release_overlay_resources(_hwnd: HWND, state: &mut OverlayWindowState) {
     state.last_mouse_pos = None;
     state.last_cursor_id = 0;
     state.cached_cursor = HCURSOR::default();
+    state.pending_left_up_outcome = None;
+    state.pending_right_up_outcome = None;
 }
 
 fn handle_overlay_outcome(

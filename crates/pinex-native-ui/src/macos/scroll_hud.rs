@@ -738,9 +738,10 @@ fn make_floating_panel(
             defer: false
         ]
     };
-    // Stay strictly above the macOS Dock (layer 20) so bottom controls are never occluded.
-    panel.setLevel(NSStatusWindowLevel);
+    // Set floating behavior BEFORE raising to `NSStatusWindowLevel` (25), because AppKit's
+    // `-[NSPanel setFloatingPanel:YES]` resets the window level to `NSFloatingWindowLevel` (3).
     panel.setFloatingPanel(true);
+    panel.setLevel(NSStatusWindowLevel);
     panel.setBecomesKeyOnlyIfNeeded(true);
     panel.setHidesOnDeactivate(false);
     panel.setOpaque(false);
@@ -1223,6 +1224,18 @@ pub fn verify_scroll_preview_offscreen(
         visible_top[1] > 120 && visible_top[0] < 100,
         "top of tall scrolled preview must show scrolled-down GREEN content, got {visible_top:?}"
     );
+
+    let probe_panel = make_floating_panel(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(64.0, 32.0)),
+        false,
+    );
+    assert_eq!(
+        probe_panel.level(),
+        NSStatusWindowLevel,
+        "scroll HUD panel must stay at NSStatusWindowLevel above the Dock"
+    );
+    probe_panel.close();
 }
 
 #[cfg(test)]

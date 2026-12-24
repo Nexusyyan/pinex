@@ -404,8 +404,10 @@ fn make_floating_panel(
             defer: false
         ]
     };
-    panel.setLevel(NSStatusWindowLevel);
+    // Set floating behavior BEFORE raising to `NSStatusWindowLevel` (25), because AppKit's
+    // `-[NSPanel setFloatingPanel:YES]` resets the window level to `NSFloatingWindowLevel` (3).
     panel.setFloatingPanel(true);
+    panel.setLevel(NSStatusWindowLevel);
     panel.setBecomesKeyOnlyIfNeeded(true);
     panel.setHidesOnDeactivate(false);
     panel.setOpaque(false);
@@ -657,4 +659,22 @@ fn draw_text_at(text: &str, x: f64, y: f64, font: &NSFont, color: &NSColor) {
     unsafe {
         ns_str.drawAtPoint_withAttributes(NSPoint::new(x, y), Some(&attrs));
     }
+}
+
+/// Verifies the macOS Record HUD floating panel preserves `NSStatusWindowLevel` above the Dock.
+pub fn verify_record_hud_panel_invariants(mtm: MainThreadMarker) {
+    use objc2_app_kit::NSApplication;
+
+    let _app = NSApplication::sharedApplication(mtm);
+    let panel = make_floating_panel(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(64.0, 32.0)),
+        false,
+    );
+    assert_eq!(
+        panel.level(),
+        NSStatusWindowLevel,
+        "record HUD panel must stay at NSStatusWindowLevel above the Dock"
+    );
+    panel.close();
 }

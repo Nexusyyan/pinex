@@ -24,7 +24,7 @@ use pinex_canvas::loupe::MagnifierSampler;
 use pinex_capture::{CaptureSession, DisplayFrame, SnapCandidate, VisualSnapIndex};
 use pinex_core::geometry::{PointI32, RectI32};
 
-use crate::state::{CaptureController, CapturePhase, resize_handle_centers};
+use crate::state::{CaptureController, CapturePhase, ControllerOutcome, resize_handle_centers};
 use crate::toolbar::{
     HudPalette, StyleOption, ToolbarAction, ToolbarButton, ToolbarLayout, ToolbarPlacement,
     hud_labels,
@@ -45,6 +45,8 @@ pub(crate) struct OverlayRuntimeState {
     pub applied_ax_gen: u64,
     pub animated_snap_rect: Option<[f64; 4]>,
     pub last_anim_tick: Option<std::time::Instant>,
+    pub pending_left_up_outcome: Option<ControllerOutcome>,
+    pub pending_right_up_outcome: Option<ControllerOutcome>,
 }
 
 pub(crate) fn ns_color(c: ColorRgba) -> Retained<NSColor> {

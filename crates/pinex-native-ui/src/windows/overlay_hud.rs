@@ -35,7 +35,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::HCURSOR;
 use windows::core::PCWSTR;
 
-use crate::state::{CaptureController, CapturePhase, resize_handle_centers};
+use crate::state::{CaptureController, CapturePhase, ControllerOutcome, resize_handle_centers};
 use crate::toolbar::{
     HudPalette, StyleOption, ToolbarAction, ToolbarButton, ToolbarLayout, ToolbarPlacement,
     UiLocale, UiTheme, hud_labels,
@@ -185,6 +185,8 @@ pub(crate) struct OverlayWindowState {
     pub submitted_uia_gen: u64,
     pub applied_uia_gen: u64,
     pub uia_worker: Option<crate::windows::overlay::AsyncUiaWorker>,
+    pub pending_left_up_outcome: Option<ControllerOutcome>,
+    pub pending_right_up_outcome: Option<ControllerOutcome>,
 }
 
 impl OverlayWindowState {
@@ -2938,6 +2940,8 @@ mod tests {
             submitted_uia_gen: 0,
             applied_uia_gen: 0,
             uia_worker: None,
+            pending_left_up_outcome: None,
+            pending_right_up_outcome: None,
         };
 
         let screen_dc = unsafe { GetDC(None) };
@@ -3245,6 +3249,8 @@ mod tests {
             submitted_uia_gen: 0,
             applied_uia_gen: 0,
             uia_worker: None,
+            pending_left_up_outcome: None,
+            pending_right_up_outcome: None,
         };
 
         let screen_dc = unsafe { GetDC(None) };

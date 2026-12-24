@@ -375,6 +375,11 @@ define_class!(
             true
         }
 
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
             autoreleasepool(|_| {
@@ -538,34 +543,67 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             autoreleasepool(|_| {
+                {
+                    let state = self.ivars().state.borrow();
+                    if state.pending_left_up_outcome.is_some()
+                        || state.pending_right_up_outcome.is_some()
+                    {
+                        return;
+                    }
+                }
                 let pt = self.event_virtual_point(event);
                 let mods = event_modifiers(event);
 
                 // Double-click inside selection in Select mode immediately copies (PixPin UX).
+                // Defer hiding/committing until mouseUp so the release event cannot leak through
+                // to the underlying application.
                 if event.clickCount() == 2 && self.should_double_click_copy(pt) {
-                    let outcome = self
-                        .ivars()
-                        .state
-                        .borrow_mut()
-                        .controller
-                        .on_key_down(KeyCode::Enter, Modifiers::default());
-                    self.apply_outcome(outcome);
+                    let deferred = {
+                        let mut state = self.ivars().state.borrow_mut();
+                        let outcome = state
+                            .controller
+                            .on_key_down(KeyCode::Enter, Modifiers::default());
+                        if outcome.closes_overlay() {
+                            state.pending_left_up_outcome = Some(outcome);
+                            None
+                        } else {
+                            Some(outcome)
+                        }
+                    };
+                    if let Some(outcome) = deferred {
+                        self.apply_outcome(outcome);
+                    }
                     return;
                 }
 
-                let outcome = {
+                let immediate = {
                     let mut state = self.ivars().state.borrow_mut();
                     let outcome = state.controller.on_mouse_down(pt, MouseButton::Left, mods);
                     let _ = update_toolbar_hover(&mut state, pt);
-                    outcome
+                    if outcome.closes_overlay() {
+                        state.pending_left_up_outcome = Some(outcome);
+                        None
+                    } else {
+                        Some(outcome)
+                    }
                 };
-                self.apply_outcome(outcome);
+                if let Some(outcome) = immediate {
+                    self.apply_outcome(outcome);
+                }
             });
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             autoreleasepool(|_| {
+                {
+                    let state = self.ivars().state.borrow();
+                    if state.pending_left_up_outcome.is_some()
+                        || state.pending_right_up_outcome.is_some()
+                    {
+                        return;
+                    }
+                }
                 let pt = self.event_virtual_point(event);
                 let outcome = {
                     let mut state = self.ivars().state.borrow_mut();
@@ -584,6 +622,16 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             autoreleasepool(|_| {
+                let pending = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .pending_left_up_outcome
+                    .take();
+                if let Some(outcome) = pending {
+                    self.apply_outcome(outcome);
+                    return;
+                }
                 let pt = self.event_virtual_point(event);
                 let outcome = {
                     let mut state = self.ivars().state.borrow_mut();
@@ -599,16 +647,50 @@ define_class!(
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
             autoreleasepool(|_| {
+                {
+                    let state = self.ivars().state.borrow();
+                    if state.pending_left_up_outcome.is_some()
+                        || state.pending_right_up_outcome.is_some()
+                    {
+                        return;
+                    }
+                }
                 let pt = self.event_virtual_point(event);
                 let mods = event_modifiers(event);
-                let outcome = {
+                let immediate = {
                     let mut state = self.ivars().state.borrow_mut();
                     state.hovered_action = None;
                     state.hovered_style_index = None;
-                    state.controller.on_mouse_down(pt, MouseButton::Right, mods)
+                    let outcome = state.controller.on_mouse_down(pt, MouseButton::Right, mods);
+                    if outcome.closes_overlay() {
+                        state.pending_right_up_outcome = Some(outcome);
+                        None
+                    } else {
+                        Some(outcome)
+                    }
                 };
-                self.update_cursor_for_point(pt);
-                self.apply_outcome(outcome);
+                if let Some(outcome) = immediate {
+                    self.update_cursor_for_point(pt);
+                    self.apply_outcome(outcome);
+                }
+            });
+        }
+
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, _event: &NSEvent) {
+            autoreleasepool(|_| {
+                let pending = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .pending_right_up_outcome
+                    .take();
+                if let Some(outcome) = pending {
+                    self.apply_outcome(outcome);
+                }
             });
         }
 
@@ -1101,6 +1183,8 @@ impl PinexOverlayCanvasView {
         state.last_ax_elements.clear();
         state.animated_snap_rect = None;
         state.last_anim_tick = None;
+        state.pending_left_up_outcome = None;
+        state.pending_right_up_outcome = None;
     }
 }
 
@@ -1246,16 +1330,35 @@ impl PinexOverlayPanel {
                 ]
             };
 
-            panel.setLevel(NSScreenSaverWindowLevel);
+            let display_bounds: Vec<RectI32> = session
+                .frames()
+                .iter()
+                .map(|f| f.display.bounds)
+                .collect();
+            let fully_covered = crate::state::frames_fully_cover_bounds(&display_bounds, bounds);
+
+            // Set floating behavior BEFORE raising to `NSScreenSaverWindowLevel`, because AppKit's
+            // `-[NSPanel setFloatingPanel:YES]` resets the window level to `NSFloatingWindowLevel` (3).
             panel.setFloatingPanel(true);
+            panel.setLevel(NSScreenSaverWindowLevel);
             panel.setBecomesKeyOnlyIfNeeded(false);
             panel.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
                     | NSWindowCollectionBehavior::FullScreenAuxiliary,
             );
-            panel.setOpaque(false);
+            if fully_covered {
+                panel.setOpaque(true);
+                panel.setBackgroundColor(Some(&NSColor::blackColor()));
+            } else {
+                panel.setOpaque(false);
+                panel.setBackgroundColor(Some(&NSColor::clearColor()));
+            }
             panel.setHasShadow(false);
-            panel.setBackgroundColor(Some(&NSColor::clearColor()));
+            // Explicitly disable click-through and window dragging so WindowServer never falls
+            // back to transparent-pixel alpha pass-through on borderless overlay panels.
+            panel.setIgnoresMouseEvents(false);
+            panel.setMovable(false);
+            panel.setMovableByWindowBackground(false);
             panel.setAcceptsMouseMovedEvents(true);
             panel.setHidesOnDeactivate(false);
             panel.setFrame_display(content_rect, false);
@@ -1300,11 +1403,6 @@ impl PinexOverlayPanel {
             } else {
                 None
             };
-            let display_bounds: Vec<RectI32> = session
-                .frames()
-                .iter()
-                .map(|f| f.display.bounds)
-                .collect();
             let mut controller = CaptureController::new(bounds);
             let candidates = session.snap_candidates().to_vec();
             let prewarm_pids: Vec<i32> = candidates
@@ -1342,6 +1440,8 @@ impl PinexOverlayPanel {
                 applied_ax_gen: 0,
                 animated_snap_rect: None,
                 last_anim_tick: None,
+                pending_left_up_outcome: None,
+                pending_right_up_outcome: None,
             };
 
             // Seed initial cursor position from live AppKit pointer so window snapping,
@@ -1393,6 +1493,7 @@ impl PinexOverlayPanel {
             canvas_view.sync_backing_scales(panel_scale);
             canvas_view.sync_toolbar_frames();
             canvas_view.sync_snap_animation();
+            panel.displayIfNeeded();
             let _ = panel.makeFirstResponder(Some(&canvas_view));
             panel.makeKeyAndOrderFront(None);
             panel.orderFrontRegardless();
@@ -1575,4 +1676,97 @@ fn translate_ns_key(event: &NSEvent) -> Option<KeyCode> {
     }
     let chars = event.charactersIgnoringModifiers()?.to_string();
     chars.chars().next().map(KeyCode::Char)
+}
+
+/// Verifies macOS `PinexOverlayPanel` level, opacity, non-movability, and explicit mouse-event
+/// interception invariants for both single-display and mixed-height dual-display sessions.
+pub fn verify_overlay_panel_invariants(mtm: MainThreadMarker) {
+    use objc2_app_kit::NSApplication;
+    use pinex_capture::DisplayFrame;
+    use pinex_core::geometry::DisplayInfo;
+    use pinex_core::image_buf::RgbaBuffer;
+
+    let _app = NSApplication::sharedApplication(mtm);
+
+    let single_buf = RgbaBuffer::new_solid(64, 64, [24, 32, 48, 255]).expect("solid buffer");
+    let single_frame = DisplayFrame {
+        display: DisplayInfo {
+            id: 1,
+            name: "Single".to_string(),
+            bounds: RectI32::new(0, 0, 64, 64),
+            scale_factor: 1.0,
+            is_primary: true,
+        },
+        buffer: single_buf,
+    };
+    let single_session = CaptureSession::new(vec![single_frame], Vec::new());
+    let single_overlay = PinexOverlayPanel::open(
+        mtm,
+        single_session,
+        false,
+        false,
+        UiTheme::Dark,
+        UiLocale::En,
+        None,
+    )
+    .expect("open single-display overlay panel");
+    assert_eq!(
+        single_overlay.panel.level(),
+        NSScreenSaverWindowLevel,
+        "overlay panel level must stay NSScreenSaverWindowLevel (not clobbered by setFloatingPanel)"
+    );
+    assert!(single_overlay.panel.isFloatingPanel());
+    assert!(
+        !single_overlay.panel.ignoresMouseEvents(),
+        "overlay panel must explicitly intercept mouse events"
+    );
+    assert!(
+        single_overlay.panel.isOpaque(),
+        "single-display overlay panel covering full bounds should be opaque"
+    );
+    assert!(!single_overlay.panel.isMovable());
+    assert!(!single_overlay.panel.isMovableByWindowBackground());
+    single_overlay.close();
+
+    let dual_a = DisplayFrame {
+        display: DisplayInfo {
+            id: 1,
+            name: "Left".to_string(),
+            bounds: RectI32::new(0, 0, 64, 64),
+            scale_factor: 1.0,
+            is_primary: true,
+        },
+        buffer: RgbaBuffer::new_solid(64, 64, [24, 32, 48, 255]).expect("left buffer"),
+    };
+    let dual_b = DisplayFrame {
+        display: DisplayInfo {
+            id: 2,
+            name: "Right".to_string(),
+            bounds: RectI32::new(64, 0, 64, 40),
+            scale_factor: 1.0,
+            is_primary: false,
+        },
+        buffer: RgbaBuffer::new_solid(64, 40, [48, 32, 24, 255]).expect("right buffer"),
+    };
+    let dual_session = CaptureSession::new(vec![dual_a, dual_b], Vec::new());
+    let dual_overlay = PinexOverlayPanel::open(
+        mtm,
+        dual_session,
+        false,
+        false,
+        UiTheme::Dark,
+        UiLocale::En,
+        None,
+    )
+    .expect("open mixed-height dual-display overlay panel");
+    assert_eq!(dual_overlay.panel.level(), NSScreenSaverWindowLevel);
+    assert!(
+        !dual_overlay.panel.isOpaque(),
+        "mixed-height L-shaped multi-display overlay should keep uncovered dead space transparent"
+    );
+    assert!(
+        !dual_overlay.panel.ignoresMouseEvents(),
+        "multi-display overlay must still explicitly block click-through"
+    );
+    dual_overlay.close();
 }
