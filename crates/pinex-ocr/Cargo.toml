@@ -23,7 +23,7 @@ objc2-vision = { version = "0.3", default-features = false, features = ["std", "
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std"] }
-windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_System_Com"] }
+windows = { version = "0.101", features = ["Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_System_Com"] }
 
 [dev-dependencies]
 qrcode = { version = "0.15", default-features = false }
