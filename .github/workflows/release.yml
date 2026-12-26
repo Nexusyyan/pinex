@@ -20,6 +20,16 @@ on:
         required: false
         type: boolean
         default: false
+      skip_macos:
+        description: "Skip hosted macOS build (Plan B hybrid: build & upload macOS locally)"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "Publish GitHub Release as Draft (forced true when skip_macos=true)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,6 +48,7 @@ env:
 jobs:
   build-macos:
     name: Build macOS (arm64)
+    if: ${{ inputs.skip_macos != true }}
     runs-on: macos-latest
     defaults:
       run:
@@ -561,7 +572,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release & Updater Manifest
     needs: [build-macos, build-windows]
-    if: ${{ inputs.dry_run != true }}
+    if: ${{ always() && !cancelled() && inputs.dry_run != true && needs.build-windows.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -595,7 +606,9 @@ jobs:
           echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
 
           mkdir -p release-final
-          cp release-downloads/macos-release-assets/* release-final/
+          if [ -d release-downloads/macos-release-assets ]; then
+            cp release-downloads/macos-release-assets/* release-final/
+          fi
           cp release-downloads/windows-release-assets/* release-final/
 
           REPO="${{ github.repository }}"
@@ -695,30 +708,33 @@ jobs:
           node - "$PKG_VER" "$TAG" "$REPO" "$PUB_DATE" <<'EOF'
           const fs = require('node:fs');
           const [ver, tag, repo, pubDate] = process.argv.slice(2);
-          const mac = JSON.parse(fs.readFileSync('release-final/macos-updater.json', 'utf8'));
+          const hasMac = fs.existsSync('release-final/macos-updater.json');
+          const mac = hasMac ? JSON.parse(fs.readFileSync('release-final/macos-updater.json', 'utf8')) : null;
           const win = JSON.parse(fs.readFileSync('release-final/windows-updater.json', 'utf8'));
           const inAppNotes = fs.readFileSync('in-app-notes.md', 'utf8').trim();
           const base = `https://github.com/${repo}/releases/download/${tag}`;
 
-          const macEntry = {
-            signature: mac.signature,
-            url: `${base}/${mac.file}`,
-          };
+          const platforms = {};
+          if (mac) {
+            const macEntry = {
+              signature: mac.signature,
+              url: `${base}/${mac.file}`,
+            };
+            platforms['darwin-aarch64'] = macEntry;
+            platforms['darwin-aarch64-app'] = macEntry;
+          }
           const winEntry = {
             signature: win.signature,
             url: `${base}/${win.file}`,
           };
+          platforms['windows-x86_64'] = winEntry;
+          platforms['windows-x86_64-nsis'] = winEntry;
 
           const manifest = {
             version: ver,
             notes: inAppNotes,
             pub_date: pubDate,
-            platforms: {
-              'darwin-aarch64': macEntry,
-              'darwin-aarch64-app': macEntry,
-              'windows-x86_64': winEntry,
-              'windows-x86_64-nsis': winEntry,
-            },
+            platforms,
           };
 
           fs.writeFileSync('release-final/latest.json', JSON.stringify(manifest, null, 2) + '\n');
@@ -760,7 +776,9 @@ jobs:
             '',
             '| File | SHA-256 |',
             '| --- | --- |',
+            '<!-- HYBRID_SHA256_TABLE_START -->',
             rows,
+            '<!-- HYBRID_SHA256_TABLE_END -->',
             '',
             '> Built transparently from source via GitHub Actions (`macos-latest` and `windows-latest`). Verify downloads against `SHA256SUMS.txt`.',
             '',
@@ -775,6 +793,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          IS_DRAFT: ${{ inputs.draft == true || inputs.skip_macos == true }}
         run: |
           set -euo pipefail
           TAG="${{ steps.prep.outputs.tag }}"
@@ -782,13 +801,16 @@ jobs:
             gh release edit "$TAG" --title "Pinex $TAG" --notes-file release-notes.md
             gh release upload "$TAG" release-final/* --clobber
           else
-            PRERELEASE_FLAGS=()
+            EXTRA_FLAGS=()
+            if [ "$IS_DRAFT" = "true" ]; then
+              EXTRA_FLAGS+=(--draft)
+            fi
             if [[ "$TAG" == *-* ]]; then
-              PRERELEASE_FLAGS+=(--prerelease)
+              EXTRA_FLAGS+=(--prerelease)
             fi
             gh release create "$TAG" release-final/* \
               --title "Pinex $TAG" \
               --notes-file release-notes.md \
               --target "${{ github.sha }}" \
-              "${PRERELEASE_FLAGS[@]}"
+              "${EXTRA_FLAGS[@]}"
           fi
