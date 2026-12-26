@@ -2,13 +2,10 @@
 /**
  * Pinex macOS arm64 Release Packager (Plan B local Apple Silicon builder).
  *
- * Builds (unless --skip-build) Pinex.app, signs with scripts/sign_macos_local.sh,
- * signs the Tauri updater tarball with TAURI_SIGNING_PRIVATE_KEY (provided via
- * environment or secret manager), and emits:
- *   - Pinex_{version}_aarch64.dmg
- *   - Pinex_{version}_aarch64.app.tar.gz
- *   - Pinex_{version}_aarch64.app.tar.gz.sig
- *   - macos-updater.json (consumed by scripts/merge-release-manifest.mjs)
+ * Builds (unless --skip-build) Pinex.app, signs via scripts/sign_macos_local.sh,
+ * and emits:
+ *   - Pinex_{version}_aarch64.dmg         (ULMO LZMA installer)
+ *   - Pinex_{version}_aarch64.app.tar.gz  (for SHA256SUMS-verified in-app self-update)
  *   - macos-release-manifest.json
  *   - SHA256SUMS.txt
  */
@@ -27,7 +24,6 @@ const ROOT = path.resolve(__dirname, "..");
 function parseArgs(argv) {
   const opts = {
     skipBuild: false,
-    skipUpdaterSign: false,
     outDir: path.join(ROOT, "dist-release"),
     identity: process.env.PINEX_CODESIGN_IDENTITY || "",
     version: "",
@@ -36,13 +32,11 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/package-macos.mjs [--out-dir DIR] [--version X.Y.Z] [--skip-build] [--skip-updater-sign] [--identity ID]",
+        "Usage: node scripts/package-macos.mjs [--out-dir DIR] [--version X.Y.Z] [--skip-build] [--identity ID]",
       );
       process.exit(0);
     } else if (arg === "--skip-build") {
       opts.skipBuild = true;
-    } else if (arg === "--skip-updater-sign") {
-      opts.skipUpdaterSign = true;
     } else if (arg === "--out-dir" && argv[i + 1]) {
       opts.outDir = path.resolve(ROOT, argv[++i]);
     } else if (arg === "--identity" && argv[i + 1]) {
@@ -115,14 +109,6 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
   const version = opts.version || readWorkspaceVersion();
 
-  if (!opts.skipUpdaterSign && !process.env.TAURI_SIGNING_PRIVATE_KEY) {
-    throw new Error(
-      "TAURI_SIGNING_PRIVATE_KEY is required to sign Pinex macOS updater tarball. " +
-        "Provide it via your secret manager or environment, " +
-        "or pass --skip-updater-sign for unsigned local smoke tests.",
-    );
-  }
-
   if (!opts.skipBuild) {
     run("pnpm", ["tauri", "build", "--bundles", "app"]);
   }
@@ -145,14 +131,11 @@ function main() {
   fs.mkdirSync(opts.outDir, { recursive: true });
   const dmgName = `Pinex_${version}_aarch64.dmg`;
   const tarName = `Pinex_${version}_aarch64.app.tar.gz`;
-  const sigName = `Pinex_${version}_aarch64.app.tar.gz.sig`;
   const dmgPath = path.join(opts.outDir, dmgName);
   const tarPath = path.join(opts.outDir, tarName);
-  const sigPath = path.join(opts.outDir, sigName);
 
   fs.rmSync(dmgPath, { force: true });
   fs.rmSync(tarPath, { force: true });
-  fs.rmSync(sigPath, { force: true });
 
   const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), "pinex-dmg-"));
   try {
@@ -169,27 +152,7 @@ function main() {
     env: { ...process.env, COPYFILE_DISABLE: "1" },
   });
 
-  const producedFiles = [dmgName, tarName];
-  if (!opts.skipUpdaterSign) {
-    run("pnpm", ["tauri", "signer", "sign", "--app-version", version, tarPath], {
-      env: {
-        ...process.env,
-        TAURI_SIGNING_PRIVATE_KEY_PASSWORD: process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || "",
-      },
-    });
-    if (!fs.existsSync(sigPath)) {
-      throw new Error(`Expected updater signature missing at ${sigPath}`);
-    }
-    producedFiles.push(sigName);
-    const sigText = fs.readFileSync(sigPath, "utf8").trim();
-    fs.writeFileSync(
-      path.join(opts.outDir, "macos-updater.json"),
-      `${JSON.stringify({ file: tarName, signature: sigText }, null, 2)}\n`,
-      "utf8",
-    );
-  }
-
-  producedFiles.sort();
+  const producedFiles = [dmgName, tarName].sort();
   fs.writeFileSync(
     path.join(opts.outDir, "macos-release-manifest.json"),
     `${JSON.stringify({ files: producedFiles, checksum_files: producedFiles }, null, 2)}\n`,

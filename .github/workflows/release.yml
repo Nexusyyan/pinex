@@ -263,8 +263,6 @@ jobs:
 
       - name: Sign and stage macOS release assets
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
           CODESIGN_ENABLED: ${{ steps.codesign.outputs.enabled }}
           CODESIGN_KEYCHAIN: ${{ steps.codesign.outputs.keychain }}
           CODESIGN_IDENTITY: ${{ steps.codesign.outputs.identity }}
@@ -273,7 +271,6 @@ jobs:
           VER="${{ steps.meta.outputs.version }}"
           APP_BUNDLE="target/release/bundle/macos/Pinex.app"
           TAR_SRC="target/release/bundle/macos/Pinex.app.tar.gz"
-          SIG_SRC="target/release/bundle/macos/Pinex.app.tar.gz.sig"
           DMG_STAGE="release-stage-dmg"
 
           if [ ! -d "${APP_BUNDLE}" ]; then
@@ -291,20 +288,13 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
           codesign -dvvv "${APP_BUNDLE}" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Signature|CDHash)=' || true
 
-          rm -rf release-stage "${DMG_STAGE}" "${TAR_SRC}" "${SIG_SRC}"
+          rm -rf release-stage "${DMG_STAGE}" "${TAR_SRC}"
           mkdir -p release-stage "${DMG_STAGE}"
 
           COPYFILE_DISABLE=1 tar -C "target/release/bundle/macos" -czf "${TAR_SRC}" "Pinex.app"
-          pnpm tauri signer sign --app-version "${VER}" "${TAR_SRC}"
-
-          if [ ! -f "${TAR_SRC}" ] || [ ! -f "${SIG_SRC}" ]; then
-            echo "Missing signed macOS updater artifacts (${TAR_SRC} / ${SIG_SRC})" >&2
-            exit 1
-          fi
 
           DMG_NAME="Pinex_${VER}_aarch64.dmg"
           TAR_NAME="Pinex_${VER}_aarch64.app.tar.gz"
-          SIG_NAME="Pinex_${VER}_aarch64.app.tar.gz.sig"
 
           cp -a "${APP_BUNDLE}" "${DMG_STAGE}/Pinex.app"
           codesign --verify --deep --strict "${DMG_STAGE}/Pinex.app"
@@ -313,14 +303,6 @@ jobs:
           rm -rf "${DMG_STAGE}"
 
           cp "${TAR_SRC}" "release-stage/${TAR_NAME}"
-          cp "${SIG_SRC}" "release-stage/${SIG_NAME}"
-
-          node - "${TAR_NAME}" "release-stage/${SIG_NAME}" > release-stage/macos-updater.json <<'EOF'
-          const fs = require('node:fs');
-          const file = process.argv[2];
-          const sig = fs.readFileSync(process.argv[3], 'utf8').trim();
-          process.stdout.write(JSON.stringify({ file, signature: sig }, null, 2) + '\n');
-          EOF
           ls -lh release-stage/
 
       - name: Upload macOS release artifact
@@ -512,14 +494,8 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build Windows NSIS installer and signed updater artifact
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-        run: |
-          printf '{"bundle":{"createUpdaterArtifacts":true}}\n' > release-updater.conf.json
-          trap 'rm -f release-updater.conf.json' EXIT
-          pnpm tauri build --bundles nsis --config release-updater.conf.json
+      - name: Build Windows NSIS installer
+        run: pnpm tauri build --bundles nsis
 
       - name: Stage Windows installer and portable archive
         run: |
@@ -529,11 +505,10 @@ jobs:
           mkdir -p release-stage portable-stage
 
           NSIS_SRC=$(find target/release/bundle/nsis -maxdepth 1 -name '*-setup.exe' | head -n 1)
-          SIG_SRC="${NSIS_SRC}.sig"
           EXE_SRC="target/release/pinex.exe"
 
-          if [ -z "$NSIS_SRC" ] || [ ! -f "$NSIS_SRC" ] || [ ! -f "$SIG_SRC" ]; then
-            echo "Missing signed Windows NSIS updater artifacts" >&2
+          if [ -z "$NSIS_SRC" ] || [ ! -f "$NSIS_SRC" ]; then
+            echo "Missing Windows NSIS installer artifact" >&2
             exit 1
           fi
           if [ ! -f "$EXE_SRC" ]; then
@@ -542,11 +517,9 @@ jobs:
           fi
 
           NSIS_NAME="Pinex_${VER}_x64-setup.exe"
-          SIG_NAME="Pinex_${VER}_x64-setup.exe.sig"
           PORTABLE_NAME="pinex-${TAG}-x86_64-windows-portable.zip"
 
           cp "$NSIS_SRC" "release-stage/$NSIS_NAME"
-          cp "$SIG_SRC" "release-stage/$SIG_NAME"
 
           cp "$EXE_SRC" "portable-stage/pinex.exe"
           printf '{\n  "portable": true\n}\n' > "portable-stage/portable.json"
@@ -554,12 +527,6 @@ jobs:
           powershell -NoProfile -Command "Compress-Archive -Path 'portable-stage/*' -DestinationPath 'release-stage/${PORTABLE_NAME}' -Force"
           rm -rf portable-stage
 
-          node - "$NSIS_NAME" "release-stage/$SIG_NAME" > release-stage/windows-updater.json <<'EOF'
-          const fs = require('node:fs');
-          const file = process.argv[2];
-          const sig = fs.readFileSync(process.argv[3], 'utf8').trim();
-          process.stdout.write(JSON.stringify({ file, signature: sig }, null, 2) + '\n');
-          EOF
           ls -lh release-stage/
 
       - name: Upload Windows release artifact
@@ -589,7 +556,7 @@ jobs:
         with:
           path: release-downloads
 
-      - name: Generate latest.json, SHA256SUMS.txt, and Release Notes
+      - name: Generate SHA256SUMS.txt and Release Notes
         id: prep
         run: |
           set -euo pipefail
@@ -612,7 +579,6 @@ jobs:
           cp release-downloads/windows-release-assets/* release-final/
 
           REPO="${{ github.repository }}"
-          PUB_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
           RELEASE_TAG="$TAG" \
           GH_REPO="$REPO" \
@@ -695,52 +661,13 @@ jobs:
             inAppLines.push(`- Maintenance release (${tag}).`, '');
           }
 
-          const inAppNotes = inAppLines.join('\n').trim();
           const releaseChangelogLines = [...inAppLines];
           if (prevTag && repo) {
             releaseChangelogLines.push(`**Full Changelog**: https://github.com/${repo}/compare/${prevTag}...${tag}`, '');
           }
 
-          fs.writeFileSync('in-app-notes.md', inAppNotes + '\n', 'utf8');
           fs.writeFileSync('release-changelog.md', releaseChangelogLines.join('\n'), 'utf8');
           EOF
-
-          node - "$PKG_VER" "$TAG" "$REPO" "$PUB_DATE" <<'EOF'
-          const fs = require('node:fs');
-          const [ver, tag, repo, pubDate] = process.argv.slice(2);
-          const hasMac = fs.existsSync('release-final/macos-updater.json');
-          const mac = hasMac ? JSON.parse(fs.readFileSync('release-final/macos-updater.json', 'utf8')) : null;
-          const win = JSON.parse(fs.readFileSync('release-final/windows-updater.json', 'utf8'));
-          const inAppNotes = fs.readFileSync('in-app-notes.md', 'utf8').trim();
-          const base = `https://github.com/${repo}/releases/download/${tag}`;
-
-          const platforms = {};
-          if (mac) {
-            const macEntry = {
-              signature: mac.signature,
-              url: `${base}/${mac.file}`,
-            };
-            platforms['darwin-aarch64'] = macEntry;
-            platforms['darwin-aarch64-app'] = macEntry;
-          }
-          const winEntry = {
-            signature: win.signature,
-            url: `${base}/${win.file}`,
-          };
-          platforms['windows-x86_64'] = winEntry;
-          platforms['windows-x86_64-nsis'] = winEntry;
-
-          const manifest = {
-            version: ver,
-            notes: inAppNotes,
-            pub_date: pubDate,
-            platforms,
-          };
-
-          fs.writeFileSync('release-final/latest.json', JSON.stringify(manifest, null, 2) + '\n');
-          EOF
-
-          rm -f release-final/macos-updater.json release-final/windows-updater.json
 
           (
             cd release-final
@@ -780,7 +707,7 @@ jobs:
             rows,
             '<!-- HYBRID_SHA256_TABLE_END -->',
             '',
-            '> Built transparently from source via GitHub Actions (`macos-latest` and `windows-latest`). Verify downloads against `SHA256SUMS.txt`.',
+            '> Verify downloads against `SHA256SUMS.txt`.',
             '',
           ].join('\n');
 
@@ -788,7 +715,7 @@ jobs:
           EOF
 
           ls -lh release-final/
-          cat release-final/latest.json
+          cat release-final/SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         env:

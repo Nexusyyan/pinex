@@ -99,7 +99,6 @@ pub fn run_with_options(options: DesktopLaunchOptions) {
     let setup_lock = Arc::clone(&instance_lock);
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {

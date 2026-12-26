@@ -4,13 +4,16 @@
 //! and `--worker tray` WebViews query and trigger updates over stdio JSON-RPC with zero
 //! persistent WebView or TLS overhead when idle.
 //!
-//! Install strategy by platform and layout:
-//! - macOS `.app` and Windows NSIS standard installs use signed `tauri-plugin-updater` bundles.
-//! - Windows Portable Mode (`portable.json` next to `pinex.exe`) downloads the matching
-//!   `pinex-vX.Y.Z-x86_64-windows-portable.zip` + `SHA256SUMS.txt` over a proxy-resilient
-//!   HTTPS transport, verifies SHA-256 + safe ZIP extraction + PE64 header, and hands off
-//!   atomic replacement + rollback + relaunch to a detached `--worker apply-update` helper
-//!   while preserving `portable.json` and `./pinex-data/` untouched.
+//! Install strategy by platform and layout (unified GitHub Releases API + `SHA256SUMS.txt`):
+//! - macOS `.app`: downloads `Pinex_{ver}_aarch64.app.tar.gz`, verifies `SHA256SUMS.txt`,
+//!   safe archive paths, and `codesign --verify --deep --strict`, then atomically swaps
+//!   `Pinex.app` with automatic rollback and relaunch.
+//! - Windows Portable Mode (`portable.json` next to `pinex.exe`): downloads
+//!   `pinex-v{ver}-x86_64-windows-portable.zip`, verifies `SHA256SUMS.txt`, safe ZIP extraction,
+//!   and PE64 header, then swaps via detached `--worker apply-update` while preserving
+//!   `portable.json` and `./pinex-data/` untouched.
+//! - Windows NSIS standard install: downloads `Pinex_{ver}_x64-setup.exe`, verifies
+//!   `SHA256SUMS.txt` and PE header, then launches the silent installer (`/S`).
 
 use std::cmp::Ordering as CmpOrdering;
 use std::fs::{self, File};
@@ -28,7 +31,6 @@ use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::AppHandle;
-use tauri_plugin_updater::{Update, UpdaterExt};
 use uuid::Uuid;
 
 use crate::autostart;
@@ -139,6 +141,9 @@ const MIN_PRODUCTION_PE_BYTES: u64 = 512 * 1024;
 
 /// Windows PE COFF machine code for x86_64 (`IMAGE_FILE_MACHINE_AMD64`).
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+
+/// Windows PE COFF machine code for x86 (`IMAGE_FILE_MACHINE_I386`, used by NSIS stubs).
+const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -268,10 +273,16 @@ pub struct StagedPortableUpdate {
     pub exe_sha256: String,
 }
 
+/// Cached metadata for a newer GitHub Release awaiting user-triggered installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingRelease {
+    version: String,
+}
+
 /// Thread-safe host updater coordinator caching the verified pending release handle.
 pub struct UpdaterManager {
     status: Mutex<UpdateStatusDto>,
-    pending: tokio::sync::Mutex<Option<Update>>,
+    pending: tokio::sync::Mutex<Option<PendingRelease>>,
     portable_mode: bool,
     busy: AtomicBool,
     cancel_requested: Arc<AtomicBool>,
@@ -592,6 +603,20 @@ pub fn portable_windows_asset_name(version: &str) -> Option<String> {
     Some(format!("pinex-v{clean}-x86_64-windows-portable.zip"))
 }
 
+/// Returns the expected macOS Apple Silicon app tarball filename matching `.github/workflows/release.yml`.
+#[must_use]
+pub fn macos_app_tarball_asset_name(version: &str) -> Option<String> {
+    let clean = normalize_semver_string(version)?;
+    Some(format!("Pinex_{clean}_aarch64.app.tar.gz"))
+}
+
+/// Returns the expected Windows x64 NSIS setup installer filename matching `.github/workflows/release.yml`.
+#[must_use]
+pub fn windows_nsis_asset_name(version: &str) -> Option<String> {
+    let clean = normalize_semver_string(version)?;
+    Some(format!("Pinex_{clean}_x64-setup.exe"))
+}
+
 /// Returns `true` when `exe_path` points inside a local Cargo `target/` directory.
 #[must_use]
 pub fn is_cargo_target_path(exe_path: &Path) -> bool {
@@ -684,6 +709,23 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
 /// Validates that `exe_path` is a plausible x86_64 Windows PE executable (`MZ` + `PE\0\0` +
 /// `IMAGE_FILE_MACHINE_AMD64` and at least `min_bytes` long).
 pub fn verify_windows_pe_executable(exe_path: &Path, min_bytes: u64) -> Result<(), String> {
+    verify_windows_pe_with_machines(exe_path, min_bytes, &[IMAGE_FILE_MACHINE_AMD64])
+}
+
+/// Validates that `exe_path` is a plausible Windows installer PE (`I386` NSIS stub or `AMD64`).
+pub fn verify_windows_pe_installer(exe_path: &Path, min_bytes: u64) -> Result<(), String> {
+    verify_windows_pe_with_machines(
+        exe_path,
+        min_bytes,
+        &[IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386],
+    )
+}
+
+fn verify_windows_pe_with_machines(
+    exe_path: &Path,
+    min_bytes: u64,
+    allowed_machines: &[u16],
+) -> Result<(), String> {
     let meta = fs::metadata(exe_path)
         .map_err(|err| format!("failed to stat '{}': {err}", exe_path.display()))?;
     let file_len = meta.len();
@@ -715,10 +757,38 @@ pub fn verify_windows_pe_executable(exe_path: &Path, min_bytes: u64) -> Result<(
         return Err("staged executable failed PE\\0\\0 signature check".to_string());
     }
     let machine = u16::from_le_bytes([pe[4], pe[5]]);
-    if machine != IMAGE_FILE_MACHINE_AMD64 {
+    if !allowed_machines.contains(&machine) {
         return Err(format!(
-            "unexpected PE architecture 0x{machine:04x} (expected x86_64 0x{IMAGE_FILE_MACHINE_AMD64:04x})"
+            "unexpected PE architecture 0x{machine:04x} (allowed: {allowed_machines:x?})"
         ));
+    }
+    Ok(())
+}
+
+/// Validates a `tar -tzf` entry listing to block path traversal, absolute paths, and drives.
+pub fn validate_tar_listing_safe(listing: &str) -> Result<(), String> {
+    let mut count = 0usize;
+    for raw_line in listing.lines() {
+        let entry = raw_line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > 4096 {
+            return Err("tar archive exceeds maximum entry count (4096)".to_string());
+        }
+        let cleaned = entry.strip_prefix("./").unwrap_or(entry);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let trimmed = cleaned.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let _ = validate_safe_zip_entry_name(trimmed)?;
+    }
+    if count == 0 {
+        return Err("tar archive is empty".to_string());
     }
     Ok(())
 }
@@ -1496,7 +1566,122 @@ where
     stage_result
 }
 
-/// Starts a non-blocking update check against GitHub Releases (`latest.json`).
+/// Downloads a single release asset and verifies its SHA-256 digest against `SHA256SUMS.txt`
+/// from the same release tag, returning `(staging_dir, downloaded_file_path, sha256)`.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+async fn download_verified_release_asset_cancellable<F>(
+    version: &str,
+    asset_name: &str,
+    download_base_url: &str,
+    allow_loopback: bool,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<(PathBuf, PathBuf, String), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err("update download cancelled".to_string());
+    }
+    let clean_version = normalize_semver_string(version)
+        .ok_or_else(|| format!("invalid target update version '{version}'"))?;
+    let tag = format!("v{clean_version}");
+
+    let base = download_base_url.trim_end_matches('/');
+    let checksums_url =
+        validate_update_url(&format!("{base}/{tag}/SHA256SUMS.txt"), allow_loopback)?;
+    let asset_url = validate_update_url(&format!("{base}/{tag}/{asset_name}"), allow_loopback)?;
+
+    let (sums_resp, _) =
+        send_with_proxy_fallback(&checksums_url, MANIFEST_REQUEST_TIMEOUT, allow_loopback).await?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("update download cancelled".to_string());
+    }
+    let sums_bytes = sums_resp
+        .bytes()
+        .await
+        .map_err(|err| format!("failed reading SHA256SUMS.txt: {err}"))?;
+    if sums_bytes.len() > MAX_CHECKSUMS_BYTES {
+        return Err("SHA256SUMS.txt exceeded maximum allowed size".to_string());
+    }
+    let sums_text = String::from_utf8(sums_bytes.to_vec())
+        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_string())?;
+    let expected_sha = parse_sha256sums(&sums_text, asset_name)
+        .ok_or_else(|| format!("SHA256SUMS.txt is missing digest for {asset_name}"))?;
+
+    let staging_dir = std::env::temp_dir().join(format!("pinex-update-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|err| format!("failed creating update staging directory: {err}"))?;
+    let asset_path = staging_dir.join(asset_name);
+
+    let dl_result: Result<String, String> = async {
+        if cancel.load(Ordering::Acquire) {
+            return Err("update download cancelled".to_string());
+        }
+        let (resp, _) =
+            send_with_proxy_fallback(&asset_url, DOWNLOAD_REQUEST_TIMEOUT, allow_loopback).await?;
+        let total_bytes = resp.content_length();
+        if let Some(total) = total_bytes
+            && total > MAX_PORTABLE_ZIP_BYTES
+        {
+            return Err(format!(
+                "update asset exceeds size limit ({total} > {MAX_PORTABLE_ZIP_BYTES})"
+            ));
+        }
+
+        let mut file = File::create(&asset_path)
+            .map_err(|err| format!("failed creating staged asset: {err}"))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded = 0u64;
+        let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
+        let mut stream = resp.bytes_stream();
+
+        while let Some(chunk_res) = stream.next().await {
+            if cancel.load(Ordering::Acquire) {
+                return Err("update download cancelled".to_string());
+            }
+            let chunk = chunk_res.map_err(|err| format!("update stream interrupted: {err}"))?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_PORTABLE_ZIP_BYTES {
+                return Err("update asset download exceeded maximum allowed size".to_string());
+            }
+            file.write_all(&chunk)
+                .map_err(|err| format!("failed writing update asset: {err}"))?;
+            hasher.update(&chunk);
+
+            if last_emit.elapsed() >= PROGRESS_THROTTLE {
+                on_progress(downloaded, total_bytes);
+                last_emit = Instant::now();
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("update download cancelled".to_string());
+        }
+        file.sync_all()
+            .map_err(|err| format!("failed flushing update asset: {err}"))?;
+        drop(file);
+        on_progress(downloaded, total_bytes.or(Some(downloaded)));
+
+        let actual_sha = hex_lower(&hasher.finalize());
+        if actual_sha != expected_sha {
+            return Err(format!(
+                "update asset SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"
+            ));
+        }
+        Ok(actual_sha)
+    }
+    .await;
+
+    match dl_result {
+        Ok(sha) => Ok((staging_dir, asset_path, sha)),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            Err(err)
+        }
+    }
+}
+
+/// Starts a non-blocking update check against GitHub Releases API (`releases/latest`).
 ///
 /// Returns the immediate status snapshot (`phase: Checking` or current in-flight state) so
 /// Settings RPC calls never block the worker reader thread.
@@ -1646,65 +1831,30 @@ pub fn open_releases_page() -> Result<(), String> {
     }
 }
 
-async fn check_plugin_update_with_proxy_fallback(
-    app: &AppHandle,
-) -> Result<(Option<Update>, bool, ProxyChannel), String> {
-    let mut last_err = String::new();
-    for &channel in &OUTBOUND_PROXY_CHAIN {
-        let mut builder = app.updater_builder().timeout(MANIFEST_REQUEST_TIMEOUT);
-        if matches!(channel, ProxyChannel::Direct) {
-            builder = builder.no_proxy();
-        }
-        let updater = match builder.build() {
-            Ok(u) => u,
-            Err(err) => {
-                last_err = err.to_string();
-                continue;
-            }
-        };
-        match updater.check().await {
-            Ok(opt) => return Ok((opt, false, channel)),
-            Err(tauri_plugin_updater::Error::ReleaseNotFound) => {
-                return Ok((None, true, channel));
-            }
-            Err(err) => {
-                let raw = err.to_string();
-                if matches!(classify_updater_error(&raw), UpdaterErrorKind::NoReleaseYet) {
-                    return Ok((None, true, channel));
-                }
-                tracing::warn!(
-                    channel = channel.as_str(),
-                    error = %raw,
-                    "updater check failed on channel; evaluating fallback"
-                );
-                last_err = raw;
-            }
-        }
-    }
-    Err(last_err)
-}
-
 async fn run_check_task(app: &AppHandle, state: &Arc<HostState>, silent: bool) {
     let checked_at = now_epoch_ms();
-    match check_plugin_update_with_proxy_fallback(app).await {
-        Ok((Some(update), _, channel)) => {
-            let version = update.version.clone();
-            let notes = update
-                .body
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let published_at = update.date.map(|d| d.to_string());
+    match check_github_latest_release(
+        GITHUB_LATEST_RELEASE_API_URL,
+        env!("CARGO_PKG_VERSION"),
+        false,
+    )
+    .await
+    {
+        Ok(res) if res.update_available => {
+            let Some(version) = res.latest_version else {
+                return;
+            };
             {
                 let mut slot = state.updater.pending.lock().await;
-                *slot = Some(update);
+                *slot = Some(PendingRelease {
+                    version: version.clone(),
+                });
             }
             state.updater.update_status(|st| {
                 st.phase = UpdatePhase::Available;
                 st.latest_version = Some(version.clone());
-                st.release_notes = notes;
-                st.published_at = published_at;
+                st.release_notes = res.release_notes;
+                st.published_at = res.published_at;
                 st.downloaded_bytes = 0;
                 st.total_bytes = None;
                 st.error = None;
@@ -1713,20 +1863,20 @@ async fn run_check_task(app: &AppHandle, state: &Arc<HostState>, silent: bool) {
             });
             tracing::info!(
                 version = %version,
-                channel = channel.as_str(),
+                channel = %res.channel_used,
                 "new Pinex update available"
             );
             tray::refresh_tray_status(app);
         }
-        Ok((None, no_release_yet, channel)) => {
+        Ok(res) => {
             {
                 let mut slot = state.updater.pending.lock().await;
                 *slot = None;
             }
-            if no_release_yet {
+            if res.no_release_yet {
                 tracing::info!(
-                    channel = channel.as_str(),
-                    "no published release manifest found yet (404 -> no_release_yet)"
+                    channel = %res.channel_used,
+                    "no published GitHub release found yet (404 -> no_release_yet)"
                 );
             }
             state.updater.update_status(|st| {
@@ -1741,7 +1891,7 @@ async fn run_check_task(app: &AppHandle, state: &Arc<HostState>, silent: bool) {
                 st.downloaded_bytes = 0;
                 st.total_bytes = None;
                 st.error = None;
-                st.no_release_yet = no_release_yet;
+                st.no_release_yet = res.no_release_yet;
                 st.checked_at_ms = Some(checked_at);
             });
             tray::refresh_tray_status(app);
@@ -1764,138 +1914,414 @@ async fn run_check_task(app: &AppHandle, state: &Arc<HostState>, silent: bool) {
     }
 }
 
+async fn resolve_target_release_version(state: &Arc<HostState>) -> Result<Option<(String, bool)>, String> {
+    let cached_version = {
+        let mut slot = state.updater.pending.lock().await;
+        slot.take().map(|p| p.version)
+    }
+    .or_else(|| state.updater.snapshot().latest_version);
+
+    if let Some(v) = cached_version {
+        return Ok(Some((v, false)));
+    }
+
+    let check = check_github_latest_release(
+        GITHUB_LATEST_RELEASE_API_URL,
+        env!("CARGO_PKG_VERSION"),
+        false,
+    )
+    .await?;
+    if check.update_available
+        && let Some(version) = check.latest_version
+    {
+        Ok(Some((version, false)))
+    } else {
+        Ok(None.map(|_: ()| (String::new(), check.no_release_yet)))
+    }
+}
+
 async fn run_install_task(app: &AppHandle, state: &Arc<HostState>) {
     if state.updater.should_use_portable_windows_installer() {
         run_portable_windows_install_task(app, state).await;
         return;
     }
 
-    let cached = {
-        let mut slot = state.updater.pending.lock().await;
-        slot.take()
-    };
-
-    let mut update = match cached {
-        Some(u) => u,
-        None => match check_plugin_update_with_proxy_fallback(app).await {
-            Ok((Some(u), _, _)) => u,
-            Ok((None, no_release_yet, _)) => {
-                state.updater.update_status(|st| {
-                    st.phase = UpdatePhase::UpToDate;
-                    st.latest_version = None;
-                    st.error = None;
-                    st.no_release_yet = no_release_yet;
-                    st.checked_at_ms = Some(now_epoch_ms());
-                });
-                return;
-            }
-            Err(err) => {
-                state.updater.update_status(|st| {
-                    st.phase = UpdatePhase::Error;
-                    st.error = Some(format_updater_error(&err));
-                });
-                return;
-            }
-        },
-    };
-
-    let target_version = update.version.clone();
-    let cancel_flag = state.updater.cancel_flag();
-    let mut downloaded_bytes_buf: Option<Vec<u8>> = None;
-    let mut last_download_err = String::new();
-
-    for &channel in &OUTBOUND_PROXY_CHAIN {
-        if cancel_flag.load(Ordering::Acquire) {
+    let target_version = match resolve_target_release_version(state).await {
+        Ok(Some((v, _))) => v,
+        Ok(None) => {
+            state.updater.update_status(|st| {
+                st.phase = UpdatePhase::UpToDate;
+                st.latest_version = None;
+                st.error = None;
+                st.checked_at_ms = Some(now_epoch_ms());
+            });
             return;
         }
-        update.no_proxy = matches!(channel, ProxyChannel::Direct);
-        state.updater.update_status(|st| {
-            st.phase = UpdatePhase::Downloading;
-            st.downloaded_bytes = 0;
-            st.total_bytes = None;
-            st.error = None;
-        });
-
-        let progress_host = Arc::clone(state);
-        let finish_host = Arc::clone(state);
-        match update
-            .download(
-                move |chunk_len, content_len| {
-                    progress_host.updater.update_status(|st| {
-                        st.phase = UpdatePhase::Downloading;
-                        st.downloaded_bytes = st.downloaded_bytes.saturating_add(chunk_len as u64);
-                        if let Some(total) = content_len {
-                            st.total_bytes = Some(total);
-                        }
-                    });
-                },
-                move || {
-                    finish_host.updater.update_status(|st| {
-                        st.phase = UpdatePhase::Installing;
-                    });
-                },
-            )
-            .await
-        {
-            Ok(bytes) => {
-                downloaded_bytes_buf = Some(bytes);
-                break;
-            }
-            Err(err) => {
-                last_download_err = err.to_string();
-                tracing::warn!(
-                    channel = channel.as_str(),
-                    error = %last_download_err,
-                    "signed update download failed on channel"
-                );
-            }
+        Err(err) => {
+            mark_update_error(state, err);
+            return;
         }
-    }
+    };
 
-    if cancel_flag.load(Ordering::Acquire) {
+    #[cfg(target_os = "macos")]
+    {
+        run_macos_install_task(app, state, &target_version).await;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_nsis_windows_install_task(app, state, &target_version).await;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, target_version);
+        mark_update_error(
+            state,
+            "in-app update installation is not supported on this platform".to_string(),
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_macos_install_task(app: &AppHandle, state: &Arc<HostState>, target_version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let current_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            mark_update_error(state, format!("failed to resolve current executable: {err}"));
+            return;
+        }
+    };
+    let (can_install, block_reason) = preflight_macos_install_capability(&current_exe);
+    if !can_install {
+        mark_update_error(
+            state,
+            block_reason.unwrap_or_else(|| "macOS bundle location is not writable".to_string()),
+        );
         return;
     }
-
-    let Some(bytes) = downloaded_bytes_buf else {
-        state.updater.update_status(|st| {
-            st.phase = UpdatePhase::Error;
-            st.error = Some(format_updater_error(&last_download_err));
-        });
+    let Some(bundle_root) = resolve_macos_app_bundle_root(&current_exe) else {
+        mark_update_error(
+            state,
+            "in-app macOS update requires running from Pinex.app inside /Applications".to_string(),
+        );
+        return;
+    };
+    let Some(parent_dir) = bundle_root.parent() else {
+        mark_update_error(state, "cannot resolve Pinex.app parent directory".to_string());
+        return;
+    };
+    if let Err(err) = verify_dir_writable(parent_dir) {
+        mark_update_error(state, err);
+        return;
+    }
+    let Some(asset_name) = macos_app_tarball_asset_name(target_version) else {
+        mark_update_error(state, format!("invalid target version '{target_version}'"));
         return;
     };
 
-    match update.install(bytes) {
-        Ok(()) => {
-            let outcome = UpdateApplyResult {
-                success: true,
-                from_version: env!("CARGO_PKG_VERSION").to_string(),
-                to_version: target_version,
-                error: None,
-                applied_at_ms: now_epoch_ms(),
-            };
-            if let Ok(payload) = serde_json::to_vec_pretty(&outcome) {
-                let _ = atomic_write_bytes(
-                    &state.data_dir.join(UPDATE_APPLY_RESULT_FILENAME),
-                    &payload,
-                );
+    let progress_host = Arc::clone(state);
+    let cancel_flag = state.updater.cancel_flag();
+    let (staging_dir, tar_path, _sha) = match download_verified_release_asset_cancellable(
+        target_version,
+        &asset_name,
+        RELEASES_DOWNLOAD_BASE_URL,
+        false,
+        &cancel_flag,
+        move |downloaded, total| {
+            progress_host.updater.update_status(|st| {
+                st.phase = UpdatePhase::Downloading;
+                st.downloaded_bytes = downloaded;
+                if let Some(t) = total {
+                    st.total_bytes = Some(t);
+                }
+            });
+        },
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
             }
-            tracing::info!("signed update installed successfully; restarting Pinex");
-            state.mark_quitting();
-            native_bridge::close_scroll_hud(app);
-            native_bridge::close_ocr_panel(app);
-            native_bridge::close_capture_overlay(app);
-            native_bridge::close_all_pin_windows(app);
-            state.shutdown();
-            app.restart();
+            mark_update_error(state, err);
+            return;
+        }
+    };
+
+    state.updater.update_status(|st| {
+        st.phase = UpdatePhase::Installing;
+    });
+
+    // Validate tar entries before extraction to prevent path traversal.
+    let list_out = match Command::new("/usr/bin/tar").arg("-tzf").arg(&tar_path).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            mark_update_error(
+                state,
+                format!(
+                    "failed inspecting macOS update archive: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+            );
+            return;
         }
         Err(err) => {
-            tracing::warn!(error = %err, "update install failed");
-            state.updater.update_status(|st| {
-                st.phase = UpdatePhase::Error;
-                st.error = Some(format_updater_error(&err.to_string()));
-            });
+            let _ = fs::remove_dir_all(&staging_dir);
+            mark_update_error(state, format!("failed running tar to inspect archive: {err}"));
+            return;
+        }
+    };
+    if let Err(err) = validate_tar_listing_safe(&list_out) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        mark_update_error(state, err);
+        return;
+    }
+
+    let extracted_dir = staging_dir.join("extracted");
+    if let Err(err) = fs::create_dir_all(&extracted_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        mark_update_error(state, format!("failed creating extraction dir: {err}"));
+        return;
+    }
+    let extract_status = Command::new("/usr/bin/tar")
+        .arg("-xzf")
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&extracted_dir)
+        .status();
+    match extract_status {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            mark_update_error(
+                state,
+                format!("macOS archive extraction failed with exit {:?}", s.code()),
+            );
+            return;
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            mark_update_error(state, format!("failed running tar extraction: {err}"));
+            return;
         }
     }
+
+    let staged_app = extracted_dir.join("Pinex.app");
+    if !staged_app.join("Contents").join("MacOS").join("pinex").is_file() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        mark_update_error(
+            state,
+            "update archive did not contain Pinex.app/Contents/MacOS/pinex".to_string(),
+        );
+        return;
+    }
+
+    let cs_out = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&staged_app)
+        .output();
+    match cs_out {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            mark_update_error(
+                state,
+                format!(
+                    "codesign verification failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+            );
+            return;
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            mark_update_error(state, format!("failed running codesign verification: {err}"));
+            return;
+        }
+    }
+
+    let result_path = state.data_dir.join(UPDATE_APPLY_RESULT_FILENAME);
+    let receipt_ok = UpdateApplyResult {
+        success: true,
+        from_version: env!("CARGO_PKG_VERSION").to_string(),
+        to_version: target_version.to_string(),
+        error: None,
+        applied_at_ms: now_epoch_ms(),
+    };
+    let receipt_ok_path = staging_dir.join("receipt-ok.json");
+    if let Ok(payload) = serde_json::to_vec_pretty(&receipt_ok) {
+        let _ = fs::write(&receipt_ok_path, payload);
+    }
+
+    let script_path = staging_dir.join("apply-update.sh");
+    let script = "#!/bin/sh\n\
+set -eu\n\
+PID=\"$1\"\n\
+SRC=\"$2\"\n\
+TARGET=\"$3\"\n\
+STAGE=\"$4\"\n\
+RECEIPT_SRC=\"$5\"\n\
+RECEIPT_DST=\"$6\"\n\
+BACKUP=\"${TARGET}.backup-$$\"\n\
+i=0\n\
+while kill -0 \"$PID\" 2>/dev/null && [ \"$i\" -lt 150 ]; do\n\
+  sleep 0.1\n\
+  i=$((i + 1))\n\
+done\n\
+rm -rf \"$BACKUP\"\n\
+if [ -e \"$TARGET\" ]; then\n\
+  mv \"$TARGET\" \"$BACKUP\"\n\
+fi\n\
+if mv \"$SRC\" \"$TARGET\"; then\n\
+  rm -rf \"$BACKUP\"\n\
+  if [ -f \"$RECEIPT_SRC\" ]; then\n\
+    cp \"$RECEIPT_SRC\" \"$RECEIPT_DST\" || true\n\
+  fi\n\
+  /usr/bin/xattr -dr com.apple.quarantine \"$TARGET\" 2>/dev/null || true\n\
+  /usr/bin/open -n \"$TARGET\" >/dev/null 2>&1 || true\n\
+else\n\
+  if [ -e \"$BACKUP\" ] && [ ! -e \"$TARGET\" ]; then\n\
+    mv \"$BACKUP\" \"$TARGET\" || true\n\
+  fi\n\
+  exit 1\n\
+fi\n\
+rm -rf \"$STAGE\"\n";
+
+    if let Err(err) = fs::write(&script_path, script)
+        .and_then(|()| fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)))
+    {
+        let _ = fs::remove_dir_all(&staging_dir);
+        mark_update_error(state, format!("failed writing macOS swap helper: {err}"));
+        return;
+    }
+
+    if let Err(err) = Command::new("/bin/sh")
+        .arg(&script_path)
+        .arg(std::process::id().to_string())
+        .arg(&staged_app)
+        .arg(&bundle_root)
+        .arg(&staging_dir)
+        .arg(&receipt_ok_path)
+        .arg(&result_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let _ = fs::remove_dir_all(&staging_dir);
+        mark_update_error(state, format!("failed spawning macOS swap helper: {err}"));
+        return;
+    }
+
+    tracing::info!(
+        version = %target_version,
+        target = %bundle_root.display(),
+        "verified macOS update and spawned detached atomic swap helper; exiting Pinex"
+    );
+    state.mark_quitting();
+    native_bridge::close_scroll_hud(app);
+    native_bridge::close_ocr_panel(app);
+    native_bridge::close_capture_overlay(app);
+    native_bridge::close_all_pin_windows(app);
+    state.shutdown();
+    app.exit(0);
+}
+
+#[cfg(target_os = "windows")]
+async fn run_nsis_windows_install_task(
+    app: &AppHandle,
+    state: &Arc<HostState>,
+    target_version: &str,
+) {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let Some(asset_name) = windows_nsis_asset_name(target_version) else {
+        mark_update_error(state, format!("invalid target version '{target_version}'"));
+        return;
+    };
+
+    let progress_host = Arc::clone(state);
+    let cancel_flag = state.updater.cancel_flag();
+    let (staging_dir, installer_path, _sha) = match download_verified_release_asset_cancellable(
+        target_version,
+        &asset_name,
+        RELEASES_DOWNLOAD_BASE_URL,
+        false,
+        &cancel_flag,
+        move |downloaded, total| {
+            progress_host.updater.update_status(|st| {
+                st.phase = UpdatePhase::Downloading;
+                st.downloaded_bytes = downloaded;
+                if let Some(t) = total {
+                    st.total_bytes = Some(t);
+                }
+            });
+        },
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+            mark_update_error(state, err);
+            return;
+        }
+    };
+
+    if let Err(err) = verify_windows_pe_installer(&installer_path, MIN_PRODUCTION_PE_BYTES) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        mark_update_error(state, err);
+        return;
+    }
+
+    state.updater.update_status(|st| {
+        st.phase = UpdatePhase::Installing;
+    });
+
+    let outcome = UpdateApplyResult {
+        success: true,
+        from_version: env!("CARGO_PKG_VERSION").to_string(),
+        to_version: target_version.to_string(),
+        error: None,
+        applied_at_ms: now_epoch_ms(),
+    };
+    if let Ok(payload) = serde_json::to_vec_pretty(&outcome) {
+        let _ = atomic_write_bytes(&state.data_dir.join(UPDATE_APPLY_RESULT_FILENAME), &payload);
+    }
+
+    if let Err(err) = Command::new(&installer_path)
+        .arg("/S")
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let _ = fs::remove_dir_all(&staging_dir);
+        mark_update_error(state, format!("failed launching NSIS update installer: {err}"));
+        return;
+    }
+
+    tracing::info!(
+        version = %target_version,
+        installer = %installer_path.display(),
+        "verified Windows NSIS installer launched; exiting Pinex"
+    );
+    state.mark_quitting();
+    native_bridge::close_scroll_hud(app);
+    native_bridge::close_ocr_panel(app);
+    native_bridge::close_capture_overlay(app);
+    native_bridge::close_all_pin_windows(app);
+    state.shutdown();
+    app.exit(0);
 }
 
 async fn run_portable_windows_install_task(app: &AppHandle, state: &Arc<HostState>) {
@@ -1922,38 +2348,20 @@ async fn run_portable_windows_install_task(app: &AppHandle, state: &Arc<HostStat
         return;
     }
 
-    let cached_version = {
-        let mut slot = state.updater.pending.lock().await;
-        slot.take().map(|u| u.version)
-    }
-    .or_else(|| state.updater.snapshot().latest_version);
-
-    let target_version = match cached_version {
-        Some(v) => v,
-        None => {
-            let updater = match app.updater() {
-                Ok(u) => u,
-                Err(err) => {
-                    mark_update_error(state, err.to_string());
-                    return;
-                }
-            };
-            match updater.check().await {
-                Ok(Some(u)) => u.version,
-                Ok(None) => {
-                    state.updater.update_status(|st| {
-                        st.phase = UpdatePhase::UpToDate;
-                        st.latest_version = None;
-                        st.error = None;
-                        st.checked_at_ms = Some(now_epoch_ms());
-                    });
-                    return;
-                }
-                Err(err) => {
-                    mark_update_error(state, err.to_string());
-                    return;
-                }
-            }
+    let target_version = match resolve_target_release_version(state).await {
+        Ok(Some((v, _))) => v,
+        Ok(None) => {
+            state.updater.update_status(|st| {
+                st.phase = UpdatePhase::UpToDate;
+                st.latest_version = None;
+                st.error = None;
+                st.checked_at_ms = Some(now_epoch_ms());
+            });
+            return;
+        }
+        Err(err) => {
+            mark_update_error(state, err);
+            return;
         }
     };
 
@@ -2183,7 +2591,31 @@ mod tests {
             portable_windows_asset_name("v0.1.7").as_deref(),
             Some("pinex-v0.1.7-x86_64-windows-portable.zip")
         );
+        assert_eq!(
+            macos_app_tarball_asset_name("v0.2.1").as_deref(),
+            Some("Pinex_0.2.1_aarch64.app.tar.gz")
+        );
+        assert_eq!(
+            windows_nsis_asset_name("v0.2.1").as_deref(),
+            Some("Pinex_0.2.1_x64-setup.exe")
+        );
         assert!(portable_windows_asset_name("../0.1.7").is_none());
+        assert!(macos_app_tarball_asset_name("../0.2.1").is_none());
+    }
+
+    #[test]
+    fn tar_listing_and_nsis_installer_validation_rules() {
+        assert!(validate_tar_listing_safe("Pinex.app/\nPinex.app/Contents/MacOS/pinex\n").is_ok());
+        assert!(validate_tar_listing_safe("./Pinex.app/Contents/Info.plist\n").is_ok());
+        assert!(validate_tar_listing_safe("../evil\n").is_err());
+        assert!(validate_tar_listing_safe("/etc/passwd\n").is_err());
+        assert!(validate_tar_listing_safe("").is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nsis_i386 = dir.path().join("setup.exe");
+        fs::write(&nsis_i386, build_synthetic_pe64(2048, IMAGE_FILE_MACHINE_I386)).expect("write");
+        assert!(verify_windows_pe_installer(&nsis_i386, 1024).is_ok());
+        assert!(verify_windows_pe_executable(&nsis_i386, 1024).is_err());
     }
 
     #[test]
