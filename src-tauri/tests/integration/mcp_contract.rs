@@ -2,7 +2,6 @@
 //! `--profile` directory and speaks newline-delimited JSON-RPC over stdio, verifying
 //! `initialize`, `serverInfo`, `instructions`, `tools/list`, annotations, `tools/call`,
 //! `dry_run`, `confirm: true` destructive guards, audit JSONL logs, and zero stdout noise.
-#![cfg(feature = "mcp")]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
